@@ -69,6 +69,23 @@ and `holes_filtered_out`.
   `duplicate_files_skipped`, `drive_requests`, `drive_retries`, `drive_rate_limited`. A raster whose
   ranged read Google refused has status `ACCESS_ERROR` with the Drive code and reason.
 
+- v4.2: step states add `pending` (terrain still being read); steps `limits` (table files beyond
+  this server's limits, with files), and for a failed run `read_tables` and `failed_stage`. A failed
+  run's report also has `diagnostic` and `file_reports` (path, status, tables, limit messages,
+  sheet errors); `table_failures` lists tables a normaliser could not process (file, sheet, kind,
+  exception type). Summary adds `tables_not_processed`, `files_over_limits`.
+- File report statuses add `PARSED_PARTLY`, `LIMIT_EXCEEDED`, `SKIPPED_TABLE_LIMIT`,
+  `SKIPPED_SESSION_BUDGET`, `SKIPPED_MEMORY_BUDGET` with `limit` / `limits[]` messages and
+  `sheet_errors[]`.
+
+## Diagnostic (`ModelResult.diagnostic`; `diagnostic` in API answers)
+`id` (8 hex characters, also in the server log line), `category` (ok, internal, memory, timeout,
+cancelled, input, drive), `stage`, `last_ok`, `exception_type`, `code`, `item` (file being read —
+signed-in user only), `files_listed`, `files_read`, `seconds`, `rss_mb`, `peak_rss_mb`,
+`resolution`, `message` (signed-in user only, never logged), `terrain` (a terrain-stage failure that
+left the drillhole model in place). `location` (application code frames) exists only in the
+server log, never in a browser answer.
+
 ## Terrain (`GET /api/terrain_report`, `GET /api/terrain`)
 - Report (no grids): `status` (`READY`, `PARTIAL`, `FLAT_ONLY`, `NO_TERRAIN`, `NOT_ALIGNED`,
   `FAILED`, `DISABLED`), message, collar CRS, every raster (name, path, Drive ID, size, driver,

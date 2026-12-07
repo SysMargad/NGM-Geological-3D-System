@@ -19,11 +19,16 @@
 - No names, links, IDs or values in logs (event codes and durations only).
 - Test rasters are generated in memory inside tests only (`tests/test_terrain_audit.py`); never
   commit raster files.
+- Memory (512 MB instance): read tables through `discovery.tables.iter_grids` / `TableLimits`
+  (one sheet at a time, limits reported — never truncate valid measurements); never hold all
+  workbooks or rasters at once. Run tests in small groups (one or two files per command).
 - Run `python -m pytest -q` before reporting anything as done; report failures honestly. Never
   report real-data tests as passed when only synthetic data ran.
 
 ## Layout
-- `src/ngm3d/engine.py` — orchestration (`process` → `ModelResult`), schema report, mapping
+- `src/ngm3d/engine.py` — orchestration (`process` → `ModelResult`; progressive: drillhole model
+  via `on_model` before terrain, terrain failure never removes it; per-table isolation; run
+  diagnostics with a diagnostic ID and one structured log line), schema report, mapping
   sanitising, discovery checklist.
 - `connectors/` (Drive read-only, batched `list_tree`, ranged `fetch_range`; `drive_errors.py`
   classifies every Drive error by HTTP status + Google reason — never treat a 403 as "access

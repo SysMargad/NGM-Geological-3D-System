@@ -1,5 +1,65 @@
 # Implementation report
 
+## v4.2 — Production HTTP 500: diagnosis, progressive processing, bounded memory (2026-12-07, engine 4.2.0)
+
+**Reported failure.** v4.1 on Render answered HTTP 500 when processing the master project folder.
+The service's own code answers 500 only for `INTERNAL_ERROR`: an unexpected exception inside
+`engine.process` (an out-of-memory kill or a proxy time-out shows as 502 / 524, not 500). The
+Render logs were not available to this work, so the production root cause is **not confirmed**.
+
+**Findings.**
+- *Confirmed, reproducible INTERNAL_ERROR path (fixed).* `trace_polylines` computed the trace end
+  as NaN for a hole with no end-of-hole depth whose readings all lack a depth (`not nan` is
+  false), and `numpy.arange(0, nan)` raised `ValueError` → HTTP 500. Real master folders contain
+  such holes (pXRF files of holes not yet surveyed); this is a plausible cause, not proven to be
+  the production one. Also hardened: implausible EOH values (bounded number of trace points),
+  non-text hole IDs in sorting and area lookups.
+- *Not isolated before v4.2:* any exception in table location / classification, any normaliser
+  failure on one table, a terrain failure and report rendering all turned the whole run into
+  HTTP 500 and discarded what had been read.
+- *Memory exhaustion — hypothesis, not confirmed.* A workbook whose stored used range is inflated
+  (e.g. `A1:XFD1048576` from formatting) was expanded by openpyxl into every padded row and
+  column; CSV files were decoded whole; ZIP members were all decompressed at once; two jobs could
+  run together on the 512 MB instance. These are removed (below); whether one of them caused the
+  production failure needs the Render log / memory metrics of that run.
+
+**Changes.**
+- *Diagnostics.* Every run has a diagnostic ID; the answer and *Diagnostic report* name the
+  category (internal, memory, timeout, cancelled, input, drive), stage, last completed stage,
+  exception type, file being read, files read / listed, duration, memory and the resolution. One
+  structured log line per run (`run diag=…`) adds the application code location — no names, links,
+  Drive IDs or values. A failed run keeps its Discovery report (project, listing, tables read,
+  stopped-at stage, Drive access issues, file statuses). Any unexpected error while answering a
+  request is a JSON 500 with a diagnostic ID (`request failed diag=…` in the log).
+- *Progressive stages.* Tables → drillhole + pXRF model (handed out at once) → terrain → updated
+  model. A terrain failure, time-out or cancellation keeps the drillhole model (*Partial
+  success*, terrain `FAILED` / `CANCELLED`). One table a normaliser cannot process is left out and
+  reported (`TABLE_NOT_PROCESSED`); one malformed sheet does not stop its file.
+- *Bounded memory.* One file and one sheet at a time; worksheet dimensions reset, trailing empty
+  cells dropped; sheets without a table header in the first rows are not read further; CSV
+  decoded as a stream (encoding checked in 1 MB chunks); ZIP members decompressed one at a time
+  and only if tabular; per-file size, per-sheet cell, per-run cell and process-memory budgets
+  (`discovery.limits`) — a table beyond a limit is **not used and reported with the exact
+  limitation, never truncated**; freed memory released between large files; one concurrent job
+  by default.
+- *Background jobs.* `POST /api/process {"async": true}` → 202 + job ID; `GET /api/progress`
+  (stage, phase, model version, job state); `GET /api/job` (final answer, expires after 15 min);
+  cancellation, session-clear isolation, time limit (`TIME_LIMIT`). The page draws the drillholes
+  while terrain is read and reports a lost job (e.g. a restart after an out-of-memory kill) as such.
+- *UI (MN/EN).* Diagnostic report, pending terrain state, tables-beyond-limits step, failed-run
+  Discovery steps, limit messages per file.
+
+**Tests.** 36 new (bounded reading, padded / inflated workbooks, CSV encodings, limits and memory
+guard, lazy ZIP, sheet isolation, NaN-trace regression; progressive delivery, terrain failure /
+cancel, per-table isolation, failure diagnostics and log content; background jobs: polling,
+busy, cancel, clear, time limit, expiry, JSON 500). All on SYNTHETIC data; browser check of the
+drillholes-first flow and the diagnostic report on a local synthetic server.
+
+**Not verified.** No authenticated real-data import was run (cloud-only; it needs the user signed
+in on Render). The production HTTP 500 is **not claimed resolved** until such a run succeeds; if it
+fails again, the answer now carries a diagnostic ID whose log line gives the stage, exception type
+and code location (operations.md → *Diagnosing a failed run*).
+
 ## v4.1 — Drive access diagnosis, partial success, source scope (2026-12-07, engine 4.1.0)
 
 **Reported failure.** "Listing '<project>': access denied for your Google account" although the

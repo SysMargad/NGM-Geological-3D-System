@@ -12,6 +12,7 @@ Routes
   GET  /healthz               liveness                GET  /api/model      3D model payload (gzip JSON)
   GET  /auth/login            Google sign-in          GET  /api/model_config | qaqc | manifest | schema | report | audit | discovery
   GET  /api/terrain           terrain patches (gzip JSON, 404 when none) | /api/terrain_report
+  GET  /api/job               result of the session's background job (POST /api/process {"async": true})
   GET  /auth/callback         OAuth redirect target   POST /api/process    {source_url, holes?, project_name?, mapping?}
   POST /api/refresh           re-read current link    POST /api/clear      drop the loaded dataset
   POST /api/cancel            stop the running job (nothing is stored)
@@ -24,6 +25,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 import urllib.parse
@@ -37,7 +39,8 @@ from .. import TEMPLATE_ID, config
 from ..cloud_guard import require_cloud
 from ..connectors.base import SourceAccessError, SourceConnector
 from ..connectors.urls import InvalidSourceURL, parse_drive_url
-from ..engine import STAGES, ProcessRequest, process, sanitize_mapping
+from ..engine import (RESOLUTIONS, STAGES, ModelResult, ProcessRequest, code_location, process, public_diagnostic,
+                      sanitize_mapping)
 from ..util import scrub_secrets
 from .auth import AuthError, AuthSettings, ConfigError, GoogleOAuth, iap_identity
 from .sessions import Session, SessionLimitError, SessionStore
@@ -68,7 +71,9 @@ ERROR_HTTP = {"INVALID_URL": 400, "NOT_A_FOLDER": 400, "NOT_SIGNED_IN": 401, "AU
               # never 403; a permission or membership refusal is 403; a missing OAuth scope is 401
               "RATE_LIMITED": 429, "QUOTA_EXCEEDED": 429, "SHARED_DRIVE_ACCESS": 403, "OAUTH_SCOPE": 401,
               "APP_NOT_AUTHORIZED": 403, "DOMAIN_POLICY": 403, "DOWNLOAD_RESTRICTED": 403,
-              "DOWNLOAD_QUOTA_EXCEEDED": 429, "SHORTCUT_BROKEN": 422, "RANGE_UNSUPPORTED": 422}
+              "DOWNLOAD_QUOTA_EXCEEDED": 429, "SHORTCUT_BROKEN": 422, "RANGE_UNSUPPORTED": 422,
+              # this server's own limits (memory of the instance, processing time)
+              "OUT_OF_MEMORY": 503, "TIME_LIMIT": 503}
 AUDIT_KEYS = ("holes_discovered", "holes_absolute_3d", "holes_relative_only", "holes_excluded", "holes_filtered_out",
               "holes_by_exclusion_reason", "collars_dem_derived", "collars_measured_elevation")
 _HOLE_TOKEN = re.compile(r"^[A-Za-z0-9*?_.\-]{1,40}$")
@@ -102,8 +107,10 @@ class ServerConfig:
     idle_seconds: float = 1800
     max_age_seconds: float = 8 * 3600
     max_sessions: int = 20
-    max_jobs: int = 2
+    max_jobs: int = 1
     max_body: int = 256 * 1024
+    max_job_seconds: float = 20 * 60  # a job is stopped (and reported) after this long
+    job_result_seconds: float = 15 * 60  # a finished background job's answer is kept this long
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "ServerConfig":
@@ -119,8 +126,10 @@ class ServerConfig:
                    idle_seconds=num("NGM_SESSION_IDLE_MINUTES", srv.get("session_idle_minutes", 30)) * 60,
                    max_age_seconds=num("NGM_SESSION_MAX_HOURS", srv.get("session_max_hours", 8)) * 3600,
                    max_sessions=int(num("NGM_MAX_SESSIONS", srv.get("max_sessions", 20))),
-                   max_jobs=int(num("NGM_MAX_CONCURRENT_JOBS", srv.get("max_concurrent_jobs", 2))),
-                   max_body=int(srv.get("max_request_kb", 256)) * 1024)
+                   max_jobs=int(num("NGM_MAX_CONCURRENT_JOBS", srv.get("max_concurrent_jobs", 1))),
+                   max_body=int(srv.get("max_request_kb", 256)) * 1024,
+                   max_job_seconds=num("NGM_MAX_JOB_MINUTES", srv.get("max_job_minutes", 20)) * 60,
+                   job_result_seconds=float(srv.get("job_result_minutes", 15)) * 60)
 
 
 ConnectorFactory = Callable[[Session], SourceConnector]
@@ -306,13 +315,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(exc.http_status, {"error": exc.message, "error_code": exc.code})
         except SessionLimitError as exc:
             return self._json(503, {"error": str(exc), "error_code": "SESSION_LIMIT"})
+        except Exception as exc:
+            return self._internal_error(exc)
 
     def _api_get(self, name: str) -> None:
         if name == "session":
             return self._json(200, self._session_info(self._session(create=self.app.mode != "oauth")))
         s = self._require_session()
         if name == "progress":
-            return self._json(200, s.progress or {"running": False})
+            p = dict(s.progress or {"running": False})
+            p["model_version"] = s.model_version
+            if s.job:
+                p["job"] = {k: s.job.get(k) for k in ("id", "state", "phase", "http_status")}
+            return self._json(200, p)
+        if name == "job":
+            job = s.job
+            if not job:
+                return self._json(404, {"error": "No job in this session.", "error_code": "NO_JOB"})
+            if job.get("state") != "done":
+                return self._json(202, {"id": job.get("id"), "state": job.get("state"), "phase": job.get("phase")})
+            if time.time() - float(job.get("finished") or 0) > self.app.cfg.job_result_seconds:
+                s.job = None  # an answer nobody collected is not kept
+                return self._json(410, {"error": "The job result has expired.", "error_code": "JOB_EXPIRED"})
+            return self._json(200, {"id": job.get("id"), "state": "done", "http_status": job.get("http_status"),
+                                    "result": job.get("result")})
         m = s.model
         if name == "schema":
             return self._json(200, (m.schema if m else None) or {"needs_confirmation": False, "items": []})
@@ -362,7 +388,9 @@ class Handler(BaseHTTPRequestHandler):
                 "source": {k: m.source.get(k) for k in ("name", "url", "id", "type")},
                 "processed_at": m.processed_at, "summary": m.summary,
                 "schema_pending": sum(1 for i in m.schema.get("items", []) if i.get("blocking")),
-                "synthetic": m.source.get("type") == "memory_fixture", "timings": m.timings}
+                "synthetic": m.source.get("type") == "memory_fixture", "timings": m.timings,
+                "phase": m.phase, "model_version": s.model_version if s else 0,
+                "diagnostic_id": (m.diagnostic or {}).get("id")}
 
     # ------------------------------------------------------------------ OAuth
     def _login(self) -> None:
@@ -444,12 +472,12 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError, InvalidSourceURL) as exc:
                     return self._json(400, {"ok": False, "error_code": "INVALID_INPUT", "error": str(exc),
                                             "message": str(exc)})
-                return self._run_job(s, req, refresh=False)
+                return self._run_job(s, req, refresh=False, background=body.get("async") is True)
             if path == "/api/refresh":
                 if not s.request:
                     return self._json(409, {"ok": False, "error_code": "NOTHING_LOADED",
                                             "message": "No dataset is loaded; generate a model first."})
-                return self._run_job(s, dict(s.request), refresh=True)
+                return self._run_job(s, dict(s.request), refresh=True, background=body.get("async") is True)
             if path == "/api/cancel":
                 running = s.busy.locked()
                 s.cancel_requested = running
@@ -466,6 +494,8 @@ class Handler(BaseHTTPRequestHandler):
         except SessionLimitError as exc:
             return self._json(503, {"ok": False, "error": str(exc), "message": str(exc),
                                     "error_code": "SESSION_LIMIT"})
+        except Exception as exc:
+            return self._internal_error(exc)
 
     def _logout(self) -> None:
         app = self.app
@@ -489,68 +519,186 @@ class Handler(BaseHTTPRequestHandler):
                 "project_name": _clean(body.get("project_name"), 120) or None,
                 "mapping": sanitize_mapping(mapping, s.user or "") if mapping else None}
 
-    def _run_job(self, s: Session, req: dict[str, Any], refresh: bool) -> None:
+    def _run_job(self, s: Session, req: dict[str, Any], refresh: bool, background: bool = False) -> None:
         app = self.app
         if not s.busy.acquire(blocking=False):
             return self._json(409, {"ok": False, "error_code": "BUSY",
                                     "message": "A dataset is already being processed in this session."})
+        handed_off = False
         try:
             connector = app.connector_for(s)
             if not app.jobs.acquire(blocking=False):
                 return self._json(429, {"ok": False, "error_code": "SERVER_BUSY",
                                         "message": "The server is processing other datasets. Retry in a minute."})
-            gen = s.generation
-            s.cancel_requested = False
-            started = time.time()
-            s.progress = {"running": True, "stage": STAGES[0], "detail": None, "stages": list(STAGES),
-                          "started": started}
-
-            def progress(stage: str, detail: str | None) -> None:
-                if s.generation == gen:
-                    s.progress = {"running": True, "stage": stage, "detail": detail, "stages": list(STAGES),
-                                  "started": started}
-            try:
-                result = process(connector, ProcessRequest(**req), progress,
-                                 cancelled=lambda: s.cancel_requested or s.generation != gen)
-            finally:
-                app.jobs.release()
-            log.info("process status=%s code=%s seconds=%.1f", result.status, result.error_code,
-                     time.time() - started)
-            if result.error_code == "AUTH_EXPIRED":
-                s.auth = None
-            if not app.store.alive(s) or s.generation != gen:
-                return self._json(409, {"ok": False, "error_code": "SESSION_CLEARED",
-                                        "message": "The session was cleared while processing; the result was "
-                                                   "discarded."})
-            previous_fp = s.model.manifest.get("fingerprint") if s.model else None
-            replaced = False
-            failure_extra: dict[str, Any] = {}
-            if result.ok:
-                result.release_tables()
-                s.model, s.request, replaced = result, req, True  # previous model dropped only now
-            elif result.status in ("NEEDS_MAPPING", "NO_MODEL"):
-                failure_extra = {"schema": result.schema, "report": result.report_md,
-                                 "discovery": result.manifest.get("discovery", []),
-                                 "discovery_steps": result.discovery, "audit": result.audit,
-                                 "terrain_report": result.terrain_report,
-                                 "candidate": {"source": {k: result.source.get(k) for k in ("name", "url", "id")},
-                                               "summary": result.summary, "request": {k: req.get(k) for k in (
-                                                   "source_url", "holes", "project_name", "mapping")}}}
-            elif result.discovery:  # FAILED with diagnostics (what exactly Google refused, and why)
-                failure_extra = {"discovery_steps": result.discovery}
-            s.progress = {"running": False, "stage": "done" if result.ok else "failed",
-                          "detail": result.error_code, "stages": list(STAGES), "started": started,
-                          "finished": time.time()}
-            body = {"ok": result.ok, "status": result.status, "error_code": result.error_code,
-                    "message": scrub_secrets(result.message), "replaced": replaced,
-                    "source_unchanged": (previous_fp == result.manifest.get("fingerprint")) if refresh and replaced
-                    else None, "model": self._model_info(s), **failure_extra}
-            return self._json(200 if result.ok else ERROR_HTTP.get(result.error_code or "", 422), body)
+            job = Job(app, s, req, refresh, connector, background)
+            if background:
+                threading.Thread(target=job.run_detached, name="ngm3d-job", daemon=True).start()
+                handed_off = True  # the job thread releases the session and the job slot
+                return self._json(202, {"ok": True, "accepted": True, "job_id": job.id,
+                                        "message": "Processing started."})
+            code, body = job.run()
+            return self._json(code, body)
         except SourceAccessError as exc:
             return self._json(ERROR_HTTP.get(exc.code, 502), {"ok": False, "error_code": exc.code,
                                                               "message": scrub_secrets(exc.message)})
         finally:
-            s.busy.release()
+            if not handed_off:
+                s.busy.release()
+
+    def _internal_error(self, exc: BaseException) -> None:
+        """An unexpected error while answering a request: a JSON answer with a diagnostic ID (and one
+        log line with the code location) instead of a dropped connection or a bare HTTP 500."""
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):  # the browser went away
+            return None
+        diag = secrets.token_hex(4)
+        route = urllib.parse.urlsplit(self.path).path
+        route = route if route.startswith(("/api/", "/auth/")) or route in ("/", "/healthz") else "other"
+        log.error("request failed diag=%s method=%s route=%s exception=%s location=%s", diag, self.command, route,
+                  type(exc).__name__, " <- ".join(reversed(code_location(exc))) or "-")
+        try:
+            return self._json(500, {"ok": False, "error_code": "INTERNAL_ERROR", "diagnostic": {
+                "id": diag, "category": "internal", "stage": "request", "exception_type": type(exc).__name__,
+                "resolution": RESOLUTIONS["internal"]},
+                "message": f"Internal server error ({type(exc).__name__}, diagnostic ID {diag}). Nothing was "
+                           "stored; the loaded model (if any) is unchanged."})
+        except Exception:  # the connection is gone
+            return None
+
+
+class Job:
+    """One processing run of a session: in the request (synchronous API) or in a background thread
+    (the page polls GET /api/progress and reads GET /api/job). With a background job the drillhole
+    model is stored in the session as soon as it exists; terrain is added when ready. A job stops
+    at the next step when cancelled, when the session is cleared, or at the configured time limit.
+    Everything it holds lives in the session's memory only."""
+
+    def __init__(self, app: App, s: Session, req: dict[str, Any], refresh: bool, connector: SourceConnector,
+                 background: bool):
+        self.app, self.s, self.req, self.refresh, self.connector = app, s, req, refresh, connector
+        self.background = background
+        self.id = secrets.token_hex(6)
+        self.gen = s.generation
+        self.started = time.time()
+        self.deadline = self.started + app.cfg.max_job_seconds
+        self.timed_out = False
+        self.phase: str | None = None
+        self.previous_fp = s.model.manifest.get("fingerprint") if s.model else None
+        s.cancel_requested = False
+        s.job = {"id": self.id, "state": "running", "phase": None, "http_status": None, "result": None,
+                 "started": self.started, "finished": None, "background": background}
+        self.progress(STAGES[0], None)
+
+    # ------------------------------------------------------------------ callbacks from the engine
+    def current(self) -> bool:
+        return self.s.generation == self.gen and self.app.store.alive(self.s)
+
+    def progress(self, stage: str, detail: str | None) -> None:
+        if self.s.generation == self.gen:
+            self.s.progress = {"running": True, "stage": stage, "detail": detail, "stages": list(STAGES),
+                               "started": self.started, "job_id": self.id, "phase": self.phase,
+                               "model_version": self.s.model_version}
+
+    def cancelled(self) -> bool:
+        if time.time() > self.deadline:
+            self.timed_out = True
+            return True
+        return self.s.cancel_requested or self.s.generation != self.gen
+
+    def on_model(self, res: ModelResult) -> None:
+        """The drillhole + pXRF model, before terrain: shown at once (replaces the previous model)."""
+        if not self.current():
+            return
+        res.release_tables()
+        self.s.model, self.s.request = res, self.req
+        self.s.model_version += 1
+        self.phase = "drillholes"
+        if self.s.job and self.s.job.get("id") == self.id:
+            self.s.job["phase"] = "drillholes"
+        self.s.progress = {**self.s.progress, "phase": "drillholes", "model_version": self.s.model_version}
+        log.info("job phase=drillholes job=%s seconds=%.1f", self.id, time.time() - self.started)
+
+    # ------------------------------------------------------------------ run
+    def run(self) -> tuple[int, dict[str, Any]]:
+        try:
+            result = process(self.connector, ProcessRequest(**self.req), self.progress, cancelled=self.cancelled,
+                             on_model=self.on_model if self.background else None)
+        finally:
+            self.app.jobs.release()
+        return self.finish(result)
+
+    def run_detached(self) -> None:
+        s = self.s
+        try:
+            code, body = self.run()
+        except Exception as exc:  # never lose a job silently: report it with a diagnostic ID
+            diag = secrets.token_hex(4)
+            log.error("job failed diag=%s job=%s exception=%s location=%s", diag, self.id, type(exc).__name__,
+                      " <- ".join(reversed(code_location(exc))) or "-")
+            code, body = 500, {"ok": False, "error_code": "INTERNAL_ERROR", "diagnostic": {
+                "id": diag, "category": "internal", "stage": (s.progress or {}).get("stage"),
+                "exception_type": type(exc).__name__, "resolution": RESOLUTIONS["internal"]},
+                "message": f"Internal server error ({type(exc).__name__}, diagnostic ID {diag}). Nothing was "
+                           "stored; the previous model (if any) is unchanged.", "model": Handler._model_info(s)}
+            if s.generation == self.gen:
+                s.progress = {"running": False, "stage": "failed", "detail": "INTERNAL_ERROR",
+                              "stages": list(STAGES), "started": self.started, "finished": time.time(),
+                              "job_id": self.id, "model_version": s.model_version}
+        try:
+            if s.job and s.job.get("id") == self.id:
+                s.job.update(state="done", http_status=code, result=body, finished=time.time())
+        finally:
+            s.busy.release()  # only after the result is readable: a poll never sees "idle, no result"
+
+    def finish(self, result: ModelResult) -> tuple[int, dict[str, Any]]:
+        s, req = self.s, self.req
+        diag = result.diagnostic or {}
+        if self.timed_out:
+            minutes = round(self.app.cfg.max_job_seconds / 60)
+            if result.ok:
+                result.message += f" (stopped at the {minutes}-minute processing limit)"
+            elif result.error_code == "CANCELLED":
+                result.error_code = "TIME_LIMIT"
+                result.message = (f"Processing exceeded the {minutes}-minute limit of this server and was stopped "
+                                  f"(diagnostic ID {diag.get('id')}). Nothing was stored; the previous model (if "
+                                  "any) is unchanged. Use the hole filter or a narrower folder link.")
+                diag.update(category="timeout", resolution=RESOLUTIONS["timeout"])
+        if result.error_code == "AUTH_EXPIRED":
+            s.auth = None
+        seconds = time.time() - self.started
+        if not self.current():
+            log.info("process status=%s code=SESSION_CLEARED http=409 diag=%s job=%s seconds=%.1f", result.status,
+                     diag.get("id"), self.id, seconds)
+            return 409, {"ok": False, "error_code": "SESSION_CLEARED",
+                         "message": "The session was cleared while processing; the result was discarded."}
+        replaced = self.phase == "drillholes"
+        failure_extra: dict[str, Any] = {}
+        if result.ok:
+            result.release_tables()
+            s.model, s.request, replaced = result, req, True  # previous model dropped only now
+            s.model_version += 1
+        elif result.status in ("NEEDS_MAPPING", "NO_MODEL"):
+            failure_extra = {"schema": result.schema, "report": result.report_md,
+                             "discovery": result.manifest.get("discovery", []),
+                             "discovery_steps": result.discovery, "audit": result.audit,
+                             "terrain_report": result.terrain_report,
+                             "candidate": {"source": {k: result.source.get(k) for k in ("name", "url", "id")},
+                                           "summary": result.summary, "request": {k: req.get(k) for k in (
+                                               "source_url", "holes", "project_name", "mapping")}}}
+        elif result.discovery:  # FAILED: what the run reached, read and refused, and where it stopped
+            failure_extra = {"discovery_steps": result.discovery}
+        s.progress = {"running": False, "stage": "done" if result.ok else "failed", "detail": result.error_code,
+                      "stages": list(STAGES), "started": self.started, "finished": time.time(), "job_id": self.id,
+                      "phase": "complete", "model_version": s.model_version}
+        body = {"ok": result.ok, "status": result.status, "error_code": result.error_code,
+                "message": scrub_secrets(result.message), "replaced": replaced,
+                "source_unchanged": (self.previous_fp == result.manifest.get("fingerprint"))
+                if self.refresh and replaced else None, "model": Handler._model_info(s),
+                "diagnostic": public_diagnostic(diag), **failure_extra}
+        code = 200 if result.ok else ERROR_HTTP.get(result.error_code or "", 422)
+        log.info("process status=%s code=%s http=%s diag=%s job=%s phase=%s seconds=%.1f background=%s",
+                 result.status, result.error_code, code, diag.get("id"), self.id, self.phase or "-", seconds,
+                 self.background)
+        return code, body
 
 
 # ----------------------------------------------------------------------------- factory

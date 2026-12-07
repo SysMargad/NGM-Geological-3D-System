@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 4.1.0
+engine_version: 4.2.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -63,8 +63,12 @@ server:
   session_idle_minutes: 30
   session_max_hours: 8
   max_sessions: 20
-  # Processing runs that may execute at the same time (memory bound).
-  max_concurrent_jobs: 2
+  # Processing runs that may execute at the same time (memory bound: one on a 512 MB instance).
+  max_concurrent_jobs: 1
+  # A run is stopped and reported after this long; a finished background run's answer is kept
+  # for the page to collect this long (session memory only).
+  max_job_minutes: 20
+  job_result_minutes: 15
   max_request_kb: 256
 
 discovery:
@@ -73,6 +77,13 @@ discovery:
   archive_extensions: [".zip"]
   zip_max_total_mb: 500
   zip_max_members: 5000
+  # Memory-bounded table reading (512 MB instance). A table beyond a limit is reported with the
+  # exact limitation and not used - never truncated (discovery/tables.py TableLimits).
+  limits:
+    max_file_mb: 100           # workbook / CSV size read into memory
+    max_sheet_cells: 3000000   # stored cells of one sheet or CSV
+    max_total_cells: 8000000   # table cells kept by one run
+    rss_soft_limit_mb: 400     # stop reading tables above this process memory (Linux hosts)
   csv_encodings: ["utf-8-sig", "utf-16", "cp1251", "latin-1"]
   dem_keywords: ["dem", "dtm", "dsm", "topo", "lidar", "elevation model"]
   dem_extensions: [".tif", ".tiff", ".asc", ".grd", ".xyz"]

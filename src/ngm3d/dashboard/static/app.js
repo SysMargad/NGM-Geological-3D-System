@@ -110,24 +110,24 @@
     $("vpLoading").hidden = !on;
     if (!on) { $("progressBar").style.width = "0%"; $("vpLoadingText").textContent = t("loading"); }
   }
-  async function pollProgress() {
-    try {
-      const p = await getJSON("api/progress");
-      if (!p.running) return;
-      const stages = p.stages || [];
-      const k = Math.max(0, stages.indexOf(p.stage));
-      $("progressBar").style.width = `${Math.round(((k + 0.5) / Math.max(1, stages.length)) * 100)}%`;
-      const label = `${t("st_" + p.stage)}${p.detail ? ` (${p.detail})` : ""}`;
-      $("vpLoadingText").textContent = label;
-      setStatus("busy", `${t("processing")}: ${label}`);
-    } catch (e) { /* transient */ }
+  function renderProgress(p) {
+    if (!p || !p.running) return;
+    const stages = p.stages || [];
+    const k = Math.max(0, stages.indexOf(p.stage));
+    $("progressBar").style.width = `${Math.round(((k + 0.5) / Math.max(1, stages.length)) * 100)}%`;
+    const label = `${t("st_" + p.stage)}${p.detail ? ` (${p.detail})` : ""}`;
+    $("vpLoadingText").textContent = label;
+    setStatus("busy", p.phase === "drillholes" ? `${t("drillholes_ready")} ${label}` : `${t("processing")}: ${label}`);
   }
-  function setBusy(on) {
+  async function pollProgress() {
+    try { renderProgress(await getJSON("api/progress")); } catch (e) { /* transient */ }
+  }
+  function setBusy(on, poll) {
     S.busy = on;
     ["btnGenerate", "btnRefresh", "btnClear", "btnNew", "mapApply"].forEach((id) => { $(id).disabled = on; });
     $("btnCancel").hidden = !on;
     showProgress(on);
-    if (on) { S.poll = setInterval(pollProgress, 700); pollProgress(); }
+    if (on && poll !== false) { S.poll = setInterval(pollProgress, 700); pollProgress(); }
     else if (S.poll) { clearInterval(S.poll); S.poll = null; }
   }
 
@@ -188,13 +188,62 @@
     if (!(S.session && S.session.request)) { setStatus("error", t("nothing_loaded")); return; }
     await run("api/refresh", {}, true);
   }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Processing runs as a background job on the server: the page polls its stage, draws the
+  // drillhole model as soon as it exists (terrain is still being read) and then collects the
+  // final answer. Losing contact (e.g. the server restarted after running out of memory) is
+  // reported as such - never shown as success.
   async function run(path, body, isRefresh) {
     if (S.busy) return;
-    setBusy(true);
+    setBusy(true, false);
     setStatus("busy", t("processing"));
     let res;
-    try { res = await apiPost(path, body); }
+    try {
+      res = await apiPost(path, Object.assign({}, body, { async: true }));
+      if (res.status === 202 && res.data && res.data.job_id) res = await waitForJob(res.data.job_id, isRefresh);
+    } catch (e) { res = { status: 0, data: { message: t("server_unreachable") } }; }
+    await finishRun(res, isRefresh);
+  }
+  async function follow(jobId) { // a job that was running when the page was (re)loaded
+    if (S.busy) return;
+    setBusy(true, false);
+    setStatus("busy", t("processing"));
+    let res;
+    try { res = await waitForJob(jobId, true); }
     catch (e) { res = { status: 0, data: { message: t("server_unreachable") } }; }
+    await finishRun(res, false);
+  }
+  async function waitForJob(jobId, isRefresh) {
+    let shown = 0, misses = 0;
+    const lost = { status: 0, data: { error_code: "JOB_LOST", message: t("job_lost") } };
+    for (;;) {
+      await sleep(800);
+      let p;
+      try { p = await getJSON("api/progress"); misses = 0; }
+      catch (e) {
+        if (String(e.message) === "401") return { status: 401, data: { error_code: "NOT_SIGNED_IN", message: t("sign_in_first") } };
+        if (++misses >= 45) return lost; // about half a minute without an answer
+        continue;
+      }
+      const j = p.job;
+      if (!j || j.id !== jobId) return lost;
+      if (j.state === "done") {
+        try { const r = await getJSON("api/job"); return { status: r.http_status || 500, data: r.result || {} }; }
+        catch (e) { return lost; }
+      }
+      renderProgress(p);
+      if (p.phase === "drillholes" && p.model_version && p.model_version !== shown) {
+        shown = p.model_version;
+        try {
+          await loadSession();
+          if (!isRefresh) S.tab = "discovery";
+          await loadModel(); // the drillhole + pXRF model; the overlay stays hidden while terrain is read
+          renderProgress(p);
+        } catch (e) { /* the final answer loads the model again */ }
+      }
+    }
+  }
+  async function finishRun(res, isRefresh) {
     setBusy(false);
     const d = res.data || {};
     if (d.ok) {
@@ -203,7 +252,9 @@
       try { await loadModel(); }
       catch (e) { setStatus("error", t("model_load_failed")); return; }
       const note = isRefresh ? (d.source_unchanged ? t("refreshed_unchanged") : t("refreshed")) : t("generated");
-      setStatus("ok", `${note} ${d.message || ""}`);
+      const partial = d.model && d.model.summary && d.model.summary.run_status === "PARTIAL_SUCCESS";
+      const dg = d.diagnostic && d.diagnostic.terrain ? linkButton(t("diag_btn"), () => showHtml(t("diag_title"), diagHtml(d.diagnostic.terrain))) : null;
+      setStatus(partial ? "warn" : "ok", `${note} ${d.message || ""}`, dg);
       S.candidate = null;
       if ((S.schema && S.schema.needs_confirmation)) renderMappingButton();
       return;
@@ -235,8 +286,29 @@
       S.lastFailure = d;
       setStatus("error", `${d.message}${kept}`, d.report ? linkButton(t("view_findings"), () => showText(t("validation_report"), d.report)) : null);
     } else {
-      setStatus(status === 409 || status === 429 ? "warn" : "error", `${d.message || d.error || t("failed")}${kept}`);
+      const dg = d.diagnostic && d.diagnostic.id && d.diagnostic.category !== "ok"
+        ? linkButton(t("diag_btn"), () => showHtml(t("diag_title"), diagHtml(d.diagnostic))) : null;
+      setStatus(status === 409 || status === 429 ? "warn" : "error", `${d.message || d.error || t("failed")}${kept}`, dg);
     }
+  }
+  // Diagnostic report of a failed (or partly failed) run: what failed, where, and what to do. The
+  // code location is only in the server log, under the same diagnostic ID.
+  function diagHtml(dg) {
+    if (!dg || !dg.id) return "";
+    const stage = (k) => (k ? `${tr("st_" + k, k)} (${k})` : "—");
+    const rows = [
+      ["diag_id", dg.id], ["diag_category", tr("dcat_" + (dg.category || ""), dg.category || "—")],
+      ["diag_stage", stage(dg.stage)], ["diag_last_ok", stage(dg.last_ok)],
+      ["diag_exception", dg.exception_type || dg.code || "—"], ["diag_item", dg.item || "—"],
+      ["diag_files", `${dg.files_read ?? "—"} / ${dg.files_listed ?? "—"}`],
+      ["diag_time", dg.seconds != null ? `${dg.seconds} s` : "—"],
+      ["diag_memory", dg.rss_mb != null ? `${dg.rss_mb} MB (${t("diag_peak")} ${dg.peak_rss_mb ?? "—"} MB)` : "—"],
+      ["diag_message", dg.message || "—"],
+      ["diag_resolution", tr("dres_" + (dg.category || ""), dg.resolution || "—")]];
+    let html = `<table class="grid diag">${rows.map(([k, v]) => `<tr><th>${esc(t(k))}</th><td>${esc(v)}</td></tr>`).join("")}</table>`;
+    html += `<p class="muted small">${esc(t("diag_note"))}</p>`;
+    if (dg.terrain) html += `<h4>${esc(t("diag_terrain"))}</h4>${diagHtml(dg.terrain)}`;
+    return html;
   }
   async function cancelRun() {
     const r = await apiPost("api/cancel", {});
@@ -271,8 +343,9 @@
       if (cfg.template_id !== TEMPLATE) console.warn("Model built for template", cfg.template_id);
       const [qa, manifest, schema] = await Promise.all([getJSON("api/qaqc").catch(() => null),
         getJSON("api/manifest").catch(() => null), getJSON("api/schema").catch(() => null)]);
+      const pending = (((S.session || {}).model || {}).summary || {}).terrain_status === "PENDING"; // still being read
       const [AU, DS, TR, T] = await Promise.all([getJSON("api/audit").catch(() => null), getJSON("api/discovery").catch(() => null),
-        getJSON("api/terrain_report").catch(() => null), getGzJSON("api/terrain").catch(() => null)]);
+        getJSON("api/terrain_report").catch(() => null), pending ? null : getGzJSON("api/terrain").catch(() => null)]);
       Object.assign(S, { cfg, P, qa, manifest, schema, AU, DS, TR, T, point: null, focus: [], slotMap: new Map(), _traceIdx: null });
       S.origin = localOrigin(P);
       initControls();
@@ -923,7 +996,7 @@
   function accessHtml(D, standalone) {
     const issues = (D && D.access_issues) || [], L = (D && D.listing) || {};
     const failed = D && D.run_status === "FAILED";
-    let html = `<div class="access"><h3>${standalone ? "" : esc(t("access_title"))} ${runBadge(D && D.run_status)}</h3>`;
+    let html = `<div class="access"><h3>${standalone ? "" : esc(t("access_title"))} ${issues.length ? runBadge(D && D.run_status) : ""}</h3>`;
     if (!issues.length) html += `<p class="muted">✓ ${esc(t("access_all_ok"))}</p>`;
     else {
       html += `<p class="muted small">${esc(t(failed ? "access_help_failed" : "access_help_short"))}</p>
@@ -970,7 +1043,7 @@
   function renderDiscovery() {
     const D = S.DS;
     if (!D) { $("discoveryBody").innerHTML = `<div class="muted">${esc(t("no_dataset"))}</div>`; return; }
-    const icon = { done: "✓", warning: "!", missing: "✕" };
+    const icon = { done: "✓", warning: "!", missing: "✕", pending: "…" };
     let html = `<h2>${esc(t("discovery_title"))} ${runBadge(D.run_status)}</h2>`;
     if (!(D.steps || []).length) { $("discoveryBody").innerHTML = html + accessHtml(D, true); return; }
     html += `<table class="grid steps"><tr><th></th><th>${esc(t("step"))}</th><th>n</th><th>${esc(t("details"))}</th></tr>`;
@@ -978,10 +1051,16 @@
       const files = (st.files || []).slice(0, 40).map((f) => `${driveLink(f)}${f.status ? ` <span class="muted">(${esc(f.status)}${f.used ? `, ${esc(t("used"))}` : ""})</span>` : ""}<span class="muted small"> ${esc(f.path || "")}</span>`).join("<br>");
       const more = (st.files || []).length > 40 ? `<br><span class="muted">+${(st.files || []).length - 40}</span>` : "";
       html += `<tr class="st-${esc(st.state)}"><td class="state">${icon[st.state] || ""}</td><td>${esc(t("ds_" + st.key))}</td>
-        <td class="n">${esc(st.count ?? "")}</td><td>${st.detail ? esc(st.detail) : ""}${files ? `<div class="files">${files}${more}</div>` : (st.state === "missing" ? esc(t("ds_missing")) : "")}</td></tr>`;
+        <td class="n">${esc(st.count ?? "")}</td><td>${st.detail ? esc(st.detail) : ""}${files ? `<div class="files">${files}${more}</div>` : (st.state === "missing" && !st.detail ? esc(t("ds_missing")) : "")}</td></tr>`;
     }
     html += "</table>";
     html += accessHtml(D, false);
+    if (D.diagnostic && D.diagnostic.id) html += `<h3>${esc(t("diag_title"))}</h3>${diagHtml(D.diagnostic)}`;
+    if ((D.table_failures || []).length) {
+      html += `<h3>${esc(t("ds_table_failures"))}</h3><table class="grid"><tr><th>${esc(t("file"))}</th><th>${esc(t("tables"))}</th><th>${esc(t("diag_exception"))}</th></tr>${
+        D.table_failures.map((f) => `<tr><td>${esc(f.file)}${f.sheet ? ` [${esc(f.sheet)}]` : ""}</td><td>${esc(f.kind || "")}</td><td>${esc(f.exception_type || "")}</td></tr>`).join("")}</table>`;
+    }
+    if ((D.file_reports || []).length) html += `<details><summary>${esc(t("ds_files_read"))} (${D.file_reports.length})</summary>${filesTable(D.file_reports)}</details>`;
     const sm = ((S.session || {}).model || {}).summary || {};
     html += `<p class="muted small">${esc(t("ds_resources"))}: ${esc(t("ds_read_mb"))} ${esc(sm.terrain_read_mb ?? "—")} MB · ${esc(t("ds_peak_mb"))} ${esc(sm.peak_rss_mb ?? "—")} MB</p>`;
     $("discoveryBody").innerHTML = html;
@@ -1252,9 +1331,18 @@
         <dt>ppm</dt><dd>${vals.map(([e, v]) => `${esc(e)} ${esc(fmt(v))}`).join(" · ")}</dd></dl>`;
     } else html += `<div class="muted">${esc(t("click_point_hint"))}</div>`;
     const files = (S.manifest && S.manifest.discovery) || [];
-    html += `</div></div><h2>${esc(t("source_files"))} (${files.length})</h2><table class="grid"><tr><th>${esc(t("file"))}</th><th>${esc(t("status"))}</th><th>${esc(t("tables"))}</th></tr>${files
-      .map((f) => `<tr><td>${esc(f.path)}</td><td>${esc(f.status)}</td><td>${esc((f.tables || []).map((x) => `${x.kind}${x.sheet ? "@" + x.sheet : ""} (${x.rows})`).join(", "))}</td></tr>`).join("")}</table>`;
+    html += `</div></div><h2>${esc(t("source_files"))} (${files.length})</h2>${filesTable(files)}`;
     $("sourceBody").innerHTML = html;
+  }
+  // Every file the run looked at, with its status - and, for a table beyond this server's limits,
+  // the exact limitation (nothing of such a table is used: never silently truncated).
+  function filesTable(files) {
+    const notes = (f) => [f.limit, ...(f.limits || []).map((l) => (typeof l === "string" ? l : l.message)),
+      ...(f.sheet_errors || []).map((e) => `${e.sheet || ""}: ${e.error}`)].filter(Boolean)
+      .map((x) => `<div class="muted small">${esc(x)}</div>`).join("");
+    const tables = (f) => (Array.isArray(f.tables) ? f.tables.map((x) => `${x.kind}${x.sheet ? "@" + x.sheet : ""} (${x.rows})`).join(", ") : f.tables ?? "");
+    return `<table class="grid"><tr><th>${esc(t("file"))}</th><th>${esc(t("status"))}</th><th>${esc(t("tables"))}</th></tr>${files.slice(0, 2000)
+      .map((f) => `<tr><td>${esc(f.path)}</td><td>${esc(f.status)}${notes(f)}</td><td>${esc(tables(f))}</td></tr>`).join("")}</table>`;
   }
   function renderBottom() {
     const noModelTab = S.tab === "discovery" || S.tab === "audit";
@@ -1470,6 +1558,10 @@
     }
     if (S.session && S.session.model) {
       try { await loadModel(); setStatus("ok", t("restored")); } catch (e) { /* model gone */ }
+    }
+    if (S.session && S.session.busy) { // a job of this session is still running: follow it
+      try { const p = await getJSON("api/progress"); if (p.job && p.job.state === "running") await follow(p.job.id); }
+      catch (e) { /* nothing to follow */ }
     }
     if (hp.source) {
       $("fUrl").value = hp.source;

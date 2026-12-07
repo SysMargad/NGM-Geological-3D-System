@@ -36,6 +36,8 @@ class Session:
     progress: dict[str, Any] = field(default_factory=dict)
     generation: int = 0  # bumped by clear/sign-out: a job that started earlier must not store its result
     cancel_requested: bool = False  # set by POST /api/cancel; the running job stops at its next step
+    job: dict[str, Any] | None = field(default=None, repr=False)  # current / last job: state and result
+    model_version: int = 0  # bumped whenever `model` changes (drillholes first, then with terrain)
     busy: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
@@ -46,6 +48,7 @@ class Session:
         self.model = None
         self.request = None
         self.progress = {}
+        self.job = None
         self.generation += 1
         self.cancel_requested = True  # a running job stops instead of finishing for nothing
 

@@ -154,21 +154,36 @@ def locate(readings: pd.DataFrame, trajs: dict[str, HoleTrajectory]) -> pd.DataF
     return out
 
 
+def _positive_depth(v) -> float | None:
+    """A usable trace length: finite and > 0. NaN (e.g. a hole whose readings all lack a depth),
+    infinity, None and text are not lengths - no trace is drawn for them."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if np.isfinite(f) and f > 0 else None
+
+
+MAX_TRACE_POINTS = 5000  # bounds memory for an implausible EOH (a typo such as 1e9 m)
+
+
 def trace_polylines(trajs: dict[str, HoleTrajectory], max_depth: dict[str, float],
                     step: float = 2.0) -> pd.DataFrame:
     """Hole traces from 0 to EOH (or the deepest reading when EOH is unknown)."""
     rows = []
-    for hid, tr in sorted(trajs.items()):
+    for hid, tr in sorted(trajs.items(), key=lambda kv: str(kv[0])):
         if tr.method == NONE_METHOD or tr.coord_mode == "NONE":
             continue
-        end = tr.eoh if tr.eoh else max_depth.get(hid)
-        if not end or end <= 0:
+        eoh = _positive_depth(tr.eoh)
+        end = eoh if eoh is not None else _positive_depth(max_depth.get(hid))
+        if end is None:
             continue
-        depths = np.unique(np.concatenate([np.arange(0.0, end, step), [end]]))
+        stride = max(step, end / MAX_TRACE_POINTS)
+        depths = np.unique(np.concatenate([np.arange(0.0, end, stride), [end]]))
         e, n, z, rz = tr.positions(depths)
         for d, a, b, c, r in zip(depths, e, n, z, rz):
             rows.append({"Hole_ID": hid, "Depth_m": float(d), "Easting": float(a), "Northing": float(b),
                          "Elevation": None if np.isnan(c) else float(c), "Rel_Elevation": float(r),
                          "Trajectory_Method": tr.method, "Coordinate_Mode": tr.coord_mode,
-                         "Depth_Basis": "EOH" if tr.eoh else "DEEPEST_READING"})
+                         "Depth_Basis": "EOH" if eoh is not None else "DEEPEST_READING"})
     return pd.DataFrame(rows)

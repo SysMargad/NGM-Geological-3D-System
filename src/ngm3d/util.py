@@ -39,3 +39,32 @@ def scrub_secrets(text: str) -> str:
     for p in _SECRET_PATTERNS:
         text = p.sub("[REDACTED]", text)
     return text
+
+
+def memory_mb() -> tuple[float | None, float | None]:
+    """(current RSS, peak RSS) of this process in MB on a Linux / cloud host; (None, None) elsewhere."""
+    rss = peak = None
+    try:
+        with open("/proc/self/status", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    rss = round(int(line.split()[1]) / 1024, 1)
+                elif line.startswith("VmHWM:"):
+                    peak = round(int(line.split()[1]) / 1024, 1)
+    except OSError:
+        pass
+    return rss, peak
+
+
+def release_memory() -> None:
+    """Collect garbage and hand freed heap pages back to the OS (glibc), so the memory guard
+    sees what a large file really left behind."""
+    import gc
+
+    gc.collect()
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass

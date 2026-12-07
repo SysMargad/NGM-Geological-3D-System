@@ -301,6 +301,13 @@ def test_runtime_i18n_keys_exist():
     need |= ({f"cat_{c}" for c in CATEGORIES} | {f"op_{o}" for o in OPERATIONS} | {f"res_{c.lower()}" for c in RESOLUTION}
              | {f"run_{r}" for r in ("success", "partial_success", "failed")} | {"fs_failed", "fs_skipped"}
              | {f"ak_{k}" for k in ("folder", "file", "shortcut")})
+    # v4.2: progressive terrain, table limits and the diagnostic report (categories from engine.RESOLUTIONS)
+    from ngm3d.engine import RESOLUTIONS
+
+    need |= ({f"dcat_{c}" for c in RESOLUTIONS} | {f"dres_{c}" for c in RESOLUTIONS} | {"dcat_ok"}
+             | {f"tstat_{s}" for s in ("pending", "cancelled")}
+             | {f"ds_{k}" for k in ("read_tables", "failed_stage", "limits", "table_failures", "files_read")}
+             | {"drillholes_ready", "job_lost", "diag_btn", "diag_title", "diag_note", "diag_terrain"})
     assert need - mn == set() and need - en == set()
 
 

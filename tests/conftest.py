@@ -3,10 +3,16 @@ never writes files (tests/test_acceptance.py and tests/test_server.py prove it).
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 
 import pytest
+
+# The table-reading memory guard compares the host's real process memory with a limit meant for
+# the 512 MB cloud instance; a long test session must not trip it by accident. The guard itself is
+# tested with explicit limits (tests/test_memory_bounds.py).
+os.environ.setdefault("NGM_RSS_SOFT_LIMIT_MB", "0")
 
 from ngm3d.connectors import InMemoryConnector
 from ngm3d.engine import ModelResult, ProcessRequest, process

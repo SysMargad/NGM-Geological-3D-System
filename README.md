@@ -27,6 +27,11 @@ stays the single source of truth; this repository holds source code only.
   the actual HTTP status, Google reason, operation, retries and a resolution; rate limits are
   retried with backoff and are never reported as "access denied". / Нэг дэд фолдер уншигдахгүй
   байсан ч бусдыг уншина; шалтгааныг Google-ийн бодит алдаагаар харуулна.
+- **Drillholes first, terrain second (v4.2).** The drillhole + pXRF model is shown as soon as it
+  exists; DEM / orthophoto are added afterwards and a terrain failure never removes the model.
+  Tables are read within reported memory limits (a table beyond them is listed, never truncated);
+  a failed run shows a *Diagnostic report* (stage, error type, diagnostic ID) and what it reached.
+  / Цооног эхэлж харагдана; газрын гадарга дараа нь нэмэгдэнэ.
 - **No hole is dropped silently.** Every discovered hole is listed in the *Data Completeness*
   tab with what was found for it and why it is (not) drawn in absolute 3D.
 - **pXRF ≠ assay.** Results are labelled as field screening, not laboratory assays or resources.

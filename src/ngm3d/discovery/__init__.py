@@ -12,7 +12,8 @@ from .. import config
 from ..models import RawTable, SourceFile
 from .classify import classify_table
 from .schema import SchemaMatcher, default_matcher
-from .tables import UnsupportedFile, expand_zip, locate_table, read_grids
+from ..util import release_memory
+from .tables import TableLimits, UnsupportedFile, expand_zip, iter_grids, locate_table, memory_over
 
 log = logging.getLogger(__name__)
 
@@ -65,26 +66,49 @@ def _access_issue(result: DiscoveryResult, report: dict, sf: SourceFile, exc) ->
     log.warning("A source file could not be read (%s)", exc.code)  # no names in logs
 
 
+def _limit_text(hints: dict, sheet: str | None) -> str:
+    where = f"sheet '{sheet}'" if sheet else "the file"
+    if hints.get("limit") == "SHEET_TOO_LARGE":
+        return (f"{where} has more than {hints['max_cells']:,} cells (stopped after {hints['rows_read']:,} rows) - "
+                "more than this server can hold in memory for one table. Nothing of it was used: export the "
+                "needed columns or split it into smaller files.")
+    if hints.get("limit") == "MEMORY_BUDGET":
+        return (f"{where} was not read: the server's memory reached {hints['rss_mb']} MB (limit "
+                f"{hints['rss_limit_mb']} MB) after {hints['rows_read']:,} rows. Nothing of it was used: "
+                "process fewer files at a time (hole filter) or split the file.")
+    if hints.get("limit") == "SESSION_BUDGET":
+        return (f"{where} was not read: this run already holds {hints['cells']:,} table cells (limit "
+                f"{hints['max_total_cells']:,}). Use the hole filter or a narrower folder link.")
+    return str(hints.get("limit"))
+
+
 def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
              matcher: SchemaMatcher | None = None,
              exclude: Callable[[SourceFile], bool] | None = None,
              column_map: Callable[[SourceFile], dict[str, str]] | None = None,
              kind_for: Callable[[SourceFile, str | None], str | None] | None = None,
-             on_file: Callable[[int, int, SourceFile], None] | None = None) -> DiscoveryResult:
-    """Read every tabular file in memory and locate its tables.
+             on_file: Callable[[int, int, SourceFile], None] | None = None,
+             limits: TableLimits | None = None) -> DiscoveryResult:
+    """Read every tabular file in memory and locate its tables - one file and one sheet at a time.
 
     column_map / kind_for apply user-confirmed column roles and table kinds (schema mapping);
-    on_file(i, n, file) reports progress. File bytes are released after parsing."""
+    on_file(i, n, file) reports progress. File bytes are released after parsing. A file or sheet
+    beyond the limits (TableLimits) is reported with the exact limitation, never truncated; a
+    sheet that cannot be parsed is reported and the other sheets and files are still read."""
     from ..parsers.pxrf_adapters import select_adapter
 
     matcher = matcher or default_matcher()
     cfg = config.system()["discovery"]
+    lim = limits or TableLimits.from_config()
     tabular = set(cfg.get("tabular_extensions", [])) | {".gsheet"}
     archives = set(cfg.get("archive_extensions", []))
     max_bytes = int(config.system().get("google_drive", {}).get("max_file_mb", 250)) * 1024 * 1024
+    max_table_bytes = lim.max_file_mb * 1024 * 1024
     result = DiscoveryResult()
+    cells_kept = 0
 
-    queue: list[tuple[SourceFile, bytes | None]] = [(f, None) for f in files]
+    # an entry is (file, None) - fetched from the source - or (archive member, loader)
+    queue: list[tuple[SourceFile, Callable[[], bytes] | bytes | None]] = [(f, None) for f in files]
     done = 0
     while queue:
         sf, data = queue.pop(0)
@@ -104,57 +128,133 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
         if ext not in tabular and ext not in archives:
             report["status"] = "SKIPPED_NON_TABULAR"
             continue
-        if data is None and sf.size and sf.size > max_bytes:  # e.g. a zipped photo archive in a master project
+        if not isinstance(data, bytes) and sf.size and sf.size > max_bytes:  # e.g. a zipped photo archive
             report["status"] = "SKIPPED_TOO_LARGE"
+            report["limit"] = (f"The file is {sf.size / 1048576:.0f} MB; this server downloads files up to "
+                               f"{max_bytes / 1048576:.0f} MB.")
+            continue
+        if ext in tabular and not isinstance(data, bytes) and sf.size and sf.size > max_table_bytes:
+            report["status"] = "SKIPPED_TABLE_LIMIT"
+            report["limit"] = (f"The file is {sf.size / 1048576:.0f} MB; this server reads tables up to "
+                               f"{lim.max_file_mb:.0f} MB. Nothing of it was used: export the needed sheet / "
+                               "columns or split the file.")
+            continue
+        if ext in tabular and cells_kept >= lim.max_total_cells:
+            report["status"] = "SKIPPED_SESSION_BUDGET"
+            report["limit"] = _limit_text({"limit": "SESSION_BUDGET", "cells": cells_kept,
+                                           "max_total_cells": lim.max_total_cells}, None)
+            continue
+        rss = memory_over(lim.rss_soft_limit_mb)
+        if rss is not None:
+            report["status"] = "SKIPPED_MEMORY_BUDGET"
+            report["limit"] = (f"Not read: the server's memory is at {rss} MB (limit {lim.rss_soft_limit_mb:.0f} "
+                               "MB). Process fewer files at a time (hole filter) or a narrower folder link.")
+            log.warning("table file skipped: memory budget (rss_mb=%s)", rss)  # no names in logs
             continue
         try:
             if data is None:
                 data = fetch(sf)
+            elif callable(data):
+                data = data()
             result.content_sha256[sf.file_id] = hashlib.sha256(data).hexdigest()
             if ext in archives:
                 members = expand_zip(sf, data)
                 queue.extend(members)
                 report["status"] = f"ARCHIVE_EXPANDED ({len(members)} members)"
                 continue
-            grids = read_grids(sf, data)
+            found, limited, failed = _read_tables(sf, data, matcher, lim, lim.max_total_cells - cells_kept, report,
+                                                  result, column_map, kind_for, select_adapter)
         except UnsupportedFile as exc:
             report["status"] = f"UNSUPPORTED: {exc}"
+            continue
+        except MemoryError:
+            data = None
+            release_memory()
+            report["status"] = "SKIPPED_MEMORY_BUDGET"
+            report["limit"] = ("The server ran out of memory reading this file. Nothing of it was used: export the "
+                               "needed sheet / columns or split the file.")
+            log.warning("table file skipped: out of memory")
             continue
         except Exception as exc:  # keep going: one bad file must not stop the import
             if exc.__class__.__name__ == "SourceAccessError":
                 _access_issue(result, report, sf, exc)  # re-raises errors that affect every request
                 continue
+            if exc.__class__.__name__ in ("ProcessingError", "ReadLimit"):  # cancellation / time limit
+                raise
             report["status"] = f"ERROR: {type(exc).__name__}"
             log.warning("Could not read a source file (%s)", type(exc).__name__)  # no names in logs
             continue
-        found = 0
-        for sheet, rows, hints in grids:
+        finally:
+            data = None
+        cells_kept += sum(t["rows"] * len(t["columns_all"]) for t in report["tables"])
+        for t in report["tables"]:
+            t.pop("columns_all", None)
+        report["status"] = ("PARSED" if found and not (limited or failed) else
+                            "PARSED_PARTLY" if found else
+                            "LIMIT_EXCEEDED" if limited else
+                            f"ERROR: {report['sheet_errors'][0]['error']}" if failed else "NO_TABLE_FOUND")
+        if sf.size and sf.size > 5 * 1048576:
+            release_memory()  # large file: hand its memory back before the next one
+    return result
+
+
+def _read_tables(sf, data, matcher, lim, cells_left, report, result, column_map, kind_for,
+                 select_adapter) -> tuple[int, int, int]:
+    """Locate, map and classify the tables of one file, one sheet at a time. Returns (tables
+    found, sheets over a limit, sheets that failed)."""
+    found = limited = failed = 0
+    max_cells = max(0, min(lim.max_sheet_cells, cells_left))
+    for sheet, rows, hints in iter_grids(sf, data, matcher, max_cells, lim.rss_soft_limit_mb):
+        if rows is None:
+            limited += 1
+            if max_cells < lim.max_sheet_cells and hints.get("limit") == "SHEET_TOO_LARGE":
+                hints = {"limit": "SESSION_BUDGET", "cells": lim.max_total_cells - cells_left,
+                         "max_total_cells": lim.max_total_cells}
+            report.setdefault("limits", []).append({"sheet": sheet, "code": hints.get("limit"),
+                                                    "message": _limit_text(hints, sheet)})
+            log.warning("table sheet not read: %s", hints.get("limit"))  # code only - no names
+            continue
+        try:
             table = locate_table(sf, sheet, rows, matcher, hints)
-            if table is None:
-                continue
+        except MemoryError:
+            raise
+        except Exception as exc:  # one malformed sheet must not stop the file or the import
+            failed += 1
+            report.setdefault("sheet_errors", []).append({"sheet": sheet, "error": type(exc).__name__})
+            log.warning("Could not read a source sheet (%s)", type(exc).__name__)
+            continue
+        finally:
+            rows = None
+        if table is None:
+            continue
+        try:
             if column_map:
                 table.apply_column_map(column_map(sf))
             if len(table.value_elements()) >= 2:
                 select_adapter(table)
             classify_table(table)
-            forced = kind_for(sf, sheet) if kind_for else None
-            if forced:
-                table.kind = "ignored" if forced == "ignore" else forced
-                table.notes.append(f"kind_confirmed:{forced}")
-            headers = [c for c in table.frame.columns if c != "__row__"]
-            report["tables"].append({
-                "sheet": sheet, "kind": table.kind, "rows": int(len(table.frame)),
-                "header_row": table.header_row + 1, "instrument_profile": table.instrument_profile,
-                "kind_confirmed": bool(forced),
-                "columns": headers[:MAX_REPORTED_COLUMNS],
-                "mapped": {c: s for c, s in table.column_map.items() if c in headers[:MAX_REPORTED_COLUMNS]},
-                "elements": sorted({e.analyte for e in table.value_elements()}),
-            })
-            result.tables.append(table)
-            found += 1
-        report["status"] = "PARSED" if found else "NO_TABLE_FOUND"
-        del data
-    return result
+        except Exception as exc:
+            failed += 1
+            report.setdefault("sheet_errors", []).append({"sheet": sheet, "error": type(exc).__name__})
+            log.warning("Could not classify a source table (%s)", type(exc).__name__)
+            continue
+        forced = kind_for(sf, sheet) if kind_for else None
+        if forced:
+            table.kind = "ignored" if forced == "ignore" else forced
+            table.notes.append(f"kind_confirmed:{forced}")
+        headers = [c for c in table.frame.columns if c != "__row__"]
+        report["tables"].append({
+            "sheet": sheet, "kind": table.kind, "rows": int(len(table.frame)),
+            "header_row": table.header_row + 1, "instrument_profile": table.instrument_profile,
+            "kind_confirmed": bool(forced),
+            "columns": headers[:MAX_REPORTED_COLUMNS], "columns_all": headers,
+            "mapped": {c: s for c, s in table.column_map.items() if c in headers[:MAX_REPORTED_COLUMNS]},
+            "elements": sorted({e.analyte for e in table.value_elements()}),
+        })
+        result.tables.append(table)
+        found += 1
+        cells_left -= int(len(table.frame)) * len(headers)
+    return found, limited, failed
 
 
 def file_matches(sf: SourceFile, pattern: str) -> bool:

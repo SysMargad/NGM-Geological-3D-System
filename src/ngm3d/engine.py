@@ -13,11 +13,14 @@ for every dataset: nothing here is specific to one project.
 from __future__ import annotations
 
 import fnmatch
+import gc
 import hashlib
 import json
 import logging
 import re
+import secrets
 import time
+import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -36,10 +39,10 @@ from .normalization.areas import areas_from_paths, assign_areas, clean_folder_na
 from .normalization.overrides import TABLE_KINDS
 from .parsers.sample_id import _GENERIC_HOLE_RE, SampleIdParser, canon_hole_id
 from .terrain import TerrainResult, build_terrain
-from .terrain.classify import OVERRIDE_ROLES, descend_folder, keep_file
+from .terrain.classify import OVERRIDE_ROLES, descend_folder, is_raster, keep_file
 from .terrain.drive_io import ReadLimit
 from .trajectory import build_trajectories, detect_dip_convention, locate, trace_polylines
-from .util import fingerprint, scrub_secrets, utcnow
+from .util import fingerprint, memory_mb, scrub_secrets, utcnow
 from .validation.audit import audit_summary, hole_audit, holes_in_paths
 from .validation.completeness import completeness
 from .validation.qaqc import apply_qaqc
@@ -50,8 +53,10 @@ from .visualization.stats import element_statistics
 
 log = logging.getLogger(__name__)
 
-STAGES = ("validate_url", "verify_access", "discover_files", "read_tables", "normalise", "terrain", "qaqc_xyz",
-          "build_model")
+# Progressive order: the drillhole + pXRF model is built (and, with `on_model`, handed out) before
+# terrain; terrain then updates the model. A terrain failure never removes the drillhole model.
+STAGES = ("validate_url", "verify_access", "discover_files", "read_tables", "normalise", "qaqc_xyz",
+          "build_model", "terrain", "terrain_model")
 ProgressFn = Callable[[str, "str | None"], None]
 STATUSES = ("MODEL_READY", "NEEDS_MAPPING", "NO_MODEL", "FAILED")
 
@@ -138,6 +143,9 @@ class ModelResult:
     discovery: dict[str, Any] = field(default_factory=dict)  # listing statistics and discovery checklist
     timings: dict[str, float] = field(default_factory=dict)
     base_tables: dict[str, pd.DataFrame] = field(default_factory=dict, repr=False)
+    # run record / failure report: diagnostic ID, stage, exception type, code location, memory, timing
+    diagnostic: dict[str, Any] = field(default_factory=dict)
+    phase: str = "complete"  # "drillholes": handed out before terrain (progressive); "complete": final
 
     @property
     def ok(self) -> bool:
@@ -197,6 +205,8 @@ class _Progress:
     def __init__(self, fn: ProgressFn | None, timings: dict[str, float],
                  cancelled: Callable[[], bool] | None = None):
         self.fn, self.timings = fn, timings
+        self.last_ok: str | None = None  # last stage that completed (diagnostics)
+        self.failed_stage: str | None = None
         self.cancelled = cancelled or (lambda: False)
         self.stage: str | None = None
         self.t0 = time.perf_counter()
@@ -206,6 +216,8 @@ class _Progress:
             raise ProcessingError("CANCELLED", "Processing was cancelled. Nothing was stored; the previous model "
                                                "(if any) is unchanged.")
         if stage != self.stage:
+            if self.stage:
+                self.last_ok = self.stage
             self.close()
             self.stage, self.t0 = stage, time.perf_counter()
         if self.fn:
@@ -220,48 +232,174 @@ class _Progress:
             self.stage = None
 
 
-def _failure_location(exc: BaseException) -> str:
-    tb = exc.__traceback__
-    while tb and tb.tb_next:
-        tb = tb.tb_next
-    if not tb:
-        return "?"
-    return f"{tb.tb_frame.f_code.co_filename.rsplit('ngm3d', 1)[-1]}:{tb.tb_lineno}"
+# ----------------------------------------------------------------------------- diagnostics
+RESOLUTIONS = {
+    "internal": "A processing step failed on this data (a software defect, not a problem of your access). What was "
+                "read before the failure is listed below. Send the diagnostic ID to the maintainer: the server log "
+                "holds the code location under the same ID (no data values).",
+    "memory": "The server ran out of memory at this step (the instance has limited RAM). Large workbooks or CSV "
+              "files are listed below with their status: export only the needed sheet / columns, or split the "
+              "file. A larger instance is a paid option and needs approval.",
+    "timeout": "The run exceeded the processing time limit. Retry; if it repeats, the listed large files are the "
+               "likely cause.",
+    "cancelled": "The run was cancelled. Nothing was stored; the previous model (if any) is unchanged.",
+    "input": "Check the link and the folder content described in the message.",
+    "drive": "See the Google Drive access diagnostics below.",
+}
+
+
+def code_location(exc: BaseException, depth: int = 6) -> list[str]:
+    """Where an exception happened: the application's own frames (file:line function) and the
+    library function reached last. Code locations only - never messages or data values."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    norm = [(f.filename.replace("\\", "/"), f.lineno, f.name) for f in frames]
+    out = [f"{fn.rsplit('/ngm3d/', 1)[-1]}:{ln} {name}" for fn, ln, name in norm if "/ngm3d/" in fn][-depth:]
+    if norm and "/ngm3d/" not in norm[-1][0]:
+        fn, _, name = norm[-1]
+        out.append(f"[{fn.rsplit('/', 2)[-2] if fn.count('/') >= 2 else fn}] {name}")
+    return out
+
+
+class _RunState:
+    """How far a run got: the basis of the report when it fails or stops."""
+
+    def __init__(self) -> None:
+        self.root = None
+        self.listing: dict[str, Any] = {}
+        self.disc: DiscoveryResult | None = None
+        self.files: list[SourceFile] = []
+        self.files_read = 0
+        self.item: str | None = None  # file being processed - shown to the signed-in user only
+        self.delivered: ModelResult | None = None  # drillhole model already handed out (progressive)
+
+
+def _diagnostic(diag_id: str, category: str, step: _Progress, st: _RunState, exc: BaseException | None,
+                t0: float, resolution: str | None = None) -> dict[str, Any]:
+    rss, peak = memory_mb()
+    d: dict[str, Any] = {
+        "id": diag_id, "category": category, "stage": step.stage or step.failed_stage, "last_ok": step.last_ok,
+        "exception_type": type(exc).__name__ if exc is not None else None, "code": getattr(exc, "code", None),
+        "location": code_location(exc) if exc is not None and category in ("internal", "memory") else [],
+        "item": st.item, "files_listed": len(st.files), "files_read": st.files_read,
+        "seconds": round(time.perf_counter() - t0, 1), "rss_mb": rss, "peak_rss_mb": peak,
+        "resolution": RESOLUTIONS.get(category, "") if resolution is None else resolution}
+    if exc is not None:  # shown to the signed-in user only (it may quote a cell value); never logged
+        d["message"] = scrub_secrets(str(getattr(exc, "message", None) or exc))[:300]
+    return d
+
+
+def public_diagnostic(d: dict | None) -> dict[str, Any]:
+    """A diagnostic as the signed-in user sees it: without code locations (those are in the server
+    log under the same diagnostic ID)."""
+    if not d:
+        return {}
+    out = {k: v for k, v in d.items() if k != "location"}
+    if isinstance(out.get("terrain"), dict):
+        out["terrain"] = {k: v for k, v in out["terrain"].items() if k != "location"}
+    return out
+
+
+def _failed_discovery(connector: SourceConnector, st: _RunState, issues: list[dict], diag: dict) -> dict[str, Any]:
+    """The Discovery & Processing report of a run that failed: what was reached, read and refused."""
+    listing = {k: v for k, v in st.listing.items() if k not in ("access_issues", "file_tiers", "paths")}
+    access = list(issues) + [dict(i) for i in st.listing.get("access_issues", [])]
+    if st.disc is not None:
+        access += [dict(i) for i in st.disc.access_issues]
+    steps: list[dict[str, Any]] = []
+    if st.root is not None:
+        steps.append({"key": "project", "state": "done", "count": None, "detail": st.root.name})
+    if st.listing:
+        steps.append({"key": "listing", "state": "done", "count": st.listing.get("kept"),
+                      "detail": f"{st.listing.get('folders', 0)} folders, {st.listing.get('items', 0)} items listed"})
+    if st.disc is not None:
+        kinds = ", ".join(f"{k} {v}" for k, v in sorted(st.disc.kinds_summary().items()))
+        steps.append({"key": "read_tables", "state": "done", "count": len(st.disc.file_reports),
+                      "detail": f"{len(st.disc.tables)} tables ({kinds or 'none'})"})
+    steps.append({"key": "failed_stage", "state": "missing", "count": None,
+                  "detail": f"{diag.get('stage') or '?'}: {diag.get('exception_type') or diag.get('code') or ''} "
+                            f"(diagnostic {diag.get('id')})"})
+    files = [{"path": r.get("path"), "status": r.get("status"), "tables": len(r.get("tables") or []),
+              "limit": r.get("limit"), "limits": [x.get("message") for x in r.get("limits") or []],
+              "sheet_errors": r.get("sheet_errors") or []}
+             for r in (st.disc.file_reports if st.disc is not None else [])][:500]
+    return {"source_type": getattr(connector, "source_type", ""), "steps": steps, "listing": listing,
+            "access_issues": access, "run_status": "FAILED", "diagnostic": public_diagnostic(diag),
+            "file_reports": files}
+
+
+def _log_run(result: "ModelResult", d: dict[str, Any]) -> None:
+    """One structured line per run - run ID, codes, counts, timing, memory, code location; no
+    names, links, Drive IDs, values or messages."""
+    s = result.summary or {}
+    line = ("run diag=%s status=%s code=%s run_status=%s category=%s stage=%s last_ok=%s exception=%s "
+            "seconds=%s rss_mb=%s peak_mb=%s files_listed=%s files_read=%s drive_issues=%s location=%s")
+    args = (d.get("id"), result.status, result.error_code, s.get("run_status") or ("FAILED" if not result.ok else None),
+            d.get("category"), d.get("stage"), d.get("last_ok"), d.get("exception_type"), d.get("seconds"),
+            d.get("rss_mb"), d.get("peak_rss_mb"), d.get("files_listed"), d.get("files_read"),
+            s.get("access_issues_by_category") or d.get("drive_category") or {},
+            " <- ".join(reversed(d.get("location") or [])) or "-")
+    (log.error if d.get("category") in ("internal", "memory") else log.info)(line, *args)
 
 
 # ----------------------------------------------------------------------------- entry point
 def process(connector: SourceConnector, req: ProcessRequest, progress: ProgressFn | None = None,
-            cancelled: Callable[[], bool] | None = None) -> ModelResult:
+            cancelled: Callable[[], bool] | None = None,
+            on_model: Callable[["ModelResult"], None] | None = None) -> ModelResult:
     """Run the whole live pipeline. Never raises for data or access problems: the outcome is
-    in ModelResult.status / error_code / message (messages contain no credentials).
-    `cancelled()` returning True stops the run at the next step (status FAILED, CANCELLED)."""
+    in ModelResult.status / error_code / message (messages contain no credentials); a failed
+    run carries `diagnostic` and the Discovery & Processing report of what it reached.
+    `cancelled()` returning True stops the run at the next step (status FAILED, CANCELLED).
+    `on_model(result)` receives the drillhole + pXRF model as soon as it exists - before terrain
+    is read - so it can be shown at once; the returned result is the final one (with terrain)."""
     timings: dict[str, float] = {}
     step = _Progress(progress, timings, cancelled)
+    st = _RunState()
+    diag_id = secrets.token_hex(4)
+    t0 = time.perf_counter()
     try:
-        result = _process(connector, req, step)
-    except (SourceAccessError, ProcessingError) as exc:
+        result = _process(connector, req, step, st, on_model, diag_id, t0)
+        result.diagnostic = {**_diagnostic(diag_id, "ok", step, st, None, t0, ""), **result.diagnostic}
+    except SourceAccessError as exc:
         result = ModelResult("FAILED", scrub_secrets(exc.message), exc.code)
-        detail = getattr(exc, "detail", None)
-        if isinstance(exc, SourceAccessError):  # what exactly failed, for the diagnostics panel
-            issue = {**(detail or {}), "code": exc.code, "message": scrub_secrets(exc.message)}
-            issue.setdefault("resolution", RESOLUTION.get(exc.code, ""))
-            issue.setdefault("final_status", "FAILED")
-            issue.setdefault("essential", True)
-            result.discovery = {"source_type": getattr(connector, "source_type", ""), "steps": [],
-                                "access_issues": [issue], "run_status": "FAILED", "listing": {}}
-    except ReadLimit:  # raised only for a cancellation during terrain reads
+        issue = {**(exc.detail or {}), "code": exc.code, "message": scrub_secrets(exc.message)}
+        issue.setdefault("resolution", RESOLUTION.get(exc.code, ""))
+        issue.setdefault("final_status", "FAILED")
+        issue.setdefault("essential", True)
+        result.diagnostic = _diagnostic(diag_id, "drive", step, st, exc, t0, issue["resolution"])
+        result.diagnostic["drive_category"] = issue.get("category")
+        result.discovery = _failed_discovery(connector, st, [issue], result.diagnostic)
+    except ProcessingError as exc:
+        cat = {"CANCELLED": "cancelled", "TIME_LIMIT": "timeout"}.get(exc.code, "input")
+        result = ModelResult("FAILED", scrub_secrets(exc.message), exc.code)
+        result.diagnostic = _diagnostic(diag_id, cat, step, st, exc, t0)
+        result.discovery = _failed_discovery(connector, st, [], result.diagnostic)
+    except ReadLimit as exc:  # raised only for a cancellation during terrain reads
         result = ModelResult("FAILED", "Processing was cancelled. Nothing was stored; the previous model "
                                        "(if any) is unchanged.", "CANCELLED")
-    except Exception as exc:  # unexpected: class + code location only (messages may quote cell values)
-        log.error("Processing failed: %s at %s", type(exc).__name__, _failure_location(exc))
-        result = ModelResult("FAILED", f"Internal processing error ({type(exc).__name__}). Nothing was stored; "
-                                       "the previous model (if any) is unchanged.", "INTERNAL_ERROR")
+        result.diagnostic = _diagnostic(diag_id, "cancelled", step, st, exc, t0)
+        result.discovery = _failed_discovery(connector, st, [], result.diagnostic)
+    except MemoryError as exc:
+        gc.collect()
+        result = ModelResult("FAILED", f"The server ran out of memory during '{step.stage}' (diagnostic ID "
+                                       f"{diag_id}). Nothing was stored; the previous model (if any) is unchanged.",
+                             "OUT_OF_MEMORY")
+        result.diagnostic = _diagnostic(diag_id, "memory", step, st, exc, t0)
+        result.discovery = _failed_discovery(connector, st, [], result.diagnostic)
+    except Exception as exc:  # unexpected: the report names stage, exception type and code location
+        result = ModelResult("FAILED", f"Internal processing error during '{step.stage}' ({type(exc).__name__}, "
+                                       f"diagnostic ID {diag_id}). Nothing was stored; the previous model (if any) "
+                                       "is unchanged.", "INTERNAL_ERROR")
+        result.diagnostic = _diagnostic(diag_id, "internal", step, st, exc, t0)
+        result.discovery = _failed_discovery(connector, st, [], result.diagnostic)
     step.close()
     result.timings = timings
+    _log_run(result, result.diagnostic)
     return result
 
 
-def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -> ModelResult:
+def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, st: _RunState,
+             on_model: Callable[["ModelResult"], None] | None = None, diag_id: str = "",
+             t0: float = 0.0) -> ModelResult:
     step("validate_url")
     try:
         parse_drive_url(req.source_url)
@@ -271,31 +409,138 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
 
     step("verify_access")
     root = connector.resolve(req.source_url)
-    source = {"type": root.source_type, "id": root.id, "name": root.name, "kind": root.kind, "url": req.source_url}
+    st.root = root
     ov = Overrides.from_dict(req.mapping)
     filt = _hole_filter(req.holes)
 
+    # Stage 1: relevant source metadata (scan scope: drilling / drone / raw-data folders first,
+    # administration and budget folders never entered, other acquisition folders only for
+    # relevant files - discovery/scope.py)
     step("discover_files")
-    listing: dict[str, Any] = {}
-    # scan scope: drilling / drone / raw-data folders first, administration and budget folders
-    # never entered, other acquisition folders only for relevant files (discovery/scope.py)
+    listing = st.listing
     files = connector.list_tree(root, keep_file, descend_folder, listing,
                                 progress=lambda nf, nk: step("discover_files", f"{nf} folders · {nk} files"),
                                 scope=ScanScope())
+    st.files = files
     file_tiers: dict[str, int] = listing.pop("file_tiers", {}) or {}
     manifest_files = [f.manifest_entry() for f in sorted(files, key=lambda f: (f.path, f.name, f.file_id))]
     if not files:
         raise ProcessingError("EMPTY_SOURCE", f"No data files (tables or rasters) were found under '{root.name}'. "
                                               "Check that the link points to the project folder.")
-    source_fp = fingerprint([(f["file_id"], f["checksum"] or f["modified_time"] or f["size"]) for f in manifest_files]
-                            + [sorted(req.holes or []), ov.raw])
 
+    # Stage 2: collar / survey / pXRF tables, one file at a time (bounded, in memory)
     step("read_tables", f"0/{len(files)}")
+
+    def on_file(i: int, n: int, sf: SourceFile) -> None:
+        st.item, st.files_read = sf.full_path, i - 1
+        step("read_tables", f"{i}/{n}")
     disc = discover(files, connector.fetch, exclude=ov.is_excluded, column_map=ov.column_map_for,
-                    kind_for=ov.kind_for, on_file=lambda i, n, sf: step("read_tables", f"{i}/{n}"))
+                    kind_for=ov.kind_for, on_file=on_file)
+    st.disc, st.item, st.files_read = disc, None, len(disc.file_reports)
+    gc.collect()  # file bytes and raw grids of the read phase are released here
 
     step("normalise")
-    built = _normalise(disc, files, ov, filt, connector, step, listing.pop("paths", []))
+    tables = _normalise_tables(disc, files, ov, filt, connector)
+    ctx = {"root": root, "req": req, "ov": ov, "filt": filt, "files": files, "manifest_files": manifest_files,
+           "listing": listing, "file_tiers": file_tiers, "disc": disc, "other_paths": listing.pop("paths", []),
+           "source_fp": fingerprint([(f["file_id"], f["checksum"] or f["modified_time"] or f["size"])
+                                     for f in manifest_files] + [sorted(req.holes or []), ov.raw])}
+
+    # Stage 3: the drillhole + pXRF model, without waiting for terrain
+    has_rasters = any(is_raster(f) for f in files)
+    pending = TerrainResult(status="PENDING" if has_rasters else "NO_TERRAIN",
+                            message="Terrain is read after the drillhole model is shown." if has_rasters else
+                            "No raster (DEM, DSM or orthophoto) was found under the folder.")
+    step("qaqc_xyz")
+    built = _finish(tables, pending, ctx)
+    step("build_model")
+    result: ModelResult | None = None
+    if on_model is not None and has_rasters:
+        result = _assemble(ctx, built)
+        if result.ok:
+            result.phase = "drillholes"
+            st.delivered = result
+            on_model(result)
+
+    # Stages 4-8: terrain sources, DEM, orthophoto, DEM-derived collar elevations, updated scene.
+    # Optional: a failure here keeps the drillhole model and reports the terrain problem.
+    try:
+        step("terrain")
+        terrain = build_terrain(connector, files, tables["collars"], tables["crs"], ov.terrain_roles,
+                                progress=lambda d: step("terrain", d), cancelled=step.cancelled)
+        step("terrain_model")
+        # DEM samples / derived elevations change collars and audit reasons: recompute; otherwise
+        # only the terrain state changes
+        final = _assemble(ctx, _finish(tables, terrain, ctx) if (terrain.filled or terrain.samples)
+                          else {**built, "terrain": terrain})
+    except (ProcessingError, ReadLimit) as exc:  # cancellation / time limit
+        if st.delivered is None:
+            raise
+        cancelled = getattr(exc, "code", "") == "CANCELLED"
+        return _terrain_stopped(st.delivered, "CANCELLED" if cancelled else "FAILED",
+                                "Terrain was cancelled; the drillhole model is complete without it." if cancelled else
+                                f"Terrain stopped ({getattr(exc, 'code', '')}); the drillhole model is shown "
+                                "without it.")
+    except Exception as exc:  # incl. MemoryError and Drive errors: terrain never removes the model
+        gc.collect()
+        d = _diagnostic(diag_id, "memory" if isinstance(exc, MemoryError) else "internal", step, st, exc, t0)
+        log.error("terrain stage failed diag=%s exception=%s location=%s", diag_id, type(exc).__name__,
+                  " <- ".join(reversed(d["location"])) or "-")
+        if result is None:
+            result = _assemble(ctx, built)
+        return _terrain_stopped(result, "FAILED", f"Terrain could not be applied ({type(exc).__name__}, diagnostic "
+                                                  f"ID {diag_id}); the drillhole model is shown without it.", d)
+    final.phase = "complete"
+    return final
+
+
+def _terrain_stopped(result: ModelResult, status: str, message: str, diag: dict | None = None) -> ModelResult:
+    """The drillhole model with a terrain stage that stopped (cancelled / failed)."""
+    result.phase = "complete"
+    result.terrain_report = {**(result.terrain_report or {}), "status": status, "message": message}
+    result.terrain_gz = None
+    result.summary["terrain_status"] = status
+    if result.summary.get("run_status") == "SUCCESS":
+        result.summary["run_status"] = "PARTIAL_SUCCESS"
+    disc = result.discovery
+    for stp in disc.get("steps", []):
+        if stp.get("key") in ("terrain", "dem", "ortho") and stp.get("state") == "pending":
+            stp.update(state="warning", detail=message)
+    disc["run_status"] = result.summary.get("run_status")
+    if diag:
+        result.diagnostic = {**result.diagnostic, "terrain": diag}
+        disc["diagnostic"] = public_diagnostic(diag)
+    result.message = result.message.replace(" Terrain (DEM / orthophoto) is being added.", "") + " " + message
+    return result
+
+
+# table files this server could not hold (memory / size / cell budget): reported, never truncated
+_LIMIT_STATUSES = ("SKIPPED_TABLE_LIMIT", "SKIPPED_SESSION_BUDGET", "SKIPPED_MEMORY_BUDGET", "LIMIT_EXCEEDED")
+
+
+def _limited_files(disc: DiscoveryResult) -> list[dict]:
+    return [r for r in disc.file_reports if r.get("limits") or r.get("status") in _LIMIT_STATUSES]
+
+
+def _limits_step(limited: list[dict]) -> dict[str, Any]:
+    files = []
+    for r in limited[:200]:
+        path = r.get("path") or ""
+        folder, _, name = path.rpartition("/")
+        fid = r.get("file_id") or ""
+        files.append({"name": name or path, "path": folder, "file_id": None if "!" in fid else fid,
+                      "status": r.get("status")})
+    first = limited[0].get("limit") or ((limited[0].get("limits") or [{}])[0]).get("message") or ""
+    return {"key": "limits", "state": "warning", "count": len(limited), "files": files,
+            "detail": f"Not used - beyond this server's memory limits (each file's limitation is listed under "
+                      f"Source files). First: {first}"}
+
+
+def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
+    """Summary, schema report, browser payload, report and discovery checklist of one model."""
+    root, req, files, disc, listing, filt = (ctx["root"], ctx["req"], ctx["files"], ctx["disc"], ctx["listing"],
+                                             ctx["filt"])
+    source = {"type": root.source_type, "id": root.id, "name": root.name, "kind": root.kind, "url": req.source_url}
     terrain: TerrainResult = built["terrain"]
     _label_patches(terrain, built["areas"])
     summary = _summary(built, disc, files)
@@ -303,8 +548,11 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
     summary["folders_listed"] = listing.get("folders")
     summary["folders_skipped"] = listing.get("skipped_folders")
     summary["items_listed"] = listing.get("items")
-    access = _access_issues(listing, disc, terrain, files, file_tiers)
+    access = _access_issues(listing, disc, terrain, files, ctx["file_tiers"])
     summary.update(_access_summary(listing, access))
+    summary["tables_not_processed"] = len(built.get("table_failures") or [])
+    limited = _limited_files(disc)
+    summary["files_over_limits"] = len(limited)
     schema = schema_report(disc, built)
 
     abs_areas = sorted({a for a, src in built["areas"].values() if src != "hole_prefix"})
@@ -333,18 +581,26 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
         message = "No 3D model could be built: " + "; ".join(_no_model_reasons(disc, built, summary)) + "."
         if status == "NEEDS_MAPPING":
             message += " Confirm the schema mapping to continue."
+    problems = len(access) + summary["tables_not_processed"] + len(limited)
     run_status = ("FAILED" if status != "MODEL_READY" and not placeable else
-                  "PARTIAL_SUCCESS" if access else "SUCCESS")
+                  "PARTIAL_SUCCESS" if problems else "SUCCESS")
     summary["run_status"] = run_status
-    if status == "MODEL_READY" and access:
+    if status == "MODEL_READY" and problems:
         essential = sum(1 for i in access if i.get("essential"))
-        message = (f"Partial success: {len(access)} Google Drive item(s) could not be read"
-                   + (f", {essential} of them in drilling/terrain folders" if essential else "")
-                   + " - see Discovery → Google Drive access. " + message)
+        parts = []
+        if access:
+            parts.append(f"{len(access)} Google Drive item(s) could not be read"
+                         + (f", {essential} of them in drilling/terrain folders" if essential else ""))
+        if summary["tables_not_processed"]:
+            parts.append(f"{summary['tables_not_processed']} table(s) could not be processed")
+        if limited:
+            parts.append(f"{len(limited)} table file(s) exceeded this server's memory limits and were not used")
+        message = "Partial success: " + "; ".join(parts) + " - see Discovery & Processing. " + message
+    if terrain.status == "PENDING" and status == "MODEL_READY":
+        message += " Terrain (DEM / orthophoto) is being added."
     meta["status"] = ("validated" if summary["readings_valid"] > 0 else
                       "relative_only" if summary["readings_relative_only"] > 0 else "no_3d_model")
 
-    step("build_model")
     base = {"collar": built["collar"], "survey": built["survey"], "pxrf_3d_coordinates": built["readings"],
             "pxrf_values": built["values"], "pxrf_duplicates": built["duplicates"], "traces": built["traces"],
             "pxrf_statistics": built["stats"], "completeness": built["completeness"], "audit": built["audit"],
@@ -362,15 +618,26 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
     readings = built["readings"]
     qaqc_report = {"summary": summary, "issues": [i.as_dict() for i in built["issues"]],
                    "unit_hints": built["unit_hints"], "dip_convention": built["dip_convention"], "crs": built["crs"],
+                   "table_failures": built.get("table_failures") or [],
                    "exclusions_by_reason": (readings[readings["Exclusion_Reason"] != ""]["Exclusion_Reason"]
                                             .value_counts().to_dict() if len(readings) else {})}
     qaqc_report = json.loads(json.dumps(qaqc_report, default=str))
-    manifest = {"source": source, "listed_at": processed_at, "fingerprint": source_fp, "files": manifest_files,
-                "discovery": disc.file_reports}
+    manifest = {"source": source, "listed_at": processed_at, "fingerprint": ctx["source_fp"],
+                "files": ctx["manifest_files"], "discovery": disc.file_reports}
     summary["peak_rss_mb"] = peak_rss_mb()
-    report_md = render_report(meta, built, summary, disc)
+    try:
+        report_md = render_report(meta, built, summary, disc)
+    except Exception as exc:  # the written report is optional: never lose the model for it
+        log.error("report rendering failed exception=%s location=%s", type(exc).__name__,
+                  " <- ".join(reversed(code_location(exc))) or "-")
+        report_md = f"The written report could not be rendered ({type(exc).__name__})."
     terrain_gz = encode_payload(terrain.payload()) if terrain.patches and status == "MODEL_READY" else None
     discovery = _discovery_checklist(root, listing, disc, built, summary, terrain, status, access, run_status)
+    if built.get("table_failures"):
+        discovery["table_failures"] = built["table_failures"]
+    if limited:
+        keys = [stp.get("key") for stp in discovery["steps"]]
+        discovery["steps"].insert(keys.index("access") + 1 if "access" in keys else len(keys), _limits_step(limited))
     return ModelResult(status=status, message=message, error_code=code, source=source, project_name=project_name,
                        processed_at=processed_at, summary=summary, qaqc_report=qaqc_report, manifest=manifest,
                        schema=schema, payload=payload, payload_gz=payload_gz, model_config=cfg, report_md=report_md,
@@ -464,6 +731,8 @@ def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict
                 out.append({"name": t.source.name, "path": t.source.path, "file_id": t.source.file_id})
         return out
     rasters = terrain.rasters
+    pending = terrain.status == "PENDING"
+
     def rasters_with(roles):
         return [{"name": r["name"], "path": r["path"], "file_id": r["file_id"], "status": r["status"],
                  "used": bool(r.get("used_for"))} for r in rasters if r.get("role") in roles]
@@ -487,14 +756,17 @@ def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict
          "count": len(files_of("pxrf")), "files": files_of("pxrf")},
         {"key": "survey_files", "state": "done" if disc.by_kind("survey") else "missing",
          "count": len(files_of("survey")), "files": files_of("survey")},
-        {"key": "dem", "state": "done" if a.get("terrain_dem_used") else "warning" if rasters_with(("dem", "dsm"))
-         else "missing", "count": len(rasters_with(("dem", "dsm"))), "files": rasters_with(("dem", "dsm"))},
-        {"key": "ortho", "state": "done" if a.get("terrain_texture_used") else "warning" if rasters_with(("ortho",))
-         else "missing", "count": len(rasters_with(("ortho",))), "files": rasters_with(("ortho",))},
+        {"key": "dem", "state": "pending" if pending else "done" if a.get("terrain_dem_used") else "warning"
+         if rasters_with(("dem", "dsm")) else "missing", "count": len(rasters_with(("dem", "dsm"))),
+         "files": rasters_with(("dem", "dsm"))},
+        {"key": "ortho", "state": "pending" if pending else "done" if a.get("terrain_texture_used") else "warning"
+         if rasters_with(("ortho",)) else "missing", "count": len(rasters_with(("ortho",))),
+         "files": rasters_with(("ortho",))},
         {"key": "crs", "state": "done" if crs.get("status") in ("STATED_IN_SOURCE", "CONFIRMED_BY_USER") else "warning",
          "count": None, "detail": f"{crs.get('status')} {('EPSG:' + str(crs['epsg'])) if crs.get('epsg') else ''}".strip()},
-        {"key": "terrain", "state": "done" if terrain.status == "READY" else "warning" if terrain.status in (
-            "PARTIAL", "FLAT_ONLY", "NOT_ALIGNED", "FAILED") else "missing", "count": len(terrain.patches),
+        {"key": "terrain", "state": "pending" if pending else "done" if terrain.status == "READY" else "warning"
+         if terrain.status in ("PARTIAL", "FLAT_ONLY", "NOT_ALIGNED", "FAILED") else "missing",
+         "count": len(terrain.patches),
          "detail": terrain.message},
         {"key": "holes", "state": "done" if a.get("holes_absolute_3d") else "warning",
          "count": a.get("holes_absolute_3d"),
@@ -538,10 +810,48 @@ def _no_model_reasons(disc: DiscoveryResult, built: dict, summary: dict) -> list
 
 
 # ----------------------------------------------------------------------------- normalise
-def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, filt, connector: SourceConnector,
-               step: _Progress, other_paths: list[str] | None = None) -> dict[str, Any]:
+# Errors that must stop the run (cancellation, memory, fatal Drive access) - never isolated per table.
+_FATAL = (ProcessingError, ReadLimit, MemoryError, SourceAccessError)
+
+
+def _per_table(fn: Callable, tables: list, failures: list[dict], issues: list[Issue], *args, **kw):
+    """Run a normaliser over all tables of one kind; if it raises, find the table(s) that cause
+    it, report them (TABLE_NOT_PROCESSED, file shown to the signed-in user only) and use the
+    others - one malformed table never removes the whole model."""
+    try:
+        return fn(tables, *args, **kw)
+    except _FATAL:
+        raise
+    except Exception as exc:
+        if not tables:
+            raise
+        first = exc
+    good = []
+    for t in tables:
+        try:
+            fn([t], *args, **kw)
+            good.append(t)
+        except _FATAL:
+            raise
+        except Exception as exc:
+            failures.append({"kind": getattr(t, "kind", None), "file": t.source.full_path, "sheet": t.sheet,
+                             "file_id": t.source.file_id, "exception_type": type(exc).__name__})
+            log.error("table not processed normaliser=%s exception=%s location=%s", getattr(fn, "__name__", "?"),
+                      type(exc).__name__, " <- ".join(reversed(code_location(exc))) or "-")
+    if len(good) == len(tables):  # no single table fails alone: the combination does - a defect
+        raise first
+    issues.append(Issue("ERROR", "TABLE_NOT_PROCESSED", "Table(s) that could not be processed were left out "
+                        "(listed in Discovery & Processing); the other tables were used",
+                        count=len(tables) - len(good)))
+    return fn(good, *args, **kw)
+
+
+def _normalise_tables(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, filt,
+                      connector: SourceConnector) -> dict[str, Any]:
+    """Collar, survey, pXRF, assay and interval tables -> normalised frames (no terrain yet)."""
     issues: list[Issue] = []
-    collars, ci = normalize_collars(disc.by_kind("collar"), ov)
+    failures: list[dict] = []
+    collars, ci = _per_table(normalize_collars, disc.by_kind("collar"), failures, issues, ov)
     issues += ci
     planned = disc.by_kind("collar_planned")
     planned_ids: set[str] = set()
@@ -549,9 +859,10 @@ def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, fi
         try:
             pc, _ = normalize_collars(planned, ov)
             planned_ids = {h for h in pc["Hole_ID"] if isinstance(h, str) and h}
+        except _FATAL:
+            raise
         except Exception:  # a planned table that does not parse only loses the planned/drilled distinction
             planned_ids = set()
-    if planned:
         issues.append(Issue("INFO", "PLANNED_COLLARS_IGNORED", "Planned/design collar tables are not used for "
                             "the model", count=len(planned)))
     if collars.empty:
@@ -560,20 +871,20 @@ def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, fi
     if filt:
         collars = collars[collars["Hole_ID"].map(filt)].reset_index(drop=True)
 
-    known = set(collars_all["Hole_ID"])
+    known = {h for h in collars_all["Hole_ID"] if isinstance(h, str) and h}
     if not known:  # no collars: still identify holes (for the QA/QC report) from names/columns
         for t in disc.by_kind("pxrf"):
             for m in _GENERIC_HOLE_RE.finditer(t.source.full_path):
                 known.add(canon_hole_id(m.group(0)))
     parser = SampleIdParser(known)
 
-    surveys, si = normalize_surveys(disc.by_kind("survey"), parser)
+    surveys, si = _per_table(normalize_surveys, disc.by_kind("survey"), failures, issues, parser)
     issues += si
     surveys_all = surveys
     if filt and len(surveys):
         surveys = surveys[surveys["Hole_ID"].map(filt)].reset_index(drop=True)
 
-    readings, values, pi = normalize_pxrf_tables(disc.by_kind("pxrf"), parser, ov)
+    readings, values, pi = _per_table(normalize_pxrf_tables, disc.by_kind("pxrf"), failures, issues, parser, ov)
     issues += pi
     pxrf_holes_all = _reading_holes(readings)
     if filt and len(readings):
@@ -581,9 +892,10 @@ def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, fi
             lambda h: filt(h) if isinstance(h, str) else False)
         readings = readings[keep].reset_index(drop=True)
         values = values[values["Reading_UID"].isin(set(readings["Reading_UID"]))].reset_index(drop=True)
-    assay_r, assay_v, _ = normalize_pxrf_tables(disc.by_kind("assay"), parser, ov, data_kind="LAB_ASSAY")
-    geology = normalize_intervals(disc.by_kind("geology"), parser, "geology")
-    geotech = normalize_intervals(disc.by_kind("geotech"), parser, "geotech")
+    assay_r, assay_v, _ = _per_table(normalize_pxrf_tables, disc.by_kind("assay"), failures, issues, parser, ov,
+                                     data_kind="LAB_ASSAY")
+    geology = _per_table(normalize_intervals, disc.by_kind("geology"), failures, issues, parser, "geology")
+    geotech = _per_table(normalize_intervals, disc.by_kind("geotech"), failures, issues, parser, "geotech")
 
     collars = _fill_dtm(collars, files, ov, issues, connector)
 
@@ -594,14 +906,21 @@ def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, fi
     if crs["status"] in ("UNKNOWN", "CONFLICTING", "PARTIAL"):
         issues.append(Issue("WARNING", f"CRS_{crs['status']}", "Coordinate reference system not confirmed; "
                             "coordinates are shown in source units without reprojection (no EPSG assigned)."))
+    return {"collars": collars, "collars_all": collars_all, "planned_ids": planned_ids, "planned": len(planned),
+            "surveys": surveys, "surveys_all": surveys_all, "readings": readings, "values": values,
+            "pxrf_holes_all": pxrf_holes_all, "assay_r": assay_r, "assay_v": assay_v, "geology": geology,
+            "geotech": geotech, "crs": crs, "issues": issues, "failures": failures, "parser": parser}
 
-    # real terrain from the project's own rasters; DEM elevation for collars that have none
-    step("terrain")
-    terrain = build_terrain(connector, files, collars, crs, ov.terrain_roles,
-                            progress=lambda d: step("terrain", d), cancelled=step.cancelled)
-    collars = _apply_dem_elevation(collars, terrain, issues)
 
-    step("qaqc_xyz")
+def _finish(t: dict[str, Any], terrain: TerrainResult, ctx: dict[str, Any]) -> dict[str, Any]:
+    """DEM-derived collar elevations, trajectories, QA/QC, XYZ, statistics and the hole audit -
+    for one terrain state (pending, or read). `t` is not modified: it is reused per phase."""
+    ov, filt, files, disc = ctx["ov"], ctx["filt"], ctx["files"], ctx["disc"]
+    issues = list(t["issues"])
+    collars_all, surveys, surveys_all = t["collars_all"], t["surveys"], t["surveys_all"]
+    geology, geotech, assay_r, parser = t["geology"], t["geotech"], t["assay_r"], t["parser"]
+    collars = _apply_dem_elevation(t["collars"], terrain, issues)
+
     dips = list(collars["Dip"].dropna()) + (list(surveys["Dip"].dropna()) if len(surveys) else [])
     convention, conv_status = detect_dip_convention(dips, ov.dip_convention)
     if conv_status == "AMBIGUOUS_MIXED_SIGNS":
@@ -610,17 +929,18 @@ def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, fi
     trajs, ti = build_trajectories(collars, surveys, convention)
     issues += ti
 
-    qa = apply_qaqc(readings, values, collars, trajs)
+    qa = apply_qaqc(t["readings"], t["values"], collars, trajs)
     issues += qa.issues
     located = locate(qa.readings, trajs)
 
     all_paths = [f.full_path for f in files]
     path_area = areas_from_paths(all_paths, parser)
     collar_area = {h: a for h, a in zip(collars["Hole_ID"], collars["Area"]) if isinstance(a, str) and a}
-    holes_all = sorted(set(collars["Hole_ID"]) | set(located["Hole_ID"].dropna()))
+    holes_all = sorted({h for h in set(collars["Hole_ID"]) | set(located["Hole_ID"].dropna())
+                        if isinstance(h, str) and h})
     areas = assign_areas(holes_all, collar_area, path_area, ov.areas)
-    collars = collars.assign(Area=collars["Hole_ID"].map(lambda h: areas[h][0]),
-                             Area_Source=collars["Hole_ID"].map(lambda h: areas[h][1]))
+    collars = collars.assign(Area=collars["Hole_ID"].map(lambda h: areas.get(h, ("", ""))[0]),
+                             Area_Source=collars["Hole_ID"].map(lambda h: areas.get(h, ("", ""))[1]))
     located["Area"] = located["Hole_ID"].map(lambda h: areas.get(h, ("", ""))[0] if h else "")
 
     max_depth = located.groupby("Hole_ID")["Depth_m"].max().to_dict() if len(located) else {}
@@ -630,7 +950,8 @@ def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, fi
 
     # inclusion audit: every hole mentioned anywhere in the source, and why it is (not) drawn
     discovered: dict[str, set[str]] = {}
-    for src, holes in (("collar", collars_all["Hole_ID"]), ("collar_planned", planned_ids), ("pxrf", pxrf_holes_all),
+    for src, holes in (("collar", collars_all["Hole_ID"]), ("collar_planned", t["planned_ids"]),
+                       ("pxrf", t["pxrf_holes_all"]),
                        ("survey", surveys_all["Hole_ID"] if len(surveys_all) else []),
                        ("geology", geology["Hole_ID"] if len(geology) else []),
                        ("geotech", geotech["Hole_ID"] if len(geotech) else []),
@@ -638,17 +959,17 @@ def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, fi
         for h in holes:
             if isinstance(h, str) and h:
                 discovered.setdefault(h, set()).add(src)
-    for h in holes_in_paths(all_paths + list(other_paths or []), discovered):
+    for h in holes_in_paths(all_paths + list(ctx.get("other_paths") or []), discovered):
         discovered.setdefault(h, set()).add("file_name")
-    pxrf_paths = [t.source.full_path for t in disc.by_kind("pxrf")]
-    pxrf_found = pxrf_holes_all | holes_in_paths(pxrf_paths, discovered)
+    pxrf_paths = [tb.source.full_path for tb in disc.by_kind("pxrf")]
+    pxrf_found = t["pxrf_holes_all"] | holes_in_paths(pxrf_paths, discovered)
     filtered_out = {h for h in discovered if filt and not filt(h)}
     collar_area_all = {h: a for h, a in zip(collars_all["Hole_ID"], collars_all["Area"]) if isinstance(a, str) and a}
     audit_areas = {**assign_areas(sorted(discovered), collar_area_all, path_area, ov.areas), **areas}
     audit = hole_audit(discovered=discovered, filtered_out=filtered_out, collars_all=collars_all,
                        surveys_all=surveys_all, readings=located, pxrf_found=pxrf_found, trajectories=trajs,
                        traces=traces, areas=audit_areas, collars_final=collars, dem_samples=terrain.samples,
-                       planned=planned_ids)
+                       planned=t["planned_ids"])
     shown_abs = set(audit.loc[audit["Included_Absolute_3D"], "Hole_ID"]) if len(audit) else set()
     if len(comp):
         comp["In_3D_Model"] = comp["Hole_ID"].isin(shown_abs)
@@ -659,9 +980,11 @@ def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, fi
 
     return {"collar": collars, "survey": surveys, "readings": located, "values": qa.values,
             "duplicates": qa.duplicates, "traces": traces, "completeness": comp, "stats": stats,
-            "geology": geology, "geotech": geotech, "assay_readings": assay_r, "assay_values": assay_v,
-            "audit": audit, "terrain": terrain, "areas": areas, "crs": crs, "dip_convention": {"convention": convention, "status": conv_status},
-            "issues": issues, "unit_hints": unit_hints(located, qa.values), "planned_tables": len(planned)}
+            "geology": geology, "geotech": geotech, "assay_readings": assay_r, "assay_values": t["assay_v"],
+            "audit": audit, "terrain": terrain, "areas": areas, "crs": t["crs"],
+            "dip_convention": {"convention": convention, "status": conv_status},
+            "issues": issues, "unit_hints": unit_hints(located, qa.values), "planned_tables": t["planned"],
+            "table_failures": list(t["failures"])}
 
 
 def _apply_dem_elevation(collars: pd.DataFrame, terrain: TerrainResult, issues: list[Issue]) -> pd.DataFrame:

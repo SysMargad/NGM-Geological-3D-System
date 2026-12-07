@@ -116,15 +116,72 @@ Workspace policy) stops the run.
 | `NO_MODEL` | Nothing placeable; *View findings* explains why |
 | `BUSY`, `SERVER_BUSY`, `SESSION_LIMIT` | Wait for the running job / retry in a minute |
 | `TOO_MANY_FILES`, `FILE_TOO_LARGE` | Limits in `config/system.yaml` (`discovery`, `google_drive`); a table over `max_file_mb` is skipped and reported (`SKIPPED_TOO_LARGE`), not fatal |
-| `CANCELLED` | The user stopped the job; nothing stored, previous model kept |
+| `CANCELLED` | The user stopped the job; nothing stored, previous model kept. Cancelled while terrain is read: the drillhole model is kept, terrain `CANCELLED` |
 | `DRIVE_API_DISABLED` | The Google Drive API is not enabled in the Cloud project of the sign-in client — an administrator enables it (APIs & Services → Library) |
-| `INTERNAL_ERROR` | Nothing was stored; the previous model is unchanged |
+| `INTERNAL_ERROR` (HTTP 500) | A software defect at one processing stage. The answer names the **stage, exception type and diagnostic ID**; the Discovery panel keeps what was listed and read; the server log has the code location under the same ID. Nothing stored, previous model unchanged |
+| `OUT_OF_MEMORY` (503) | The instance ran out of memory at the named stage — see *Memory limits* below. A larger instance is a paid option and needs approval |
+| `TIME_LIMIT` (503) | The run exceeded `server.max_job_minutes` (20) — use the hole filter or a narrower folder |
+| `JOB_LOST` (page only) | The page lost contact with its background job: the server restarted (e.g. killed for memory) or the session was cleared. Nothing stored |
 | Sign-in: `NOT_ALLOWED`, `DRIVE_SCOPE_NOT_GRANTED`, `SCOPE_TOO_BROAD`, `OAUTH_*` | Account not on the allowlist, read-only Drive permission not granted, or sign-in could not be verified |
+
+## Progressive processing and background jobs (v4.2)
+
+The page starts a run as a background job (`POST /api/process {"async": true}` → 202 + job ID) and
+polls `GET /api/progress`. As soon as the drillhole + pXRF model exists it is stored in the session
+and drawn (status line: *Drillholes and pXRF are shown; terrain is being read*); terrain (DEM,
+orthophoto, DEM-derived collar elevations) is added in a second phase. **A terrain failure, a
+terrain time-out or a cancellation during terrain never removes the drillhole model** — the run
+ends as *Partial success* with terrain `FAILED` / `CANCELLED` and a diagnostic. The final answer is
+read from `GET /api/job` (kept 15 min). One job per session; `NGM_MAX_CONCURRENT_JOBS` (default 1 on
+512 MB) per server; a job is stopped at `max_job_minutes`.
+
+## Memory limits (table reading)
+
+Tables are read one file and one sheet at a time, worksheet rows without padded empty cells (an
+inflated used range such as `A1:XFD1048576` costs nothing), CSV decoded as a stream, ZIP members
+decompressed one at a time (photos never). Limits (`config/system.yaml` → `discovery.limits`) are
+**reported, never silently applied** — a table beyond a limit is not used at all (never truncated):
+
+| File status | Meaning / action |
+|---|---|
+| `SKIPPED_TABLE_LIMIT` | Workbook / CSV larger than `max_file_mb` (100) — export the needed sheet / columns or split it |
+| `LIMIT_EXCEEDED`, `PARSED_PARTLY` | A sheet has more than `max_sheet_cells` (3 000 000) stored cells, or the run's `max_total_cells` (8 000 000) would be exceeded; other sheets are used. The exact message is under *Source files* |
+| `SKIPPED_MEMORY_BUDGET` | Server memory above `rss_soft_limit_mb` (400 of 512 MB) before or while reading — fewer files at a time (hole filter) |
+| `ERROR: <type>` on a sheet | One malformed sheet; the other sheets and files are still read |
+
+Such files are listed in Discovery (*Tables beyond this server's limits*) and make the run *Partial
+success*. A table normaliser that fails on one table drops only that table (`TABLE_NOT_PROCESSED`).
+
+## Diagnosing a failed run (Render logs)
+
+Every run writes **one** structured log line — no names, links, Drive IDs or values:
+
+```
+run diag=9b73db3d status=FAILED code=INTERNAL_ERROR run_status=FAILED category=internal stage=qaqc_xyz
+    last_ok=normalise exception=ValueError seconds=0.5 rss_mb=231.4 peak_mb=298.0 files_listed=14
+    files_read=14 drive_issues={} location=engine.py:... _process <- ...
+process status=FAILED code=INTERNAL_ERROR http=500 diag=9b73db3d job=... phase=- seconds=0.6 background=True
+```
+
+The user sees the same **diagnostic ID** in the error message and in *Diagnostic report*. To find
+the cause of a production failure:
+
+1. Render Dashboard → service **ngm-3d-dashboard** → **Logs**; search for the diagnostic ID (or
+   `run diag=`, `request failed diag=`, `job failed diag=`, `terrain stage failed`). Copy the
+   whole line — `stage`, `exception`, `location`, `rss_mb` / `peak_mb` are the root-cause evidence.
+2. No `run diag=` line for the attempt and the page says *contact lost* → the process was killed:
+   Render → **Events** shows *"Instance failed: out of memory"* (or a deploy/restart), and
+   **Metrics → Memory** shows the peak at that time. That is an OOM kill (proxy answers 502), not
+   an application HTTP 500.
+3. `category=memory` / `OUT_OF_MEMORY` → see *Memory limits*; `category=internal` → a defect: send
+   the line (it holds no data) to the maintainer.
 
 ## Terrain statuses (Discovery / Data Completeness tabs)
 
 | Raster status | Meaning / action |
 |---|---|
+| `PENDING` (terrain) | Still being read — the drillhole model is already shown |
+| `CANCELLED` / `FAILED` (terrain) | Terrain stopped; the drillhole model is complete without it (see the diagnostic) |
 | `OK` | Used (geometry, texture or hillshade) |
 | `DERIVED_PRODUCT` | Index, FeOx, magnetics, classification … — never used as elevation |
 | `ELEVATION_UNCONFIRMED` | Elevation-like values but no DEM/DSM name or folder — set the role to DEM if correct |
@@ -148,7 +205,8 @@ Workspace policy) stops the run.
 |---|---|
 | Deploy / update | [hosting.md](hosting.md) (Render Blueprint or Cloud Run, one instance) |
 | Who may sign in | `NGM_ALLOWED_DOMAINS`, `NGM_ALLOWED_EMAILS` |
-| Session limits | `NGM_SESSION_IDLE_MINUTES` (30), `NGM_SESSION_MAX_HOURS` (8), `NGM_MAX_SESSIONS` (20), `NGM_MAX_CONCURRENT_JOBS` (2) |
+| Session limits | `NGM_SESSION_IDLE_MINUTES` (30), `NGM_SESSION_MAX_HOURS` (8), `NGM_MAX_SESSIONS` (20), `NGM_MAX_CONCURRENT_JOBS` (1), `NGM_MAX_JOB_MINUTES` (20) |
+| Table-reading memory guard | `NGM_RSS_SOFT_LIMIT_MB` (default 400 = `discovery.limits.rss_soft_limit_mb`; `0` turns it off) |
 | Health check | `GET /healthz` |
 | Real-data integration test | Actions → *Real-data integration test* (private repository, read-only service account; counts only) |
 | New instrument format / header spelling | `config/instrument_profiles.yaml`, `config/schema_aliases.yaml` |

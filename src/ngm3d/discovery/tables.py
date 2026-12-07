@@ -1,22 +1,28 @@
 """Read tabular files from memory and locate header rows.
 
-No file is written to disk: XLSX/XLS/CSV/ZIP content is parsed from bytes.
+No file is written to disk: XLSX/XLS/CSV/ZIP content is parsed from bytes. Reading is bounded:
+one sheet at a time, worksheet rows without padded empty cells, CSV decoded as a stream, ZIP
+members decompressed one at a time, and sheets beyond the cell / memory budget reported with
+the exact limitation instead of being truncated (TableLimits).
 """
 
 from __future__ import annotations
 
+import codecs
 import csv
-import hashlib
 import io
+import os
 import zipfile
+from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Callable, Iterator
 
 import pandas as pd
 
 from .. import config
 from ..models import RawTable, SourceFile
 from ..parsers.values import parse_number, unit_key
+from ..util import memory_mb, release_memory
 from .schema import SchemaMatcher, default_matcher
 
 
@@ -24,19 +30,70 @@ class UnsupportedFile(Exception):
     pass
 
 
+# --------------------------------------------------------------------- limits
+@dataclass
+class TableLimits:
+    """What this server can hold while reading tables (config `discovery.limits`). A file or sheet
+    beyond a limit is reported with the exact limitation - never silently truncated."""
+
+    max_file_mb: float = 100.0  # downloaded table / workbook size
+    max_sheet_cells: int = 3_000_000  # stored cells of one sheet / CSV
+    max_total_cells: int = 8_000_000  # cells of all tables kept in one run
+    rss_soft_limit_mb: float | None = 400.0  # stop reading before the instance runs out of memory
+
+    @classmethod
+    def from_config(cls) -> "TableLimits":
+        c = (config.system().get("discovery", {}) or {}).get("limits", {}) or {}
+        d = cls()
+        rss = c.get("rss_soft_limit_mb", d.rss_soft_limit_mb)
+        env = os.environ.get("NGM_RSS_SOFT_LIMIT_MB", "").strip()  # host-specific tuning; "0" = off
+        if env:
+            try:
+                rss = float(env)
+            except ValueError:
+                pass
+        return cls(max_file_mb=float(c.get("max_file_mb", d.max_file_mb)),
+                   max_sheet_cells=int(c.get("max_sheet_cells", d.max_sheet_cells)),
+                   max_total_cells=int(c.get("max_total_cells", d.max_total_cells)),
+                   rss_soft_limit_mb=float(rss) if rss else None)
+
+
+def memory_over(limit_mb: float | None) -> float | None:
+    """Current RSS in MB if it is above the soft limit (after releasing freed memory), else None."""
+    if not limit_mb:
+        return None
+    rss, _ = memory_mb()
+    if rss is None or rss <= limit_mb:
+        return None
+    release_memory()
+    rss, _ = memory_mb()
+    return rss if rss is not None and rss > limit_mb else None
+
+
 # --------------------------------------------------------------------- grids
-def _decode(data: bytes) -> str:
+EMPTY_ROW: tuple = ()
+_RSS_CHECK_ROWS = 5000
+
+
+def _encoding(data: bytes) -> str:
+    """The first configured encoding that decodes the whole file - checked in 1 MB chunks, so no
+    decoded copy of a large CSV is held in memory."""
     encodings = config.system()["discovery"].get("csv_encodings", ["utf-8-sig", "cp1251", "latin-1"])
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return data.decode("utf-16")
+        return "utf-16"
+    step = 1 << 20
     for enc in encodings:
         if enc == "utf-16":
             continue
         try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
+            dec = codecs.getincrementaldecoder(enc)()
+            for i in range(0, len(data), step):
+                dec.decode(data[i:i + step])
+            dec.decode(b"", final=True)
+            return enc
+        except (UnicodeDecodeError, LookupError):
             continue
-    return data.decode("latin-1", errors="replace")
+    return "latin-1"
 
 
 def _sniff_delimiter(text: str) -> str:
@@ -48,8 +105,48 @@ def _sniff_delimiter(text: str) -> str:
         return max(counts, key=counts.get) if any(counts.values()) else ","
 
 
-def read_grids(sf: SourceFile, data: bytes) -> list[tuple[str | None, list[list[Any]], dict]]:
-    """Return [(sheet_name, rows, hints)]; rows are lists of raw cell values."""
+def _trim(cells) -> list | tuple:
+    """A worksheet row without its trailing empty cells: a padded or inflated used range (formatting
+    to column XFD / row 1048576) costs no memory. Values are never changed."""
+    n = len(cells)
+    while n and cells[n - 1] is None:
+        n -= 1
+    return list(cells[:n]) if n else EMPTY_ROW
+
+
+def _has_header(rows: list, matcher: SchemaMatcher) -> bool:
+    return any(matcher.header_score(r) >= 2.0 for r in rows)  # the threshold locate_table uses
+
+
+def _collect(title: str | None, it: Iterator, hints: dict, matcher: SchemaMatcher | None, max_cells: int | None,
+             rss_limit_mb: float | None, trim: bool) -> tuple[str | None, list | None, dict]:
+    """Rows of one sheet. A sheet with no table header in its first rows is not read further
+    (`no_header`); a sheet beyond the cell or memory budget is dropped whole with the limitation
+    (`limit`) - a table is either read completely or not used."""
+    scan = int(config.system()["discovery"].get("header_scan_rows", 40))
+    rows: list = []
+    cells = 0
+    for i, r in enumerate(it):
+        row = _trim(r) if trim else (r if isinstance(r, list) else list(r))
+        rows.append(row)
+        cells += len(row)
+        if matcher is not None and i + 1 == scan and not _has_header(rows, matcher):
+            return title, rows, {**hints, "no_header": True}
+        if max_cells is not None and cells > max_cells:
+            return title, None, {**hints, "limit": "SHEET_TOO_LARGE", "rows_read": i + 1, "cells_read": cells,
+                                 "max_cells": max_cells}
+        if rss_limit_mb and i % _RSS_CHECK_ROWS == _RSS_CHECK_ROWS - 1:
+            rss = memory_over(rss_limit_mb)
+            if rss is not None:
+                return title, None, {**hints, "limit": "MEMORY_BUDGET", "rows_read": i + 1, "rss_mb": rss,
+                                     "rss_limit_mb": rss_limit_mb}
+    return title, rows, hints
+
+
+def iter_grids(sf: SourceFile, data: bytes, matcher: SchemaMatcher | None = None, max_cells: int | None = None,
+               rss_limit_mb: float | None = None) -> Iterator[tuple[str | None, list | None, dict]]:
+    """Yield (sheet_name, rows, hints) one sheet at a time - only one sheet's rows are in memory.
+    rows is None when the sheet exceeded a limit (hints['limit'] says which)."""
     ext = sf.extension
     if ext in (".xlsx", ".xlsm", ".gsheet"):
         import openpyxl
@@ -58,53 +155,85 @@ def read_grids(sf: SourceFile, data: bytes) -> list[tuple[str | None, list[list[
             wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         except Exception as exc:  # corrupt / not really xlsx
             raise UnsupportedFile(f"Cannot open workbook: {type(exc).__name__}") from None
-        out = []
         try:
             for ws in wb.worksheets:
-                rows = [list(r) for r in ws.iter_rows(values_only=True)]
-                out.append((ws.title, rows, {}))
+                if hasattr(ws, "reset_dimensions"):  # ignore a stored (possibly inflated) used range
+                    ws.reset_dimensions()
+                yield _collect(ws.title, ws.iter_rows(values_only=True), {}, matcher, max_cells, rss_limit_mb, True)
         finally:
             wb.close()
-        return out
+        return
     if ext == ".xls":
         try:
             import xlrd
         except ImportError:
             raise UnsupportedFile("xlrd not installed for legacy .xls") from None
-        book = xlrd.open_workbook(file_contents=data)
-        return [(sh.name, [sh.row_values(i) for i in range(sh.nrows)], {}) for sh in book.sheets()]
+        try:
+            book = xlrd.open_workbook(file_contents=data, on_demand=True)
+        except Exception as exc:
+            raise UnsupportedFile(f"Cannot open workbook: {type(exc).__name__}") from None
+        try:
+            for idx in range(book.nsheets):
+                sh = book.sheet_by_index(idx)
+                out = _collect(sh.name, (sh.row_values(i) for i in range(sh.nrows)), {}, matcher, max_cells,
+                               rss_limit_mb, False)
+                book.unload_sheet(idx)
+                yield out
+        finally:
+            book.release_resources()
+        return
     if ext in (".csv", ".tsv", ".txt"):
-        text = _decode(data)
-        delim = "\t" if ext == ".tsv" else _sniff_delimiter(text)
-        rows = [list(r) for r in csv.reader(io.StringIO(text), delimiter=delim)]
-        return [(None, rows, {"decimal_comma": delim == ";"})]
+        enc = _encoding(data)
+        delim = "\t" if ext == ".tsv" else _sniff_delimiter(data[:65536].decode(enc, errors="replace"))
+        text = io.TextIOWrapper(io.BytesIO(data), encoding=enc, errors="replace", newline="")
+        try:
+            yield _collect(None, csv.reader(text, delimiter=delim), {"decimal_comma": delim == ";"}, matcher,
+                           max_cells, rss_limit_mb, False)
+        finally:
+            text.detach()
+        return
     raise UnsupportedFile(f"Unsupported file type {ext or sf.mime_type}")
 
 
-def expand_zip(sf: SourceFile, data: bytes) -> list[tuple[SourceFile, bytes]]:
+def read_grids(sf: SourceFile, data: bytes) -> list[tuple[str | None, list[list[Any]], dict]]:
+    """All sheets at once, without limits (small files and tests); discovery uses iter_grids."""
+    return [g for g in iter_grids(sf, data)]
+
+
+class _ZipMember:
+    """Reads one archive member when discovery gets to it (members are not all held in memory)."""
+
+    def __init__(self, zf: zipfile.ZipFile, info: zipfile.ZipInfo):
+        self.zf, self.info = zf, info
+
+    def __call__(self) -> bytes:
+        return self.zf.read(self.info)
+
+
+def expand_zip(sf: SourceFile, data: bytes) -> list[tuple[SourceFile, Callable[[], bytes]]]:
+    """Archive members as (SourceFile, loader): a member is decompressed only if discovery reads
+    it (tables), one at a time; photos and other members are never decompressed."""
     cfg = config.system()["discovery"]
     max_total = float(cfg.get("zip_max_total_mb", 500)) * 1024 * 1024
     max_members = int(cfg.get("zip_max_members", 5000))
-    out: list[tuple[SourceFile, bytes]] = []
+    out: list[tuple[SourceFile, Callable[[], bytes]]] = []
     total = 0
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        infos = [i for i in zf.infolist() if not i.is_dir()]
-        if len(infos) > max_members:
-            raise UnsupportedFile("ZIP has too many members")
-        for info in infos:
-            total += info.file_size
-            if total > max_total:
-                raise UnsupportedFile("ZIP expands beyond the configured size limit")
-            member = PurePosixPath(info.filename)
-            if member.name.startswith(".") or "__MACOSX" in member.parts:
-                continue
-            content = zf.read(info)
-            folder = "/".join(p for p in [sf.path, sf.name, str(member.parent)] if p and p != ".")
-            out.append((SourceFile(
-                file_id=f"{sf.file_id}!{info.filename}", name=member.name, path=folder,
-                mime_type="application/octet-stream", size=len(content), modified_time=sf.modified_time,
-                checksum=hashlib.sha256(content).hexdigest(), checksum_type="sha256",
-                container_id=sf.file_id), content))
+    zf = zipfile.ZipFile(io.BytesIO(data))
+    infos = [i for i in zf.infolist() if not i.is_dir()]
+    if len(infos) > max_members:
+        raise UnsupportedFile("ZIP has too many members")
+    for info in infos:
+        total += info.file_size
+        if total > max_total:
+            raise UnsupportedFile("ZIP expands beyond the configured size limit")
+        member = PurePosixPath(info.filename)
+        if member.name.startswith(".") or "__MACOSX" in member.parts:
+            continue
+        folder = "/".join(p for p in [sf.path, sf.name, str(member.parent)] if p and p != ".")
+        out.append((SourceFile(
+            file_id=f"{sf.file_id}!{info.filename}", name=member.name, path=folder,
+            mime_type="application/octet-stream", size=info.file_size, modified_time=sf.modified_time,
+            checksum=f"{info.CRC:08x}", checksum_type="crc32", container_id=sf.file_id), _ZipMember(zf, info)))
     return out
 
 
@@ -173,6 +302,7 @@ def locate_table(sf: SourceFile, sheet: str | None, rows: list[list[Any]],
 
     body = [list(r) + [None] * (width - len(r)) for r in rows[first_data:]]
     frame = pd.DataFrame(body, columns=names, dtype=object) if body else pd.DataFrame(columns=names, dtype=object)
+    del body
     if len(frame):
         nonblank = frame.map(lambda v: not _is_blank(v))
         frame = frame.loc[nonblank.any(axis=1)]

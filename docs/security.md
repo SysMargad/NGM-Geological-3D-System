@@ -63,6 +63,11 @@ Persistent geological data files created by the system: **0** (enforced by tests
   fails on keys/tokens in the repository; the frontend contains no credentials.
 - No access log; application logs hold event codes and durations only — no names, links, IDs or
   values. Error messages are scrubbed of tokens and keys.
+- Failure diagnostics (v4.2): the log line of a run holds a random diagnostic ID, codes, counts,
+  timing, memory and application code locations (file:line function) — never exception messages,
+  file names, Drive IDs or values. The browser answer holds the same ID, stage and exception type;
+  the exception message and the file being read are shown only to the signed-in user of that
+  session; code locations never leave the server log.
 
 **Drive**
 - Read-only scope; the connector uses only `files.get`, `files.list`, `export_media`, `get_media`

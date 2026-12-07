@@ -240,6 +240,18 @@ def test_workflows_least_privilege_and_no_injection():
         assert "git push" not in text and "git commit" not in text, name
 
 
+def test_workflows_are_valid_yaml_and_manual_where_required():
+    """An unparsable workflow makes GitHub report a failed run on every push."""
+    import yaml
+
+    for name, text in _workflows().items():
+        wf = yaml.safe_load(text)
+        assert isinstance(wf, dict) and wf.get("jobs"), name
+        triggers = wf.get("on", wf.get(True))  # PyYAML reads the key `on` as True
+        if name in ("real_data_test.yml", "deploy_cloud_run.yml"):
+            assert set(triggers) == {"workflow_dispatch"}, name  # never on push
+
+
 def test_real_data_workflow_is_private_and_counts_only():
     text = _workflows()["real_data_test.yml"]
     assert "github.event.repository.private == true" in text

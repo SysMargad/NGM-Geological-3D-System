@@ -39,7 +39,7 @@ jobs:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
       - uses: google-github-actions/setup-gcloud@v2
-      - name: Build and deploy (one instance: sessions live in that instance's memory)
+      - name: "Build and deploy (one instance: sessions live in that instance's memory)"
         run: |
           # '|' separates variables: allowlists contain commas and e-mails contain '@'
           ENV_VARS="NGM_AUTH_MODE=oauth|NGM_PUBLIC_URL=${PUBLIC_URL}|GOOGLE_OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID}"

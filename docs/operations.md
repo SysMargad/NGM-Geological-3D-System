@@ -65,6 +65,7 @@ file to fill missing collar elevations) and `exclude_files`.
 | `NO_MODEL` | Nothing placeable; *View findings* explains why |
 | `BUSY`, `SERVER_BUSY`, `SESSION_LIMIT` | Wait for the running job / retry in a minute |
 | `TOO_MANY_FILES`, `FILE_TOO_LARGE` | Limits in `config/system.yaml` (`discovery`) |
+| `DRIVE_API_DISABLED` | The Google Drive API is not enabled in the Cloud project of the sign-in client — an administrator enables it (APIs & Services → Library) |
 | `DRIVE_ERROR` | Google Drive failed after retries — retry later |
 | `INTERNAL_ERROR` | Nothing was stored; the previous model is unchanged |
 | Sign-in: `NOT_ALLOWED`, `DRIVE_SCOPE_NOT_GRANTED`, `SCOPE_TOO_BROAD`, `OAUTH_*` | Account not on the allowlist, read-only Drive permission not granted, or sign-in could not be verified |
@@ -73,7 +74,7 @@ file to fill missing collar elevations) and `exclude_files`.
 
 | Task | How |
 |---|---|
-| Deploy / update | [hosting.md](hosting.md) (Cloud Run, one instance) |
+| Deploy / update | [hosting.md](hosting.md) (Render Blueprint or Cloud Run, one instance) |
 | Who may sign in | `NGM_ALLOWED_DOMAINS`, `NGM_ALLOWED_EMAILS` |
 | Session limits | `NGM_SESSION_IDLE_MINUTES` (30), `NGM_SESSION_MAX_HOURS` (8), `NGM_MAX_SESSIONS` (20), `NGM_MAX_CONCURRENT_JOBS` (2) |
 | Health check | `GET /healthz` |

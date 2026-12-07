@@ -21,13 +21,65 @@ the selected platform and the exact deployment steps.
 
 | Option | Fit | Notes |
 |---|---|---|
-| **Google Cloud Run** | **Selected** | Container service with an HTTPS URL, Secret Manager, scale-to-zero, no disk attached by default (container filesystem is in memory and discarded). Same Google account system as Drive (OAuth consent screen, optional Identity-Aware Proxy). Needs a billing account → **owner approval required**; has a monthly free allowance, and `--max-instances 1` caps the cost. |
-| Render (web service) | Viable alternative | Container/Python service with env secrets and HTTPS. Free instances sleep and have little memory (large workbooks may not fit); a paid instance is needed for reliable use. Do not attach a persistent disk. |
+| **Render (web service)** | **Selected by the owner** — Blueprint `render.yaml` | Docker web service with an HTTPS `*.onrender.com` URL, secrets entered in the Render dashboard, no disk unless one is added (none is). Free plan: 512 MB, sleeps after ~15 min idle (in-memory sessions end with it) — enough for trials and small/medium workbooks. **Standard** (2 GB) for large workbooks is paid → owner approval. OAuth mode only (Render has no IAP for service-account mode). See [Render](#render). |
+| Google Cloud Run | Viable alternative | Container service with an HTTPS URL, Secret Manager, scale-to-zero, in-memory container filesystem. Same Google account system as Drive and Identity-Aware Proxy (needed for service-account mode). Needs a billing account → owner approval; `--max-instances 1` caps the cost. |
 | Azure Container Apps / App Service | Viable alternative | Equivalent capabilities; sensible if the company standardises on Microsoft. More setup; Google sign-in still handled by the app. |
 | Hugging Face Spaces (Docker) | Not recommended | Easy to run, but public Spaces expose the app, and data would be processed by a third party outside the company's Google/Microsoft agreements. |
 | GitHub Pages | Unsuitable | Static files only: cannot hold secrets or call the Drive API server-side; anything published is public. |
 | GitHub Actions | Unsuitable as a host | Batch jobs, not a server. Used only for CI and the counts-only real-data test. |
 | GitHub Codespaces | Development only | Private port forwarding for one developer; stops when idle. `NGM_ACCESS_GATE=codespaces` exists for development, not for users. |
+
+## Render
+
+`render.yaml` (Blueprint) defines one Docker web service built from `Dockerfile`:
+
+| Setting | Value | Reason |
+|---|---|---|
+| `runtime` / `dockerfilePath` | `docker` / `./Dockerfile` | Image holds code + config only (`.dockerignore` excludes tests, docs, data, credentials) |
+| `numInstances` | `1` | Sessions live in this instance's memory; a second instance would not see them. Do not scale out. |
+| `healthCheckPath` | `/healthz` | Render routes traffic only after the app answers |
+| `plan` | `free` | Change to `standard` only with the owner's approval (paid) |
+| disk / database | none | Zero persistent data; never attach a Render Disk |
+| `region` | `singapore` | Closest Render region |
+| `autoDeploy` | `true` | Every push to `main` redeploys (tests run in GitHub CI) |
+
+Environment (keys with `sync: false` are prompted for when the Blueprint is created; their values
+exist only in Render, never in the repository):
+
+| Variable | Value | Kind |
+|---|---|---|
+| `NGM_AUTH_MODE` | `oauth` (set by the Blueprint) | config |
+| `GOOGLE_OAUTH_CLIENT_ID` | `client_id` from the downloaded client JSON | config |
+| `GOOGLE_OAUTH_CLIENT_SECRET` | `client_secret` from the downloaded client JSON | **secret** |
+| `NGM_ALLOWED_DOMAINS` | company e-mail domain(s), comma separated | config |
+| `NGM_ALLOWED_EMAILS` | optional individual accounts, comma separated (may be left empty if domains are set) | config |
+| `NGM_PUBLIC_URL` | **not needed** — Render's `RENDER_EXTERNAL_URL` is used; set only for a custom domain | config |
+
+Render sets `RENDER=true` (the approved-cloud marker) and `RENDER_EXTERNAL_URL` itself.
+
+**Steps**
+1. Google Cloud (same project as the OAuth client): enable *Google Drive API*; configure the
+   consent screen and client as in [google_auth_setup.md](google_auth_setup.md).
+2. Render → **New → Blueprint** → connect the GitHub repository → Render reads `render.yaml`.
+   Enter the prompted values (paste the client ID/secret from the JSON file; do not upload the
+   file anywhere) → **Apply**. The service name decides the URL:
+   `https://ngm-3d-dashboard.onrender.com` (Render appends a suffix if the name is taken — use the
+   URL shown at the top of the service page).
+3. Google Cloud → the OAuth client → **Authorized redirect URIs** → add exactly
+   `https://<service URL>/auth/callback` (https, no trailing slash) → Save. Changes can take a few
+   minutes to apply.
+4. Verify:
+   ```bash
+   curl -fsS https://<service URL>/healthz      # {"ok": true, "template": "NGM-3D-v1"}
+   ```
+   Open the URL, **Sign in with Google** (allowed account), paste a Drive folder link that account
+   can open, press **Generate 3D Model**.
+5. Delete the downloaded client JSON from the local computer (or keep it only in a password
+   manager). To rotate the secret: Google Cloud → client → *Add secret*, update the Render
+   variable, then disable the old secret.
+
+A misconfiguration stops the service at start-up with a clear message in the Render log (for
+example a missing allowlist).
 
 ## Cloud Run settings (why each one)
 
@@ -83,7 +135,7 @@ the selected platform and the exact deployment steps.
 
 The server refuses to start if the configuration is unsafe (missing allowlist, non-https public
 URL, service account without an access gate, real-data mode outside an approved cloud
-environment). Cloud Run is recognised by its `K_SERVICE` variable.
+environment). Cloud Run is recognised by its `K_SERVICE` variable, Render by `RENDER=true`.
 
 ## Deploying from GitHub Actions (optional)
 
@@ -102,7 +154,7 @@ authenticates with Workload Identity Federation (no key in GitHub). Repository v
 
 ## What the platform still records
 
-- Cloud Run request logs contain request paths and status codes (e.g. `POST /api/process 200`),
+- Render / Cloud Run request logs contain request paths and status codes (e.g. `POST /api/process 200`),
   not request or response bodies. The Drive link is sent in the POST body, so it is not logged.
   The `/auth/callback` URL carries a one-time OAuth code and state (single use, bound to the PKCE
   verifier held in server memory).

@@ -73,7 +73,8 @@ class AuthSettings:
     def from_env(cls, env: Mapping[str, str]) -> "AuthSettings":
         return cls(
             mode=(env.get("NGM_AUTH_MODE") or "oauth").strip().lower(),
-            public_url=(env.get("NGM_PUBLIC_URL") or "").strip().rstrip("/") or None,
+            # Render provides the service's https URL as RENDER_EXTERNAL_URL
+            public_url=(env.get("NGM_PUBLIC_URL") or env.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/") or None,
             client_id=(env.get("GOOGLE_OAUTH_CLIENT_ID") or "").strip() or None,
             client_secret=(env.get("GOOGLE_OAUTH_CLIENT_SECRET") or "").strip() or None,
             allowed_domains=_csv(env.get("NGM_ALLOWED_DOMAINS")),

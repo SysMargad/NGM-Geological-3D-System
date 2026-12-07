@@ -57,4 +57,4 @@ items) · `NO_MODEL` (nothing placeable, nothing to confirm) · `FAILED` (link, 
 internal error). The HTTP status follows the error code (400, 401, 403, 409, 422, 429, 502, 503).
 
 ## Deployment
-Container (`Dockerfile`) on Google Cloud Run, one instance — see [hosting.md](hosting.md).
+Container (`Dockerfile`) on Render (`render.yaml`) or Google Cloud Run, one instance — see [hosting.md](hosting.md).

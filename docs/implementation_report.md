@@ -17,10 +17,10 @@ URL and the GitHub repository are **blocked by missing credentials and approvals
 
 | Field | Status |
 |---|---|
-| GitHub repository URL | **Not created** — no GitHub remote/credentials available to the agent. Code is committed locally (branch `main`, clean history). |
+| GitHub repository URL | https://github.com/SysMargad/NGM-Geological-3D-System (public by the owner's decision; code only — branch `main`, clean history) |
 | Dashboard URL | **None yet** — not deployed; a deployment is reported only after `/healthz` and the page are verified. |
-| Hosting provider | **Google Cloud Run** selected (evaluation in `hosting.md`); **not activated** — needs the owner's approval and a billing account. |
-| Google Drive authentication | Implemented: Google OAuth (user's own read-only token, allowlist) and read-only service account behind IAP. Verified with mocked Google endpoints. **No OAuth client or service-account credentials configured**, so no real Drive connection was made. |
+| Hosting provider | **Render** chosen by the owner (Blueprint `render.yaml`, free plan); **not yet deployed** — Cloud Run remains a documented alternative. |
+| Google Drive authentication | Implemented: Google OAuth (user's own read-only token, allowlist) and read-only service account behind IAP. Verified with mocked Google endpoints. OAuth client created by the owner; **not yet configured in hosting**, so no real Drive connection was made. |
 | First real dataset test | **NOT RUN** (no credentials / cloud environment). Ready: workflow *Real-data integration test*, hole filter supported. |
 | Second real dataset test | **NOT RUN** (no second project link provided; no credentials). |
 | Drillholes processed (real) | 0 — synthetic tests: dataset A 6 collars / 5 in 3D, dataset B 4 / 4 |

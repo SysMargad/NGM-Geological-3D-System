@@ -1,0 +1,28 @@
+# Render Blueprint - NGM | Geological 3D Dashboard (live Google Drive, zero persistence).
+# Code only: no data, no disk, no database. Secret VALUES are never written here: keys marked
+# `sync: false` are entered in the Render dashboard when the Blueprint is created.
+# See docs/hosting.md ("Render").
+services:
+  - type: web
+    name: ngm-3d-dashboard
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    branch: main
+    region: singapore            # closest Render region to Mongolia
+    plan: free                   # free sleeps after ~15 min idle and has 512 MB; "standard" (2 GB) for large workbooks - paid, needs approval
+    numInstances: 1              # sessions live in this one instance's memory - do not scale out
+    healthCheckPath: /healthz
+    autoDeploy: true             # redeploy on every push to main
+    envVars:
+      - key: NGM_AUTH_MODE
+        value: oauth
+      - key: GOOGLE_OAUTH_CLIENT_ID
+        sync: false              # "client_id" from the downloaded client JSON
+      - key: GOOGLE_OAUTH_CLIENT_SECRET
+        sync: false              # "client_secret" from the downloaded client JSON - secret
+      - key: NGM_ALLOWED_DOMAINS
+        sync: false              # who may sign in, e.g. the company e-mail domain
+      - key: NGM_ALLOWED_EMAILS
+        sync: false              # optional individual accounts, comma separated
+      # NGM_PUBLIC_URL is optional: Render's RENDER_EXTERNAL_URL (https://<name>.onrender.com) is used.
+      # Set it only for a custom domain.

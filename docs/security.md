@@ -47,7 +47,7 @@ Persistent geological data files created by the system: **0** (enforced by tests
   revoked and refused. Tokens stay in server memory, never in the browser; revoked at sign-out.
 - Service-account mode only behind IAP (assertion verified on every request).
 - Unsafe configurations are refused at start-up; real-data modes start only in an approved cloud
-  environment (`K_SERVICE`, `GITHUB_ACTIONS`, `CODESPACES`, `NGM_APPROVED_CLOUD_ENV`).
+  environment (`K_SERVICE`, `RENDER`, `GITHUB_ACTIONS`, `CODESPACES`, `NGM_APPROVED_CLOUD_ENV`).
 
 **Web hardening**
 - CSP (`default-src 'self'`, no inline scripts, `frame-ancestors 'none'`), `X-Frame-Options: DENY`,

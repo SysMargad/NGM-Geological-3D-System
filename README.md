@@ -41,9 +41,10 @@ python -m venv .venv                                    # Linux/macOS: use .venv
 ```
 
 ## Deploy
-Google Cloud Run (one container instance, secrets from Secret Manager): see
-[docs/hosting.md](docs/hosting.md) and [docs/google_auth_setup.md](docs/google_auth_setup.md).
-Activating hosting requires the owner's approval (paid service).
+Render (Blueprint `render.yaml`: one Docker instance, no disk, secrets entered in the Render
+dashboard) or Google Cloud Run: see [docs/hosting.md](docs/hosting.md) and
+[docs/google_auth_setup.md](docs/google_auth_setup.md). OAuth redirect URI:
+`https://<service URL>/auth/callback`. Paid plans need the owner's approval.
 
 ## Commands
 ```bash
@@ -72,7 +73,8 @@ src/ngm3d/            engine.py, connectors/, discovery/, parsers/, normalizatio
 config/               aliases (EN/MN), instrument profiles, QA/QC rules, visualization, system
 tests/                synthetic fixtures + tests;  test_real_drive.py (cloud only)
 docs/                 architecture, data model, operations, hosting, Google auth, security, report
-Dockerfile            container for Cloud Run (code only)
+Dockerfile            container for Render / Cloud Run (code only)
+render.yaml           Render Blueprint (no secrets, no disk)
 .github/workflows/    ci.yml, real_data_test.yml, deploy_cloud_run.yml (approval-gated)
 ```
 

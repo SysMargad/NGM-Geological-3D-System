@@ -22,16 +22,22 @@ Two modes are supported (`NGM_AUTH_MODE`):
      (named test users only) unless Google verifies it. Prefer Internal.
    - Scopes: `openid`, `email`, `https://www.googleapis.com/auth/drive.readonly`. Nothing else.
 3. **Credentials → Create credentials → OAuth client ID → Web application**
-   - Authorized redirect URI: `https://<dashboard URL>/auth/callback`
-   - Copy the client ID (configuration) and the client secret (secret).
-4. **Configure the service** (Cloud Run env + Secret Manager, see [hosting.md](hosting.md)):
+   - Authorized redirect URI: `https://<dashboard URL>/auth/callback` — on Render
+     `https://<service-name>.onrender.com/auth/callback` (the URL at the top of the Render service
+     page; https, no trailing slash). *Authorized JavaScript origins* are not needed: the sign-in
+     runs on the server.
+   - Copy the client ID (configuration) and the client secret (secret). Never commit the
+     downloaded `client_secret_….json` (`.gitignore` blocks it) and never paste it into chat or
+     tickets; delete it once the values are stored in the host.
+4. **Configure the service** (Render *Environment* or Cloud Run env + Secret Manager, see
+   [hosting.md](hosting.md)):
 
 | Variable | Value |
 |---|---|
 | `NGM_AUTH_MODE` | `oauth` |
-| `NGM_PUBLIC_URL` | `https://<dashboard URL>` (https required) |
+| `NGM_PUBLIC_URL` | `https://<dashboard URL>` (https required). On Render optional: `RENDER_EXTERNAL_URL` is used |
 | `GOOGLE_OAUTH_CLIENT_ID` | `….apps.googleusercontent.com` |
-| `GOOGLE_OAUTH_CLIENT_SECRET` | from Secret Manager — never in the repository or the browser |
+| `GOOGLE_OAUTH_CLIENT_SECRET` | host secret (Render environment / Secret Manager) — never in the repository or the browser |
 | `NGM_ALLOWED_DOMAINS` | company e-mail domain(s), comma separated |
 | `NGM_ALLOWED_EMAILS` | optional individual accounts (e.g. contractors) |
 | `NGM_ALLOW_ANY_GOOGLE_ACCOUNT` | leave unset; `true` admits every Google account |
@@ -51,7 +57,8 @@ folder public.
 1. Create a service account **without any project roles**. Create a JSON key and store it in
    Secret Manager as `ngm-drive-reader-key` (or let the platform team provide it).
 2. Share each project folder with the service-account e-mail as **Viewer**.
-3. Put the Cloud Run service behind **IAP** and allow only the company group.
+3. Put the Cloud Run service behind **IAP** and allow only the company group (not available on
+   Render — use `oauth` mode there).
 4. Configure:
 
 | Variable | Value |

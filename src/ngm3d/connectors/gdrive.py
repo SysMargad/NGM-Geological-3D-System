@@ -123,6 +123,12 @@ class GoogleDriveConnector(SourceConnector):
                 if status == 401:
                     raise SourceAccessError(
                         "AUTH_EXPIRED", "Google sign-in has expired. Sign in again, then retry.") from None
+                if status == 403 and self._api_disabled(exc):
+                    raise SourceAccessError(
+                        "DRIVE_API_DISABLED",
+                        "The Google Drive API is not enabled in the Google Cloud project of this app's sign-in "
+                        "client. An administrator must enable it (APIs & Services → Library → Google Drive "
+                        "API).") from None
                 if status == 403 and not self._is_rate_limit(exc):
                     raise SourceAccessError(
                         "ACCESS_DENIED",
@@ -140,6 +146,11 @@ class GoogleDriveConnector(SourceConnector):
     def _is_rate_limit(exc: Exception) -> bool:
         text = str(getattr(exc, "content", b"") or b"")
         return "rateLimitExceeded" in text or "userRateLimitExceeded" in text
+
+    @staticmethod
+    def _api_disabled(exc: Exception) -> bool:
+        text = str(getattr(exc, "content", b"") or b"")
+        return "accessNotConfigured" in text or "SERVICE_DISABLED" in text
 
     # ------------------------------------------------------------------ API
     def resolve(self, url: str) -> SourceRoot:

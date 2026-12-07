@@ -29,6 +29,7 @@ cloud:
   allowed_env_markers:
     - GITHUB_ACTIONS
     - CODESPACES
+    - RENDER          # Render web services set RENDER=true
   # Markers that only need to be present (Google Cloud Run sets K_SERVICE to the service name):
   presence_markers:
     - K_SERVICE

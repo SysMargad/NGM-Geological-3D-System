@@ -18,7 +18,7 @@ from tests.conftest import run
 from tests.fixtures import synthetic as syn
 
 REPO = Path(__file__).resolve().parents[1]
-CLOUD_MARKERS = ("GITHUB_ACTIONS", "CODESPACES", "NGM_APPROVED_CLOUD_ENV", "K_SERVICE")
+CLOUD_MARKERS = ("GITHUB_ACTIONS", "CODESPACES", "NGM_APPROVED_CLOUD_ENV", "K_SERVICE", "RENDER")
 # Fake credentials are assembled at runtime so this file itself never matches the scanner.
 FAKE_GH = "ghp" + "_" + "A1b2C3d4" * 5
 FAKE_KEY = "-----BEGIN " + "PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END " + "PRIVATE KEY-----"
@@ -40,7 +40,8 @@ def test_local_machine_is_not_cloud():
 
 
 @pytest.mark.parametrize("marker,value", [("GITHUB_ACTIONS", "true"), ("CODESPACES", "true"),
-                                          ("NGM_APPROVED_CLOUD_ENV", "true"), ("K_SERVICE", "ngm-dashboard")])
+                                          ("NGM_APPROVED_CLOUD_ENV", "true"), ("K_SERVICE", "ngm-dashboard"),
+                                          ("RENDER", "true")])
 def test_cloud_markers_accepted(marker, value):
     assert require_cloud("process data", {marker: value}) == marker
 
@@ -252,6 +253,20 @@ def test_deploy_requires_approval_and_verifies_url():
     assert "--max-instances 1" in text  # sessions live in one instance's memory
     assert "--set-secrets" in text and "GOCSPX" not in text  # secrets come from Secret Manager
     assert "/healthz" in text and "workload_identity_provider" in text and "credentials_json" not in text
+
+
+def test_render_blueprint_holds_no_secrets_or_storage():
+    import yaml
+
+    bp = yaml.safe_load((REPO / "render.yaml").read_text(encoding="utf-8"))
+    (svc,) = bp["services"]
+    assert svc["type"] == "web" and svc["runtime"] == "docker" and svc["healthCheckPath"] == "/healthz"
+    assert svc["numInstances"] == 1  # sessions live in one instance's memory
+    assert "disk" not in svc and "databases" not in bp  # nothing is stored
+    env = {e["key"]: e for e in svc["envVars"]}
+    assert env["NGM_AUTH_MODE"]["value"] == "oauth"
+    for secret in ("GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "NGM_ALLOWED_DOMAINS"):
+        assert env[secret].get("sync") is False and "value" not in env[secret]  # entered in Render, not here
 
 
 def test_env_secret_never_printed(capsys, local_machine, monkeypatch):

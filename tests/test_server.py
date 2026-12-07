@@ -521,6 +521,20 @@ def test_oauth_state_mismatch_and_denied(oauth):
     assert hdrs["Location"] == "/#auth_error=OAUTH_STATE"
 
 
+def test_render_environment_uses_render_url(start):
+    env = {"NGM_AUTH_MODE": "oauth", "GOOGLE_OAUTH_CLIENT_ID": CLIENT_ID, "GOOGLE_OAUTH_CLIENT_SECRET": "test-only",
+           "NGM_ALLOWED_DOMAINS": "example.org", "RENDER": "true",
+           "RENDER_EXTERNAL_URL": "https://ngm-3d-dashboard.onrender.com"}
+    srv, base = start(env, connector_factory=Router(), oauth_http=FakeGoogle())
+    assert srv.app.cloud_env == "RENDER"
+    code, hdrs, _ = Browser(base).req("/auth/login")
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(hdrs["Location"]).query))
+    assert q["redirect_uri"] == "https://ngm-3d-dashboard.onrender.com/auth/callback"
+    assert "Secure" in hdrs["Set-Cookie"] and "Strict-Transport-Security" in hdrs
+    with pytest.raises(LocalDataStorageError):  # the same settings outside Render are refused
+        make_server("127.0.0.1", 0, {**env, "RENDER": ""}, connector_factory=Router())
+
+
 def test_oauth_allowlist_by_email(oauth):
     google = FakeGoogle(email="contractor@gmail.com")
     _, base, _ = oauth(google, {"NGM_ALLOWED_EMAILS": "contractor@gmail.com"})

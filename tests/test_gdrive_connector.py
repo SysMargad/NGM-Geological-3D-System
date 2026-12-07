@@ -15,10 +15,10 @@ XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 class HttpErr(Exception):
-    def __init__(self, status):
+    def __init__(self, status, content=b""):
         super().__init__(f"HTTP {status}")
         self.resp = type("R", (), {"status": status})()
-        self.content = b""
+        self.content = content
 
 
 class Req:
@@ -142,6 +142,16 @@ def test_access_denied():
     with pytest.raises(SourceAccessError) as e:
         connector(FakeService(denied=True)).resolve(URL)
     assert e.value.code == "ACCESS_DENIED"
+
+
+def test_drive_api_not_enabled_is_explained():
+    class Disabled(FakeService):
+        def respond(self, kind, kw):
+            raise HttpErr(403, b'{"error": {"errors": [{"reason": "accessNotConfigured"}], "status": "PERMISSION_DENIED"}}')
+
+    with pytest.raises(SourceAccessError) as e:
+        connector(Disabled()).resolve(URL)
+    assert e.value.code == "DRIVE_API_DISABLED" and "Google Drive API" in e.value.message
 
 
 def test_invalid_url_rejected_before_any_request():

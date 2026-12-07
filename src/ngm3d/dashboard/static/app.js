@@ -219,10 +219,14 @@
       S.tab = "discovery"; renderHoleSummary(); renderBottom();
     }
     const code = d.error_code || "";
+    const diag = d.discovery_steps && (d.discovery_steps.access_issues || []).length
+      ? linkButton(t("access_diag_btn"), () => showHtml(t("access_title"), accessHtml(d.discovery_steps, true))) : null;
     if (status === 401) {
-      setStatus("error", `${d.message || t("sign_in_first")}${kept}`, S.session && S.session.auth_mode === "oauth" ? linkButton(t("sign_in"), signIn) : null);
-    } else if (code === "ACCESS_DENIED" || code === "NOT_FOUND") {
-      setStatus("error", `${d.message}${kept}`, linkButton(t("access_help_btn"), () => showText(t("access_help_title"), t("access_help"))));
+      setStatus("error", `${d.message || t("sign_in_first")}${kept}`, S.session && S.session.auth_mode === "oauth" ? linkButton(t("sign_in"), signIn) : diag);
+    } else if (code === "ACCESS_DENIED" || code === "NOT_FOUND" || code === "SHARED_DRIVE_ACCESS") {
+      setStatus("error", `${d.message}${kept}`, diag || linkButton(t("access_help_btn"), () => showText(t("access_help_title"), t("access_help"))));
+    } else if (diag) { // any other Google Drive outcome: the exact status, reason and resolution
+      setStatus(status === 429 ? "warn" : "error", `${d.message || t("failed")}${kept}`, diag);
     } else if (code === "NEEDS_MAPPING") {
       S.candidate = d;
       setStatus("warn", `${d.message}${kept}`, linkButton(t("open_mapping"), () => openMapping(d.schema, d.candidate.request, d.discovery)));
@@ -249,7 +253,13 @@
     setStatus("info", S.P ? t("new_link_hint_kept") : t("new_link_hint"));
   }
   function showText(title, text) {
-    $("modalTitle").textContent = title; $("modalBody").textContent = text; $("modal").classList.add("open");
+    $("modalTitle").textContent = title; $("modalBody").textContent = text;
+    $("modalBody").hidden = false; $("modalHtml").hidden = true; $("modalHtml").innerHTML = "";
+    $("modal").classList.add("open");
+  }
+  function showHtml(title, html) { // html built with esc() only
+    $("modalTitle").textContent = title; $("modalBody").textContent = ""; $("modalBody").hidden = true;
+    $("modalHtml").innerHTML = html; $("modalHtml").hidden = false; $("modal").classList.add("open");
   }
 
   // ------------------------------------------------------------------ model load / reset
@@ -900,11 +910,70 @@
     if (src !== "google_drive" || !f.file_id) return esc(f.name);
     return `<a href="https://drive.google.com/file/d/${encodeURIComponent(f.file_id)}/view" target="_blank" rel="noopener noreferrer">${esc(f.name)}</a>`;
   }
+  // Google Drive access diagnostics: every folder, shortcut or file the run could not read, with
+  // the actual HTTP status, Google reason, operation, retries and what to do (never guessed).
+  const tr = (k, fallback) => I18N[k] || fallback || k;
+  const RUN_CLASS = { SUCCESS: "good", PARTIAL_SUCCESS: "warning", FAILED: "critical" };
+  function runBadge(rs) {
+    return rs ? `<span class="badge ${RUN_CLASS[rs] || ""}">${esc(t("run_" + String(rs).toLowerCase()))}</span>` : "";
+  }
+  function safeDriveUrl(u) {
+    return typeof u === "string" && /^https:\/\/drive\.google\.com\/(drive\/folders|file\/d)\/[A-Za-z0-9_-]+(\/view)?$/.test(u) ? u : null;
+  }
+  function accessHtml(D, standalone) {
+    const issues = (D && D.access_issues) || [], L = (D && D.listing) || {};
+    const failed = D && D.run_status === "FAILED";
+    let html = `<div class="access"><h3>${standalone ? "" : esc(t("access_title"))} ${runBadge(D && D.run_status)}</h3>`;
+    if (!issues.length) html += `<p class="muted">✓ ${esc(t("access_all_ok"))}</p>`;
+    else {
+      html += `<p class="muted small">${esc(t(failed ? "access_help_failed" : "access_help_short"))}</p>
+        <table class="grid access-issues"><tr><th>${esc(t("a_item"))}</th><th>${esc(t("a_operation"))}</th><th>${esc(t("a_http"))}</th>
+        <th>${esc(t("a_category"))}</th><th>${esc(t("a_retries"))}</th><th>${esc(t("a_status"))}</th><th>${esc(t("a_resolution"))}</th></tr>`;
+      for (const i of issues.slice(0, 300)) {
+        const url = safeDriveUrl(i.link);
+        const label = esc(i.name || i.path || "—");
+        const name = url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${label}</a>` : label;
+        const modes = (i.modes_tried || []).map((m) => `${m.mode}: ${m.http_status ?? "—"} ${m.reason || ""}`.trim()).join(" · ");
+        html += `<tr class="${i.essential ? "essential" : ""}">
+          <td>${name} <span class="muted small">(${esc(t("ak_" + (i.kind || "folder")))}${i.essential ? `, ${esc(t("a_essential"))}` : ""})</span>
+            <div class="muted small">${esc(i.path || "")}</div></td>
+          <td>${esc(tr("op_" + (i.operation || ""), i.operation || "—"))}</td>
+          <td><span class="reason">${i.http_status != null ? `HTTP ${esc(i.http_status)}` : "—"}${i.reason ? ` · ${esc(i.reason)}` : ""}</span>
+            ${i.google_message ? `<div class="muted small">${esc(i.google_message)}</div>` : ""}
+            ${modes ? `<div class="muted small">${esc(t("a_modes"))}: ${esc(modes)}</div>` : ""}</td>
+          <td>${esc(tr("cat_" + (i.category || "other"), i.category))}<div class="muted small">${esc(i.code || "")}</div></td>
+          <td class="n">${esc(i.retries ?? 0)}</td>
+          <td>${esc(tr("fs_" + String(i.final_status || "").toLowerCase(), i.final_status))}</td>
+          <td>${esc(tr("res_" + String(i.code || "").toLowerCase(), i.resolution || ""))}</td></tr>`;
+      }
+      html += "</table>";
+      if (issues.length > 300) html += `<p class="muted">+${issues.length - 300}</p>`;
+    }
+    if (!standalone) {
+      const tiers = L.folders_by_tier || [];
+      const rq = L.requests || {};
+      const parts = [
+        tiers.length ? `${t("sc_priority")} ${tiers[0] ?? 0} · ${t("sc_neutral")} ${tiers[1] ?? 0} · ${t("sc_other")} ${tiers[2] ?? 0}` : "",
+        `${t("sc_skipped_folders")} ${L.skipped_folders ?? 0}`, `${t("sc_not_relevant")} ${L.not_relevant ?? 0}`,
+        `${t("sc_duplicates")} ${L.duplicates ?? 0}`,
+        L.listing_mode ? `${t("sc_mode")} ${L.listing_mode}` : "",
+        rq.requests != null ? `${t("sc_requests")} ${rq.requests} · ${t("sc_retries")} ${rq.retries ?? 0} · ${t("sc_rate_limited")} ${rq.rate_limited ?? 0}` : "",
+        L.incomplete_search ? t("sc_incomplete") : "",
+      ].filter(Boolean);
+      html += `<p class="muted small">${esc(t("sc_title"))}: ${esc(parts.join(" · "))}</p>`;
+      const list = (title, arr) => (arr && arr.length ? `<details><summary>${esc(title)} (${arr.length})</summary><ul>${arr.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></details>` : "");
+      html += list(t("sc_not_relevant_list"), L.other_skipped) + list(t("sc_duplicates_list"), L.duplicate_paths);
+      if ((L.mode_fallbacks || []).length) html += `<p class="muted small">${esc(t("sc_fallbacks"))}: ${esc(L.mode_fallbacks.map((f) => `${(f.tried || []).map((x) => x.mode).join(", ")} → ${f.used}`).join("; "))}</p>`;
+    }
+    return html + "</div>";
+  }
   function renderDiscovery() {
     const D = S.DS;
     if (!D) { $("discoveryBody").innerHTML = `<div class="muted">${esc(t("no_dataset"))}</div>`; return; }
     const icon = { done: "✓", warning: "!", missing: "✕" };
-    let html = `<h2>${esc(t("discovery_title"))}</h2><table class="grid steps"><tr><th></th><th>${esc(t("step"))}</th><th>n</th><th>${esc(t("details"))}</th></tr>`;
+    let html = `<h2>${esc(t("discovery_title"))} ${runBadge(D.run_status)}</h2>`;
+    if (!(D.steps || []).length) { $("discoveryBody").innerHTML = html + accessHtml(D, true); return; }
+    html += `<table class="grid steps"><tr><th></th><th>${esc(t("step"))}</th><th>n</th><th>${esc(t("details"))}</th></tr>`;
     for (const st of D.steps || []) {
       const files = (st.files || []).slice(0, 40).map((f) => `${driveLink(f)}${f.status ? ` <span class="muted">(${esc(f.status)}${f.used ? `, ${esc(t("used"))}` : ""})</span>` : ""}<span class="muted small"> ${esc(f.path || "")}</span>`).join("<br>");
       const more = (st.files || []).length > 40 ? `<br><span class="muted">+${(st.files || []).length - 40}</span>` : "";
@@ -912,6 +981,7 @@
         <td class="n">${esc(st.count ?? "")}</td><td>${st.detail ? esc(st.detail) : ""}${files ? `<div class="files">${files}${more}</div>` : (st.state === "missing" ? esc(t("ds_missing")) : "")}</td></tr>`;
     }
     html += "</table>";
+    html += accessHtml(D, false);
     const sm = ((S.session || {}).model || {}).summary || {};
     html += `<p class="muted small">${esc(t("ds_resources"))}: ${esc(t("ds_read_mb"))} ${esc(sm.terrain_read_mb ?? "—")} MB · ${esc(t("ds_peak_mb"))} ${esc(sm.peak_rss_mb ?? "—")} MB</p>`;
     $("discoveryBody").innerHTML = html;

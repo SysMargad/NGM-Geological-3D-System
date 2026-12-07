@@ -197,6 +197,13 @@ table.steps tr.st-done td.state { color: var(--good); }
 table.steps tr.st-warning td.state { color: var(--warning); }
 table.steps tr.st-missing td.state { color: var(--critical); }
 table.steps .files { margin-top: 2px; line-height: 1.5; }
+.modal .modal-html { padding: 14px; overflow: auto; font-size: 12px; }
+.access h3 { display: flex; align-items: center; gap: 8px; margin: 14px 0 6px; }
+table.access-issues td { vertical-align: top; }
+table.access-issues tr.essential td:first-child { border-left: 3px solid var(--warning); }
+table.access-issues .reason { font-family: ui-monospace, Consolas, monospace; }
+.access details { margin-top: 6px; }
+.access details ul { margin: 4px 0 0 18px; padding: 0; max-height: 220px; overflow: auto; }
 table.audit td { white-space: nowrap; }
 table.audit tr.row-ok td:first-child { box-shadow: inset 3px 0 0 var(--good); }
 table.audit tr.row-warn td:first-child { box-shadow: inset 3px 0 0 var(--warning); }

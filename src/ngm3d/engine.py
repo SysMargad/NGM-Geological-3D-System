@@ -25,8 +25,10 @@ import pandas as pd
 
 from . import TEMPLATE_ID, config
 from .connectors.base import SourceAccessError, SourceConnector
+from .connectors.drive_errors import RESOLUTION, drive_link
 from .connectors.urls import InvalidSourceURL, parse_drive_url
 from .discovery import DiscoveryResult, discover, file_matches
+from .discovery.scope import TIER_PRIORITY, ScanScope, relevant_file
 from .models import Issue, SourceFile
 from .normalization import (Overrides, detect_crs, normalize_collars, normalize_intervals, normalize_pxrf_tables,
                             normalize_surveys, unit_hints)
@@ -239,6 +241,14 @@ def process(connector: SourceConnector, req: ProcessRequest, progress: ProgressF
         result = _process(connector, req, step)
     except (SourceAccessError, ProcessingError) as exc:
         result = ModelResult("FAILED", scrub_secrets(exc.message), exc.code)
+        detail = getattr(exc, "detail", None)
+        if isinstance(exc, SourceAccessError):  # what exactly failed, for the diagnostics panel
+            issue = {**(detail or {}), "code": exc.code, "message": scrub_secrets(exc.message)}
+            issue.setdefault("resolution", RESOLUTION.get(exc.code, ""))
+            issue.setdefault("final_status", "FAILED")
+            issue.setdefault("essential", True)
+            result.discovery = {"source_type": getattr(connector, "source_type", ""), "steps": [],
+                                "access_issues": [issue], "run_status": "FAILED", "listing": {}}
     except ReadLimit:  # raised only for a cancellation during terrain reads
         result = ModelResult("FAILED", "Processing was cancelled. Nothing was stored; the previous model "
                                        "(if any) is unchanged.", "CANCELLED")
@@ -267,8 +277,12 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
 
     step("discover_files")
     listing: dict[str, Any] = {}
+    # scan scope: drilling / drone / raw-data folders first, administration and budget folders
+    # never entered, other acquisition folders only for relevant files (discovery/scope.py)
     files = connector.list_tree(root, keep_file, descend_folder, listing,
-                                progress=lambda nf, nk: step("discover_files", f"{nf} folders · {nk} files"))
+                                progress=lambda nf, nk: step("discover_files", f"{nf} folders · {nk} files"),
+                                scope=ScanScope())
+    file_tiers: dict[str, int] = listing.pop("file_tiers", {}) or {}
     manifest_files = [f.manifest_entry() for f in sorted(files, key=lambda f: (f.path, f.name, f.file_id))]
     if not files:
         raise ProcessingError("EMPTY_SOURCE", f"No data files (tables or rasters) were found under '{root.name}'. "
@@ -289,6 +303,8 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
     summary["folders_listed"] = listing.get("folders")
     summary["folders_skipped"] = listing.get("skipped_folders")
     summary["items_listed"] = listing.get("items")
+    access = _access_issues(listing, disc, terrain, files, file_tiers)
+    summary.update(_access_summary(listing, access))
     schema = schema_report(disc, built)
 
     abs_areas = sorted({a for a, src in built["areas"].values() if src != "hole_prefix"})
@@ -317,6 +333,14 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
         message = "No 3D model could be built: " + "; ".join(_no_model_reasons(disc, built, summary)) + "."
         if status == "NEEDS_MAPPING":
             message += " Confirm the schema mapping to continue."
+    run_status = ("FAILED" if status != "MODEL_READY" and not placeable else
+                  "PARTIAL_SUCCESS" if access else "SUCCESS")
+    summary["run_status"] = run_status
+    if status == "MODEL_READY" and access:
+        essential = sum(1 for i in access if i.get("essential"))
+        message = (f"Partial success: {len(access)} Google Drive item(s) could not be read"
+                   + (f", {essential} of them in drilling/terrain folders" if essential else "")
+                   + " - see Discovery → Google Drive access. " + message)
     meta["status"] = ("validated" if summary["readings_valid"] > 0 else
                       "relative_only" if summary["readings_relative_only"] > 0 else "no_3d_model")
 
@@ -346,7 +370,7 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
     summary["peak_rss_mb"] = peak_rss_mb()
     report_md = render_report(meta, built, summary, disc)
     terrain_gz = encode_payload(terrain.payload()) if terrain.patches and status == "MODEL_READY" else None
-    discovery = _discovery_checklist(root, listing, disc, built, summary, terrain, status)
+    discovery = _discovery_checklist(root, listing, disc, built, summary, terrain, status, access, run_status)
     return ModelResult(status=status, message=message, error_code=code, source=source, project_name=project_name,
                        processed_at=processed_at, summary=summary, qaqc_report=qaqc_report, manifest=manifest,
                        schema=schema, payload=payload, payload_gz=payload_gz, model_config=cfg, report_md=report_md,
@@ -387,8 +411,49 @@ def peak_rss_mb() -> float | None:
     return None
 
 
+def _access_issues(listing: dict, disc: DiscoveryResult, terrain: TerrainResult, files: list[SourceFile],
+                   file_tiers: dict[str, int]) -> list[dict]:
+    """Every Google Drive item this run could not read - folders and shortcuts (listing), files
+    (table download) and rasters (ranged reads) - each with its actual HTTP status, Google
+    reason, operation, retries and a resolution. Shown to the signed-in user only; never logged."""
+    by_id = {f.file_id: f for f in files}
+
+    def essential(fid) -> bool:
+        sf = by_id.get(fid)
+        return bool(sf is not None and (file_tiers.get(fid, 1) == TIER_PRIORITY or relevant_file(sf)))
+
+    out = [dict(i) for i in listing.get("access_issues", [])]
+    for i in disc.access_issues:
+        out.append({**i, "essential": essential(i.get("id"))})
+    for r in terrain.rasters:
+        if r.get("status") == "ACCESS_ERROR" and isinstance(r.get("access"), dict):
+            d = dict(r["access"])
+            d.setdefault("resolution", RESOLUTION.get(d.get("code", ""), ""))
+            d.update(kind="file", id=r.get("file_id"), name=r.get("name"),
+                     path="/".join(p for p in (r.get("path"), r.get("name")) if p),
+                     link=drive_link(r.get("file_id"), False), final_status="SKIPPED", essential=True)
+            out.append(d)
+    keys = ("kind", "id", "name", "path", "link", "operation", "http_status", "reason", "category", "code",
+            "google_message", "retries", "final_status", "essential", "resolution", "message", "modes_tried",
+            "shortcut_id")
+    return [{k: scrub_secrets(v) if isinstance(v, str) else v for k, v in i.items() if k in keys} for i in out]
+
+
+def _access_summary(listing: dict, access: list[dict]) -> dict[str, Any]:
+    by_cat: dict[str, int] = {}
+    for i in access:
+        by_cat[i.get("category") or "other"] = by_cat.get(i.get("category") or "other", 0) + 1
+    req = listing.get("requests") or {}
+    return {"access_issues": len(access), "access_issues_essential": sum(1 for i in access if i.get("essential")),
+            "access_issues_by_category": by_cat, "listing_mode": listing.get("listing_mode"),
+            "folders_by_tier": listing.get("folders_by_tier"), "files_not_relevant": listing.get("not_relevant", 0),
+            "duplicate_files_skipped": listing.get("duplicates", 0), "drive_requests": req.get("requests"),
+            "drive_retries": req.get("retries"), "drive_rate_limited": req.get("rate_limited")}
+
+
 def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict, summary: dict,
-                         terrain: TerrainResult, status: str) -> dict[str, Any]:
+                         terrain: TerrainResult, status: str, access: list[dict] | None = None,
+                         run_status: str = "SUCCESS") -> dict[str, Any]:
     """What the run actually found, step by step (shown in the discovery panel). A step is
     'done' only when it completed; missing or incompatible data is stated explicitly."""
     def files_of(kind):
@@ -408,7 +473,14 @@ def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict
         {"key": "project", "state": "done", "count": None, "detail": root.name},
         {"key": "listing", "state": "done", "count": listing.get("kept"),
          "detail": f"{listing.get('folders', 0)} folders, {listing.get('items', 0)} items listed, "
-                   f"{listing.get('skipped_folders', 0)} non-geological folders skipped"},
+                   f"{listing.get('skipped_folders', 0)} non-geological folders skipped, "
+                   f"{listing.get('not_relevant', 0)} files in other acquisition folders not relevant, "
+                   f"{listing.get('duplicates', 0)} identical copies read once"},
+        {"key": "access", "state": "done" if not access else "warning",
+         "count": len(access or []),
+         "detail": (f"{len(access)} item(s) could not be read, "
+                    f"{sum(1 for i in access if i.get('essential'))} in drilling/terrain folders"
+                    if access else "every listed folder and file was readable")},
         {"key": "collar_files", "state": "done" if disc.by_kind("collar") else "missing",
          "count": len(files_of("collar")), "files": files_of("collar")},
         {"key": "pxrf_files", "state": "done" if disc.by_kind("pxrf") else "missing",
@@ -431,7 +503,9 @@ def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict
                    f"{a.get('collars_dem_derived', 0)} DEM-derived elevations"},
         {"key": "model", "state": "done" if status == "MODEL_READY" else "missing", "count": None, "detail": status},
     ]
-    return {"source_type": root.source_type, "steps": steps, "listing": listing}
+    listing = {k: v for k, v in listing.items() if k not in ("access_issues", "file_tiers", "paths")}
+    return {"source_type": root.source_type, "steps": steps, "listing": listing, "access_issues": access or [],
+            "run_status": run_status}
 
 
 def _geo_context(built: dict) -> dict[str, Any]:

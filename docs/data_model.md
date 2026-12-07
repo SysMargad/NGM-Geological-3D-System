@@ -52,6 +52,23 @@ hole IDs in folder/file names. Nothing is dropped silently.
 The summary counts `holes_discovered = holes_absolute_3d + holes_relative_only + holes_excluded`
 and `holes_filtered_out`.
 
+## Discovery and Drive access (`GET /api/discovery`; failed runs: `discovery_steps` in the response)
+- `steps` (key, state `done`/`warning`/`missing`, count, detail, files), `run_status`
+  (`SUCCESS` / `PARTIAL_SUCCESS` / `FAILED`), `listing` (folders, items, kept, skipped folders,
+  shortcuts, `not_relevant` + `other_skipped` paths, `duplicates` + `duplicate_paths`,
+  `folders_by_tier` [priority, neutral, other], `listing_mode`, `mode_fallbacks`,
+  `incomplete_search`, `requests` {requests, retries, rate_limited}).
+- `access_issues`: one entry per unreadable item — `kind` (folder / shortcut / file), `id`, `name`,
+  `path`, `link`, `operation` (resolve, resolve_shortcut, list_folder, get_metadata, download,
+  read_range), `http_status`, `reason` (Google's), `category` (permission, rate_limit, oauth,
+  shortcut, shared_drive, not_found, download, api_disabled, backend, other), `code`,
+  `google_message`, `modes_tried`, `retries`, `final_status` (SKIPPED / FAILED), `essential`,
+  `resolution`, `message`.
+- Summary adds `run_status`, `access_issues`, `access_issues_essential`,
+  `access_issues_by_category`, `listing_mode`, `folders_by_tier`, `files_not_relevant`,
+  `duplicate_files_skipped`, `drive_requests`, `drive_retries`, `drive_rate_limited`. A raster whose
+  ranged read Google refused has status `ACCESS_ERROR` with the Drive code and reason.
+
 ## Terrain (`GET /api/terrain_report`, `GET /api/terrain`)
 - Report (no grids): `status` (`READY`, `PARTIAL`, `FLAT_ONLY`, `NO_TERRAIN`, `NOT_ALIGNED`,
   `FAILED`, `DISABLED`), message, collar CRS, every raster (name, path, Drive ID, size, driver,

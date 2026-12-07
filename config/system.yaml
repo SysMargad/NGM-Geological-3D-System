@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 4.0.0
+engine_version: 4.1.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -47,7 +47,15 @@ google_drive:
   page_size: 1000
   max_files: 20000
   max_file_mb: 250
-  retries: 5
+  # Bounded retries for rate limits (403/429 with a rate-limit reason) and transient errors:
+  # exponential backoff with jitter, Retry-After honoured, at most retry_budget_s of waiting per request.
+  retries: 6
+  backoff_base_s: 1.0
+  backoff_max_s: 32
+  retry_budget_s: 120
+  # Request pacing (one request at a time, at least this interval apart; widened after a rate limit).
+  min_request_interval_ms: 40
+  tree_batch_folders: 40
   google_sheet_export_mime: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
 
 server:
@@ -73,7 +81,28 @@ discovery:
   skip_folder_keywords: ["budget", "төсөв", "finance", "financial", "санхүү", "accounting", "нягтлан",
                          "invoice", "нэхэмжлэх", "contract", "contracts", "гэрээ", "procurement",
                          "худалдан авалт", "tender", "тендер", "payroll", "цалин", "human resources",
-                         "хүний нөөц", "legal", "хууль эрх зүй", "marketing", "commercial"]
+                         "хүний нөөц", "legal", "хууль эрх зүй", "marketing", "commercial", "administration",
+                         "admin", "захиргаа", "sales", "борлуулалт"]
+  # Scan priority (discovery/scope.py). Folders named like this are listed first; everything
+  # inside them is read as usual.
+  priority_folder_keywords: ["drilling", "drill", "drillhole", "drillholes", "borehole", "boreholes", "pxrf", "xrf",
+                             "collar", "collars", "survey", "surveys", "downhole", "drone", "uav", "dem", "dtm",
+                             "dsm", "ortho", "orthophoto", "orthophotos", "orthomosaic", "dom", "lidar", "raw",
+                             "өрөмдлөг", "өрөм", "цооног", "дрон", "ортофото"]
+  # Other acquisition topics: listed (metadata) but only files relevant to drillholes or terrain
+  # (relevant_file_keywords in the file or folder name) are read.
+  other_acquisition_keywords: ["mapping", "map", "maps", "trench", "trenches", "trenching", "канава", "шурф", "pit",
+                               "pits", "soil", "soils", "stream", "sediment", "sediments", "geochem", "geochemistry",
+                               "geochemical", "геохими", "geophysics", "geophysical", "геофизик", "magnetic",
+                               "magnetics", "gravity", "ip", "resistivity", "radiometric", "remote sensing",
+                               "satellite", "photo", "photos", "photograph", "photographs", "зураг", "report",
+                               "reports", "тайлан", "presentation", "presentations", "document", "documents", "docs",
+                               "petrography", "mineralogy", "metallurgy", "hydrogeology", "environment",
+                               "environmental", "permit", "permits", "license", "licence", "лиценз", "meeting",
+                               "meetings", "safety", "hse"]
+  relevant_file_keywords: ["collar", "collars", "survey", "downhole", "pxrf", "xrf", "drill", "drilling", "drillhole",
+                           "hole", "holes", "borehole", "коллар", "цооног", "өрөм", "өрөмдлөг", "dem", "dtm", "dsm",
+                           "ortho", "orthophoto", "orthomosaic", "dom", "hillshade", "elevation", "lidar", "topo"]
   # Files kept by the listing (metadata only; content is read only when used). Photos, video,
   # audio, office documents and PDFs are listed by count only.
   keep_extensions: [".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".xls", ".zip", ".asc",

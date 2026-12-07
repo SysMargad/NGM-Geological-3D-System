@@ -3,9 +3,21 @@
 ## Хэрэглэгчийн товч заавар (MN)
 
 1. Самбарын хаягийг нээж **Google-ээр нэвтэрнэ** (компанийн бүртгэлээр).
-2. Төслийн **мастер Google Drive фолдерийн линкийг** (төслийн дээд фолдер) оруулна. Коллар,
-   pXRF, хэмжилт (survey), DEM/DSM, ортофото файлуудыг систем өөрөө хайж олно — тусад нь оруулах
-   шаардлагагүй. Фолдер таны бүртгэлтэй хуваалцагдсан (Viewer) байх ёстой. Public болгож болохгүй.
+2. Төслийн **мастер Google Drive фолдерийн линкийг** (төслийн дээд фолдер) **эсвэл** түүний
+   «Геологийн өгөгдөл цуглуулалт» (Geological Data Acquisition) фолдерын линкийг оруулна — аль
+   алинд нь ажиллана. Коллар, pXRF, хэмжилт (survey), DEM/DSM, ортофото файлуудыг систем өөрөө
+   хайж олно — тусад нь оруулах шаардлагагүй. Фолдер таны бүртгэлтэй хуваалцагдсан (Viewer) байх
+   ёстой. Public болгож болохгүй.
+   - Хайлтын дараалал: **Өрөмдлөг** (коллар, survey, pXRF), **Дрон/UAV** (DEM, DTM, DSM,
+     ортофото), **Raw data** фолдерыг эхэлж уншина. Бусад цуглуулгын фолдер (зураглал, канава,
+     геохими, геофизик, тайлан, фото...) зөвхөн цооног/гадаргатай холбоотой нэртэй файлыг уншина;
+     бусад нь «хамааралгүй» гэж тоологдоно. Захиргаа, төсөв, санхүү, гэрээ, борлуулалтын фолдерт
+     огт орохгүй.
+   - Нэг дэд фолдер эсвэл файлыг Google уншуулахгүй бол ажил зогсохгүй: тэр зүйл алгасагдаж,
+     **Илрүүлэлт ба боловсруулалт → Google Drive хандалтын оношилгоо** хүснэгтэд Google-ийн бодит
+     HTTP төлөв, шалтгаан (reason), үйлдэл, давталтын тоо, шийдвэрлэх аргын хамт харагдана; ажлын
+     төлөв «Хэсэгчлэн амжилттай» болно. 403 бүрийг «хандах эрхгүй» гэж үзэхгүй: хурдны хязгаар
+     (`userRateLimitExceeded`, `rateLimitExceeded`, 429) бол систем хүлээгээд дахин оролддог.
 3. **3D загвар үүсгэх** товчийг дарна. Систем фолдерыг шууд уншиж, санах ойд боловсруулна.
    Явцыг **Илрүүлэлт ба боловсруулалт** таб дээр харна (олдсон файл, тоо, Drive линк).
    Удаан бол **Зогсоох** товчоор зогсооно.
@@ -51,7 +63,7 @@ pXRF нь хээрийн скрининг хэмжилт — лаборатор�
 | Coordinate mode | **Absolute 3D** (E, N, elevation) or **Relative preview** (depth below collar) — never mixed |
 | Show all discovered drillholes | Ignores the filters and shows every hole that can be placed; holes without elevation appear as dashed "Z?" lines in absolute mode |
 | Terrain views | Realistic · Transparent · Drillholes only · Cutaway (N–S or E–W plane) · Top view (orthographic); terrain / orthophoto / hillshade on-off, opacity 0–100 %, resolution, vertical exaggeration 1/2/3/5×, labels, reset camera |
-| Discovery & Processing tab | Each step with real counts, the files used (Drive links), CRS, terrain status, MB read, peak memory |
+| Discovery & Processing tab | Each step with real counts, the files used (Drive links), CRS, terrain status, MB read, peak memory; run status (Success / Partial success / Failed); **Google Drive access diagnostics** — every folder, shortcut or file Google did not let the run read, with link, path, operation, HTTP status, Google reason, Google message, listing modes tried, retries, final status and the recommended resolution; scan scope counts (priority / neutral / other folders, folders not entered, files not relevant, identical copies, Drive requests, retries, rate-limited) |
 | Data Completeness tab | Hole counts, the inclusion table (why each hole is or is not drawn), terrain source report with role overrides (*Apply roles and reprocess*) |
 
 Links can carry view parameters in the address fragment (never sent to the server):
@@ -75,11 +87,30 @@ file to fill missing collar elevations) and `exclude_files`.
 
 ## Error codes
 
-| Code | Meaning / action |
+Google Drive errors are classified by the **actual HTTP status and Google reason**
+(`connectors/drive_errors.py`), never by the status alone. A subfolder, shortcut or file that
+fails is recorded and skipped (run status *Partial success*); only a failure of the linked folder
+itself or an error that affects every request (expired sign-in, missing scope, API disabled,
+Workspace policy) stops the run.
+
+| Code | HTTP · Google reason | Meaning / action |
+|---|---|---|
+| `ACCESS_DENIED` | 403 `insufficientFilePermissions`, `forbidden` | Google refused this item for the signed-in account — check it opens in Drive with that account; the owner may have restricted a subfolder |
+| `SHARED_DRIVE_ACCESS` | 403 `teamDriveMembershipRequired` … | The request needed shared-drive membership; the app already tried listing modes that work with folder-level Viewer access (`allDrives` → `user` → `drive`) |
+| `RATE_LIMITED` | 403 `userRateLimitExceeded` / `rateLimitExceeded`, 429 | **Not a permission problem.** Retried with exponential backoff + jitter (Retry-After honoured); if still limited, wait 1–2 min and Refresh |
+| `QUOTA_EXCEEDED` | 403 `dailyLimitExceeded`, `quotaExceeded` | Cloud project's daily Drive API quota — retry later / raise the quota |
+| `OAUTH_SCOPE` | 403 `insufficientPermissions` | Read-only Drive permission not granted at sign-in — sign in again and allow it |
+| `AUTH_EXPIRED` | 401 `authError` / `invalidCredentials` | Sign in again; stops the run |
+| `APP_NOT_AUTHORIZED`, `DOMAIN_POLICY` | 403 `appNotAuthorizedToFile`, `domainPolicy` | Sign in again / a Workspace administrator must allow the app |
+| `DOWNLOAD_RESTRICTED`, `DOWNLOAD_QUOTA_EXCEEDED` | 403 `cannotDownloadFile`, `downloadQuotaExceeded` | The owner disabled download for viewers / the file's 24 h download limit — the file is skipped |
+| `SHORTCUT_BROKEN` | — | A shortcut without target, or whose target cannot be opened — recorded, never followed by its own ID |
+| `NOT_FOUND` | 404 | The item does not exist or the account cannot see it (Google answers 404 in both cases) |
+| `DRIVE_ERROR` | 5xx `backendError`, transport errors (retried); any **other** status/reason (not retried) | Reported with the actual status and reason — an unknown 403 is never relabelled "access denied" |
+
+| Other code | Meaning / action |
 |---|---|
 | `INVALID_URL`, `INVALID_INPUT`, `NOT_A_FOLDER` | Paste a Google Drive **folder** link; check the hole filter |
-| `NOT_SIGNED_IN`, `AUTH_EXPIRED` | Sign in (again); the loaded model stays visible |
-| `NOT_FOUND`, `ACCESS_DENIED` | The folder is not shared with this account — ask the owner to share it (Viewer) |
+| `NOT_SIGNED_IN` | Sign in; the loaded model stays visible |
 | `EMPTY_SOURCE`, `NO_HOLES_MATCH_FILTER` | Wrong folder or filter |
 | `NEEDS_MAPPING` | Confirm the schema items, then the model is built |
 | `NO_MODEL` | Nothing placeable; *View findings* explains why |
@@ -87,7 +118,6 @@ file to fill missing collar elevations) and `exclude_files`.
 | `TOO_MANY_FILES`, `FILE_TOO_LARGE` | Limits in `config/system.yaml` (`discovery`, `google_drive`); a table over `max_file_mb` is skipped and reported (`SKIPPED_TOO_LARGE`), not fatal |
 | `CANCELLED` | The user stopped the job; nothing stored, previous model kept |
 | `DRIVE_API_DISABLED` | The Google Drive API is not enabled in the Cloud project of the sign-in client — an administrator enables it (APIs & Services → Library) |
-| `DRIVE_ERROR` | Google Drive failed after retries — retry later |
 | `INTERNAL_ERROR` | Nothing was stored; the previous model is unchanged |
 | Sign-in: `NOT_ALLOWED`, `DRIVE_SCOPE_NOT_GRANTED`, `SCOPE_TOO_BROAD`, `OAUTH_*` | Account not on the allowlist, read-only Drive permission not granted, or sign-in could not be verified |
 

@@ -1,5 +1,61 @@
 # Implementation report
 
+## v4.1 — Drive access diagnosis, partial success, source scope (2026-12-07, engine 4.1.0)
+
+**Reported failure.** "Listing '<project>': access denied for your Google account" although the
+account has Viewer access. Code review found two causes; the first is the **most likely** one,
+but it is **not confirmed against the real Drive** (that needs a signed-in run on Render — the
+new diagnostics panel will show Google's actual reason):
+1. *Listing mode.* For a folder inside a shared drive, v4.0 listed children with
+   `corpora=drive&driveId=…` only. That corpus can require shared-drive **membership**; a user with
+   folder-level Viewer access (not a member) can be refused although `files.get` on the folder
+   (the link check) succeeds — exactly the observed pattern.
+2. *Error handling.* v4.0 turned every non-rate-limit 403 into `ACCESS_DENIED`, dropped Google's
+   reason, named the root folder for any failed batch, and stopped the whole run on any single
+   folder or file error.
+
+**Changes.**
+- `connectors/drive_errors.py`: classification by HTTP status **and** Google reason
+  (`errors[].reason`, ErrorInfo `details[].reason`), Retry-After parsing; categories permission /
+  rate_limit / oauth / shortcut / shared_drive / not_found / download / api_disabled / backend /
+  other; an unknown 403 stays `DRIVE_ERROR` with its reason.
+- Listing modes `allDrives` → `user` → `drive` (shared drives) and `user` → `allDrives` (My Drive),
+  fallback on permission / membership / not-found errors, working mode kept for the run, modes tried
+  reported; `supportsAllDrives`, `includeItemsFromAllDrives`, every `pageToken` page,
+  `incompleteSearch` reported.
+- Shortcuts resolved after the real tree through the target's own metadata (never the shortcut ID;
+  no loops; broken/inaccessible shortcuts recorded); resource keys from the link, `resourceKey`
+  and `targetResourceKey` sent in `X-Goog-Drive-Resource-Keys`.
+- Bounded exponential backoff with jitter, Retry-After honoured, per-request and per-run retry
+  budgets, request pacing slowed after a rate limit; MD5+size duplicate files read once; metadata
+  cached per run in memory only.
+- Partial success: batch isolation for permission errors, one deferred retry for rate-limited
+  batches, per-folder / shortcut / file / raster-range issues recorded and skipped; only the
+  linked folder or account-wide errors stop the run. Run status SUCCESS / PARTIAL_SUCCESS / FAILED.
+- Source scope (`discovery/scope.py`): the master link or the geological data acquisition folder
+  link (not hardcoded); drilling, drone/UAV and raw-data folders first; other acquisition folders
+  only for drillhole/terrain-relevant files; administration/budget/commercial folders never
+  entered.
+- Dashboard: run status badge and *Google Drive access diagnostics* table (folder/file, path, Drive
+  link, operation, HTTP status, Google reason and message, listing modes, category, retries, final
+  status, essential, resolution) in MN/EN; also shown for failed runs. HTTP codes: rate limit 429,
+  permission/membership 403, scope 401.
+
+**Tests (synthetic only):** 293 passed, 3 skipped (real-data tests need the cloud environment and
+credentials — **not run**, not reported as passed). New: error classification table (15 cases +
+ErrorInfo/Retry-After/bare 403), 403 rate limit retried (never access denied), persistent rate
+limit reported as rate limit, 429 + Retry-After, backoff bounds, run retry budget, wrong folder ID
+404, viewer listing in My Drive, shared-drive mode fallback and `corpora=drive` last resort,
+resource keys (link + shortcut target), subfolder 403 isolated with the rest read, root refusal
+fatal with detail, expired sign-in stops without retries, rate-limited folder deferred then read,
+broken / inaccessible shortcuts, identical copies, scope tiers, GDA link vs master link, and
+end-to-end PARTIAL_SUCCESS / SUCCESS / FAILED through the real `GoogleDriveConnector` over a fake
+Drive service built from the synthetic fixture, plus the server's failure diagnostics.
+
+**Real-data results:** none recorded here. Whether the real DEM, orthophoto and all drillholes are
+processed is known only after a signed-in run on Render (*Discovery & Processing* and *Data
+Completeness* tabs).
+
 ## v4.0 — master project link, drillhole inclusion audit, real terrain (2026-12-07, engine 4.0.0)
 
 - **One master project link.** `list_tree` lists the whole project tree (batched folders per Drive

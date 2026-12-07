@@ -22,6 +22,8 @@ class DiscoveryResult:
     tables: list[RawTable] = field(default_factory=list)
     file_reports: list[dict] = field(default_factory=list)
     content_sha256: dict[str, str] = field(default_factory=dict)
+    # files Google Drive did not let us read (exact error per file); the run continues without them
+    access_issues: list[dict] = field(default_factory=list)
 
     def by_kind(self, kind: str) -> list[RawTable]:
         return [t for t in self.tables if t.kind == kind]
@@ -40,6 +42,27 @@ def _is_dem(sf: SourceFile) -> bool:
 
 
 MAX_REPORTED_COLUMNS = 80
+
+
+def _access_issue(result: DiscoveryResult, report: dict, sf: SourceFile, exc) -> None:
+    """A file Google Drive did not let us download: recorded with the actual error, skipped.
+    Expired sign-in, missing scope, disabled API... stop the run (every request would fail)."""
+    from ..connectors.drive_errors import FATAL_CODES, RESOLUTION, drive_link
+
+    if exc.code in FATAL_CODES:
+        raise exc
+    detail = dict(getattr(exc, "detail", None) or {})
+    detail.setdefault("operation", "download")
+    detail.setdefault("code", exc.code)
+    detail.setdefault("category", "download" if exc.code == "FILE_TOO_LARGE" else "other")
+    detail.setdefault("resolution", RESOLUTION.get(exc.code, ""))
+    detail.update(kind="file", id=sf.container_id or sf.file_id, name=sf.name, path=sf.full_path,
+                  link=drive_link(sf.container_id or sf.file_id, False), final_status="SKIPPED",
+                  message=exc.message)
+    report["status"] = f"ACCESS_ERROR: {exc.code}"
+    report["access"] = {k: detail.get(k) for k in ("http_status", "reason", "code", "operation", "retries")}
+    result.access_issues.append(detail)
+    log.warning("A source file could not be read (%s)", exc.code)  # no names in logs
 
 
 def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
@@ -99,7 +122,8 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
             continue
         except Exception as exc:  # keep going: one bad file must not stop the import
             if exc.__class__.__name__ == "SourceAccessError":
-                raise
+                _access_issue(result, report, sf, exc)  # re-raises errors that affect every request
+                continue
             report["status"] = f"ERROR: {type(exc).__name__}"
             log.warning("Could not read a source file (%s)", type(exc).__name__)  # no names in logs
             continue

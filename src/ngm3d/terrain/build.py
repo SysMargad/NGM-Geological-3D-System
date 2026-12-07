@@ -314,6 +314,13 @@ class _Builder:
                 if err.code == "CANCELLED":
                     raise err
                 row.update(status=err.code, note="stopped by the terrain read limit")
+            elif err is not None and err.__class__.__name__ == "SourceAccessError":
+                # Google Drive refused or failed the ranged read: the actual code and reason, not "unreadable"
+                # (terrain never stops the drillhole model - even an expired sign-in is reported here)
+                d = dict(getattr(err, "detail", None) or {})
+                why = f"HTTP {d.get('http_status')}" + (f" {d['reason']}" if d.get("reason") else "")
+                row.update(status="ACCESS_ERROR", note=f"Google Drive: {err.code} ({why})", access={
+                    **d, "code": err.code, "message": err.message})
             else:
                 row.update(status="UNREADABLE", note=f"cannot be opened ({type(exc).__name__})")
         return row
@@ -408,7 +415,15 @@ class _Builder:
                     if exc.code == "WINDOW_TOO_LARGE" else f"{exc.code} while reading")
                 continue
             except Exception as exc:
-                notes.append(f"{name}: read failed ({type(exc).__name__})")
+                err = self.rio.error_of(self.meta[fid]["sf"])
+                if err is not None and err.__class__.__name__ == "SourceAccessError":
+                    d = dict(getattr(err, "detail", None) or {})
+                    notes.append(f"{name}: Google Drive {err.code} (HTTP {d.get('http_status')} {d.get('reason') or ''})")
+                    row = self.meta[fid]["row"]
+                    row.update(status="ACCESS_ERROR", note=notes[-1], access={**d, "code": err.code,
+                                                                               "message": err.message})
+                else:
+                    notes.append(f"{name}: read failed ({type(exc).__name__})")
                 continue
             if arr is None or cov == 0:
                 continue

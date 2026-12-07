@@ -174,12 +174,15 @@ def test_spectral_and_geophysics_rasters_never_become_elevation():
     index = (np.sin(xx / 30.0) * 0.6).astype("float32")
     files = {"RS/FeOx_index.tif": geotiff(index),
              f"{DRONE}/dem.tif": geotiff(index),  # named DEM, but the content is an index
-             "Geophysics/Magnetics/TMI_rtp.tif": geotiff(surface())}  # elevation-like values, derived name
+             "Processing/TMI_rtp.tif": geotiff(surface()),  # elevation-like values, derived name
+             # an 'other acquisition' folder: not relevant to drillholes/terrain -> not read at all
+             "Geophysics/Magnetics/TMI_grid.tif": geotiff(surface())}
     res = run(alpha_with(files))
     st = {r["name"]: r for r in res.terrain_report["rasters"]}
     assert st["FeOx_index.tif"]["status"] == "DERIVED_PRODUCT"
     assert st["dem.tif"]["status"] == "DERIVED_PRODUCT" and st["dem.tif"]["content"] == "spectral_index"
     assert st["TMI_rtp.tif"]["status"] == "DERIVED_PRODUCT"
+    assert "TMI_grid.tif" not in st and "Geophysics/Magnetics/TMI_grid.tif" in res.discovery["listing"]["other_skipped"]
     assert res.summary["terrain_status"] == "NOT_ALIGNED" and res.terrain_gz is None
 
 
@@ -290,8 +293,14 @@ def test_runtime_i18n_keys_exist():
             | {f"tstat_{s}" for s in ("ready", "partial", "flat_only", "no_terrain", "not_aligned", "failed", "disabled")}
             | {f"hs_{s}" for s in ("drilled_with_pxrf", "drilled_no_pxrf", "pxrf_only_no_collar", "planned_not_drilled",
                                    "mentioned_only")}
-            | {f"ds_{k}" for k in ("project", "listing", "collar_files", "pxrf_files", "survey_files", "dem", "ortho",
-                                   "crs", "terrain", "holes", "model")})
+            | {f"ds_{k}" for k in ("project", "listing", "access", "collar_files", "pxrf_files", "survey_files", "dem",
+                                   "ortho", "crs", "terrain", "holes", "model")})
+    # Google Drive access diagnostics (v4.1): every category, operation, code and run status has MN + EN text
+    from ngm3d.connectors.drive_errors import CATEGORIES, OPERATIONS, RESOLUTION
+
+    need |= ({f"cat_{c}" for c in CATEGORIES} | {f"op_{o}" for o in OPERATIONS} | {f"res_{c.lower()}" for c in RESOLUTION}
+             | {f"run_{r}" for r in ("success", "partial_success", "failed")} | {"fs_failed", "fs_skipped"}
+             | {f"ak_{k}" for k in ("folder", "file", "shortcut")})
     assert need - mn == set() and need - en == set()
 
 

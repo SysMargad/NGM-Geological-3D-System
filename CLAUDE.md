@@ -25,8 +25,10 @@
 ## Layout
 - `src/ngm3d/engine.py` — orchestration (`process` → `ModelResult`), schema report, mapping
   sanitising, discovery checklist.
-- `connectors/` (Drive read-only, batched `list_tree`, ranged `fetch_range`; in-memory fixture)
-  → `discovery/` (files → tables, classification) → `parsers/` → `normalization/` (collar,
+- `connectors/` (Drive read-only, batched `list_tree`, ranged `fetch_range`; `drive_errors.py`
+  classifies every Drive error by HTTP status + Google reason — never treat a 403 as "access
+  denied" by status alone; in-memory fixture) → `discovery/` (files → tables, classification;
+  `scope.py` scan tiers: priority / neutral / other-acquisition) → `parsers/` → `normalization/` (collar,
   survey, pXRF, intervals, areas, CRS, session mapping) → `terrain/` (raster classification,
   read-only rasterio opener over Drive ranges, patches, DEM-derived elevations) → `validation/`
   (QA/QC, completeness, `audit.py` hole inclusion, report) → `trajectory/` → `visualization/`

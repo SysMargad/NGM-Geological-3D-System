@@ -4,8 +4,8 @@ One dashboard + one authorised **master project** Google Drive link → a live i
 model of drillholes, pXRF measurements and the real terrain (DEM + orthophoto) — with **zero
 persistent geological data storage**.
 
-A geologist signs in with Google, pastes the master project folder link and presses **Generate 3D
-Model**. The service lists the whole project tree live (read-only, metadata first), discovers
+A geologist signs in with Google, pastes the master project folder link — or the project's
+geological data acquisition folder — and presses **Generate 3D Model**. The service lists the whole project tree live (read-only, metadata first), discovers
 collar, survey, pXRF, DEM/DSM and orthophoto files on its own, runs QA/QC and the trajectory
 calculation in memory, drapes the orthophoto on the DEM around the drillholes, and shows the
 model in the same standard template for every project. Nothing is archived, versioned, cached or committed: Google Drive
@@ -22,6 +22,11 @@ stays the single source of truth; this repository holds source code only.
   taken from a DEM only when the CRS is confirmed, the collar is inside valid DEM coverage and the
   DEM agrees with the measured collars (marked `DEM_DERIVED`); measured elevations are never
   replaced. No terrain is drawn without a real DEM — never synthetic relief.
+- **Partial success, never a silent gap.** A subfolder, shortcut or file Google does not let the
+  run read is skipped and listed in *Discovery & Processing → Google Drive access diagnostics* with
+  the actual HTTP status, Google reason, operation, retries and a resolution; rate limits are
+  retried with backoff and are never reported as "access denied". / Нэг дэд фолдер уншигдахгүй
+  байсан ч бусдыг уншина; шалтгааныг Google-ийн бодит алдаагаар харуулна.
 - **No hole is dropped silently.** Every discovered hole is listed in the *Data Completeness*
   tab with what was found for it and why it is (not) drawn in absolute 3D.
 - **pXRF ≠ assay.** Results are labelled as field screening, not laboratory assays or resources.
@@ -30,7 +35,8 @@ stays the single source of truth; this repository holds source code only.
 ## How it works
 ```
 Master link ─▶ validate ─▶ verify access ─▶ list the project tree (batched, paginated, shortcuts,
-  budget/admin folders and photos skipped) ─▶ read tables (XLSX/XLS/CSV/Google Sheets/ZIP)
+  drilling/drone/raw-data folders first, other acquisition folders only for relevant files,
+  budget/admin folders and photos skipped; per-item Drive errors recorded, not fatal) ─▶ read tables (XLSX/XLS/CSV/Google Sheets/ZIP)
   ─▶ normalise (collar, survey, pXRF, units, LOD, QC, duplicates) ─▶ CRS ─▶ terrain (windowed
   ranged reads of GeoTIFF/COG DEM + orthophoto, clipped to the drillhole areas) ─▶ QA/QC + XYZ
   ─▶ drillhole audit ─▶ model (template NGM-3D-v1) ─▶ this user's session ─▶ browser
@@ -74,7 +80,10 @@ python -m pytest -q
 Unit, acceptance (A initial dataset, B different dataset same template, C refresh reads current
 data), drillhole audit and terrain (synthetic test rasters generated in memory: DEM + ortho,
 vertical offset, ortho only, FeOx/index/magnetics never elevation, reprojection, unknown CRS,
-no overlap, ECW, read budget, striped rasters, overrides, mosaics), master-tree listing, service (sessions, isolation, clear, expiry, CSRF, headers, OAuth and IAP with mocked
+no overlap, ECW, read budget, striped rasters, overrides, mosaics), master-tree listing, Google
+Drive error classification (rate limit vs permission vs OAuth scope vs shared drive vs unknown 403),
+retries/backoff/Retry-After, listing-mode fallback, shortcuts and resource keys, partial success
+through the real connector over a fake Drive service, scan scope, service (sessions, isolation, clear, expiry, CSRF, headers, OAuth and IAP with mocked
 Google), security and no-persistence tests run on **synthetic** in-memory fixtures.
 `tests/test_real_drive.py` reads real Drive folders and runs only in the cloud with credentials
 (workflow *Real-data integration test*); otherwise it is skipped, never reported as passed.

@@ -68,6 +68,11 @@ Persistent geological data files created by the system: **0** (enforced by tests
 - Read-only scope; the connector uses only `files.get`, `files.list`, `export_media`, `get_media`
   (tested). Access errors explain that the folder must be shared; the system never asks to make
   a folder public.
+- Drive access diagnostics (HTTP status, Google reason and message, item name/path/link) are
+  returned only to the signed-in user of that session and live in that session's memory; logs
+  receive the status and reason code only. Resource keys travel only in the
+  `X-Goog-Drive-Resource-Keys` request header to Google; the OAuth token is never part of a
+  diagnostic, a message or a log line.
 - The master-project listing reads metadata only; it does not enter budget/finance/contract
   folders and excludes photos, video and audio in the Drive query, so unrelated content is not
   downloaded.

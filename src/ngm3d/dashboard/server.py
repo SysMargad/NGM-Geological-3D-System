@@ -63,7 +63,12 @@ ERROR_HTTP = {"INVALID_URL": 400, "NOT_A_FOLDER": 400, "NOT_SIGNED_IN": 401, "AU
               "ACCESS_DENIED": 403, "NOT_FOUND": 403, "NO_CREDENTIALS": 503, "BAD_CREDENTIALS": 503,
               "SCOPE_NOT_READONLY": 503, "EMPTY_SOURCE": 422, "NEEDS_MAPPING": 422, "NO_MODEL": 422,
               "NO_HOLES_MATCH_FILTER": 422, "TOO_MANY_FILES": 422, "FILE_TOO_LARGE": 422, "DRIVE_ERROR": 502,
-              "DRIVE_API_DISABLED": 503, "CANCELLED": 409, "INTERNAL_ERROR": 500}
+              "DRIVE_API_DISABLED": 503, "CANCELLED": 409, "INTERNAL_ERROR": 500,
+              # Google Drive outcomes by actual reason (connectors/drive_errors.py) - a rate limit is 429,
+              # never 403; a permission or membership refusal is 403; a missing OAuth scope is 401
+              "RATE_LIMITED": 429, "QUOTA_EXCEEDED": 429, "SHARED_DRIVE_ACCESS": 403, "OAUTH_SCOPE": 401,
+              "APP_NOT_AUTHORIZED": 403, "DOMAIN_POLICY": 403, "DOWNLOAD_RESTRICTED": 403,
+              "DOWNLOAD_QUOTA_EXCEEDED": 429, "SHORTCUT_BROKEN": 422, "RANGE_UNSUPPORTED": 422}
 AUDIT_KEYS = ("holes_discovered", "holes_absolute_3d", "holes_relative_only", "holes_excluded", "holes_filtered_out",
               "holes_by_exclusion_reason", "collars_dem_derived", "collars_measured_elevation")
 _HOLE_TOKEN = re.compile(r"^[A-Za-z0-9*?_.\-]{1,40}$")
@@ -531,6 +536,8 @@ class Handler(BaseHTTPRequestHandler):
                                  "candidate": {"source": {k: result.source.get(k) for k in ("name", "url", "id")},
                                                "summary": result.summary, "request": {k: req.get(k) for k in (
                                                    "source_url", "holes", "project_name", "mapping")}}}
+            elif result.discovery:  # FAILED with diagnostics (what exactly Google refused, and why)
+                failure_extra = {"discovery_steps": result.discovery}
             s.progress = {"running": False, "stage": "done" if result.ok else "failed",
                           "detail": result.error_code, "stages": list(STAGES), "started": started,
                           "finished": time.time()}

@@ -32,8 +32,8 @@ GET /api/model | model_config | qaqc | manifest | schema | report | audit | disc
 
 | Module | Role |
 |---|---|
-| `connectors/` | `GoogleDriveConnector` (read-only; OAuth user token or service account), `InMemoryConnector` (tests/demo); URL parsing; recursive listing, Google Sheets export, ZIP members |
-| `discovery/` | Files → tables (XLSX, XLS, CSV, Google Sheets, ZIP); header detection; table-kind classification (collar, survey, pXRF, assay, geology, geotech) |
+| `connectors/` | `GoogleDriveConnector` (read-only; OAuth user token or service account), `InMemoryConnector` (tests/demo); URL parsing; recursive listing, Google Sheets export, ZIP members; `drive_errors.py` (classification of Drive errors by HTTP status **and** Google reason, resolutions) |
+| `discovery/` | Files → tables (XLSX, XLS, CSV, Google Sheets, ZIP); header detection; table-kind classification (collar, survey, pXRF, assay, geology, geotech); `scope.py` (scan priority tiers) |
 | `parsers/` | Values, units, LOD tokens, sample-ID → hole/depth, instrument adapters (Vanta, Bruker, generic) |
 | `normalization/` | Collars (XY checks), surveys, pXRF readings and values, intervals, areas, CRS, session mapping (`overrides.py`) |
 | `validation/` | QA/QC (depth, hole, QC samples, duplicates vs repeats, units, LOD), completeness, drillhole inclusion audit (`audit.py`), Markdown report |
@@ -53,6 +53,47 @@ enter budget/finance/contract folders (`discovery.skip_folder_keywords`), follow
 sidecars, vectors and point clouds (`discovery.keep_extensions`). Names of everything else are
 kept in memory only to find hole IDs that appear in folder/file names (audit `MENTIONED_ONLY`).
 The *Discovery & Processing* tab lists each step with real counts and the files used.
+
+**Scan scope (v4.1, `discovery/scope.py`).** The link may be the master project folder or one of
+its parts (e.g. the geological data acquisition folder); nothing is hardcoded per project, the
+keywords are configuration (`discovery.*_keywords`). Each folder gets a tier from its own name
+and its parent's tier: **0 priority** (drilling / collar / survey / pXRF, drone / UAV / DEM / DTM /
+DSM / orthophoto, raw data) — listed first, everything kept as usual; **1 neutral** — listed and
+kept as usual; **2 other acquisition** (mapping, trenching, geochemistry, geophysics, remote
+sensing, photos, reports, …) — listed (metadata) but only files whose name or folders say
+drillhole or terrain (`relevant_file_keywords`) are kept, the rest is counted and named in the
+discovery report and never downloaded; administration / budget / finance / contracts / sales
+folders are never entered. "Other" wins over "priority" in a folder name (a *Drilling/Reports*
+folder is tier 2, its hole tables are still relevant through the *Drilling* folder name).
+
+**Google Drive access and partial success (v4.1).**
+- *Errors* are classified by status and reason (`connectors/drive_errors.py`): rate limits
+  (`userRateLimitExceeded`, `rateLimitExceeded`, 429) and backend errors are retried; quota,
+  permission, OAuth scope, shared-drive membership, download restrictions, not-found and unknown
+  reasons are reported as they are — a 403 is never assumed to be "access denied".
+- *Retries*: bounded exponential backoff with jitter (`backoff_base_s` · 2^n, capped at
+  `backoff_max_s`; half fixed, half random), never shorter than Retry-After (capped at 120 s),
+  `retries` per request, `retry_budget_s` per request and `run_retry_budget_s` per run; requests
+  are paced (`min_request_interval_ms`), slower for the rest of the run after a rate limit.
+- *Listing modes*: shared-drive folders are listed with `corpora=allDrives` first, then the
+  default corpus, then `corpora=drive&driveId=…` (which can require shared-drive membership that a
+  folder-level Viewer does not have); the first mode that works for the root is kept. Every request
+  sets `supportsAllDrives` and `includeItemsFromAllDrives`; every page is read (`pageToken`);
+  `incompleteSearch` is reported.
+- *Shortcuts* are resolved after the real tree: the target's own metadata is read (access check,
+  real type), a target already listed at its real place or an ancestor (loop) is not read again,
+  the shortcut's ID is never listed, broken/inaccessible shortcuts are recorded.
+- *Resource keys* (link `resourcekey`, `resourceKey`, `targetResourceKey`) are sent in the
+  `X-Goog-Drive-Resource-Keys` header where Google requires them.
+- *Partial success*: a sibling batch that fails with a permission-type error is re-listed one
+  folder at a time to isolate the folder at fault; a rate-limited batch is retried once after the
+  other folders; a folder, shortcut, file download or raster range that still fails is recorded
+  with operation, HTTP status, Google reason and message, listing modes tried, retries, final status,
+  whether it is in a priority folder ("essential") and a resolution — and skipped. Only the linked
+  folder itself or an error that affects every request (`AUTH_EXPIRED`, `NOT_SIGNED_IN`,
+  `OAUTH_SCOPE`, `DRIVE_API_DISABLED`, `DOMAIN_POLICY`) stops the run. Run status: `SUCCESS`,
+  `PARTIAL_SUCCESS` (model built, some items unreadable) or `FAILED` (with the same diagnostics).
+- File metadata fetched during a run is cached in the connector object for that run only.
 
 ## Terrain
 Only real rasters found in the project are used; nothing is invented.

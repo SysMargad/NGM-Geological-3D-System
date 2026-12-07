@@ -1,0 +1,74 @@
+# Google Drive access
+
+A Drive link by itself grants no access. The dashboard reads a folder only with an identity that
+the folder is shared with, and only with the **read-only** Drive scope. Folders are never made
+public.
+
+Two modes are supported (`NGM_AUTH_MODE`):
+
+| Mode | Who reads Drive | When to use |
+|---|---|---|
+| `oauth` (recommended) | Each signed-in user, with **their own** read-only token | Users see exactly the folders their Google account can open. |
+| `service_account` | One read-only service account | Central access; only behind platform access control (IAP). |
+| `demo` | nobody — synthetic data only | Local development and UI checks. |
+
+## Mode `oauth` — sign in with Google
+
+1. **Google Cloud console → APIs & Services → Library:** enable *Google Drive API*.
+2. **OAuth consent screen**
+   - User type **Internal** if the company uses Google Workspace: only company accounts can sign
+     in and no Google verification is needed.
+   - With **External**, `drive.readonly` is a *restricted* scope: the app stays in *Testing*
+     (named test users only) unless Google verifies it. Prefer Internal.
+   - Scopes: `openid`, `email`, `https://www.googleapis.com/auth/drive.readonly`. Nothing else.
+3. **Credentials → Create credentials → OAuth client ID → Web application**
+   - Authorized redirect URI: `https://<dashboard URL>/auth/callback`
+   - Copy the client ID (configuration) and the client secret (secret).
+4. **Configure the service** (Cloud Run env + Secret Manager, see [hosting.md](hosting.md)):
+
+| Variable | Value |
+|---|---|
+| `NGM_AUTH_MODE` | `oauth` |
+| `NGM_PUBLIC_URL` | `https://<dashboard URL>` (https required) |
+| `GOOGLE_OAUTH_CLIENT_ID` | `….apps.googleusercontent.com` |
+| `GOOGLE_OAUTH_CLIENT_SECRET` | from Secret Manager — never in the repository or the browser |
+| `NGM_ALLOWED_DOMAINS` | company e-mail domain(s), comma separated |
+| `NGM_ALLOWED_EMAILS` | optional individual accounts (e.g. contractors) |
+| `NGM_ALLOW_ANY_GOOGLE_ACCOUNT` | leave unset; `true` admits every Google account |
+
+**What the server checks at sign-in:** state and PKCE (S256) and nonce; the ID token's audience,
+issuer and nonce; a verified e-mail on the allowlist; the granted scopes include
+`drive.readonly` and **no** write scope (a token that could modify Drive is revoked and refused).
+The token stays in server memory for that session only, is never sent to the browser, and is
+revoked at sign-out. When it expires the user signs in again; the loaded model stays visible.
+
+**For users:** the folder owner shares the folder with the user's Google account (*Viewer* is
+enough). If access fails, the dashboard says so and explains this — it never asks to make a
+folder public.
+
+## Mode `service_account` — behind Identity-Aware Proxy
+
+1. Create a service account **without any project roles**. Create a JSON key and store it in
+   Secret Manager as `ngm-drive-reader-key` (or let the platform team provide it).
+2. Share each project folder with the service-account e-mail as **Viewer**.
+3. Put the Cloud Run service behind **IAP** and allow only the company group.
+4. Configure:
+
+| Variable | Value |
+|---|---|
+| `NGM_AUTH_MODE` | `service_account` |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | from Secret Manager |
+| `NGM_ACCESS_GATE` | `iap` |
+| `NGM_IAP_AUDIENCE` | the IAP audience shown in the IAP settings of the service |
+
+Every request must carry a valid IAP assertion (`X-Goog-IAP-JWT-Assertion`, verified against
+Google's IAP keys); its e-mail becomes the session user, and a session never crosses users. The
+server refuses to start in this mode without an access gate.
+
+The same read-only service account is used by the *Real-data integration test* workflow
+(`GOOGLE_SERVICE_ACCOUNT_JSON` repository secret, private repository only).
+
+## Development in a private Codespace
+
+`NGM_AUTH_MODE=service_account NGM_ACCESS_GATE=codespaces` works only inside a GitHub Codespace
+(port visibility *Private*). It is for development, not for users.

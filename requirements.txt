@@ -1,0 +1,11 @@
+# Runtime dependencies of the dashboard (also used by the container image).
+numpy>=1.26
+pandas>=2.2
+openpyxl>=3.1
+xlrd>=2.0
+PyYAML>=6
+plotly>=5.20
+google-api-python-client>=2.100
+google-auth>=2.25
+requests>=2.31
+cryptography>=42

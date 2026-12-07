@@ -1,0 +1,43 @@
+# CLAUDE.md — working on the NGM Geological 3D Dashboard (v3, live Drive, zero persistence)
+
+## Non-negotiable rules
+- **Zero persistent geological data.** No archive, versions, Parquet/CSV outputs, registry,
+  backups, caches, temp files or commits of data. Processing is in memory (`engine.process`);
+  results live only in a dashboard session. `tests/test_security.py` enforces this.
+- **Never download, store or process real project data on a local computer.** Real-data modes
+  (`oauth`, `service_account`, CLI `process`/`check-source`) are cloud-only (`cloud_guard`).
+  Locally use `python -m ngm3d.cli demo` and the synthetic fixtures in `tests/fixtures/synthetic.py`.
+- **Never hardcode a project.** No project names, hole prefixes, folder IDs in `src/`, `config/`,
+  static files, workflows — and never name a real project anywhere in the repository, not even
+  in tests (`tests/test_dashboard.py` checks fixture names, and real names supplied at run time via
+  `NGM_CONFIDENTIAL_TERMS`, a CI secret). Session confirmations go through the schema mapping.
+- Never fabricate data: no LOD→0, no unit guessing, no Z=0 or borrowed elevations, no invented
+  EPSG, no "surveyed" label for assumed trajectories. Unknown → schema-mapping item.
+- Read-only Drive only. Never commit credentials; secrets come from env / secret manager.
+- No names, links, IDs or values in logs (event codes and durations only).
+- Run `python -m pytest -q` before reporting anything as done; report failures honestly. Never
+  report real-data tests as passed when only synthetic data ran.
+
+## Layout
+- `src/ngm3d/engine.py` — orchestration (`process` → `ModelResult`), schema report, mapping sanitising.
+- `connectors/` (Drive read-only, in-memory fixture) → `discovery/` (files → tables, classification)
+  → `parsers/` → `normalization/` (collar, survey, pXRF, intervals, areas, CRS, session mapping)
+  → `validation/` (QA/QC, completeness, report) → `trajectory/` → `visualization/` (stats, payload)
+  → `dashboard/` (`server.py` API, `sessions.py`, `auth.py` OAuth/IAP, `demo.py`, `static/` page).
+- Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
+
+## Commands
+```bash
+.venv/Scripts/python -m pytest -q        # Windows venv; CI uses Python 3.12 on Linux
+python -m ngm3d.cli demo                 # UI check with synthetic data
+python -m ngm3d.cli scan-secrets
+python -m ngm3d.cli check-repo
+```
+
+## Conventions
+- New instrument format → `config/instrument_profiles.yaml` (adapter subclass only if parsing
+  differs). New header spelling → `config/schema_aliases.yaml`.
+- Dashboard text: add keys to both `mn` and `en` in `static/i18n.js` (tested, including keys built
+  at runtime such as `st_<stage>`, `kind_<kind>`, `auth_<code>`).
+- Data values in the UI are inserted with `textContent` / `esc()` only.
+- API responses are `no-store`; the browser keeps only display preferences in `localStorage`.

@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ngm3d"
+version = "3.0.0"
+description = "NGM live Google Drive pXRF drillhole 3D dashboard (no persistent data storage)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Proprietary - Net Mining Group" }
+dependencies = [
+  "numpy>=1.26",
+  "pandas>=2.2",
+  "openpyxl>=3.1",
+  "xlrd>=2.0",
+  "PyYAML>=6",
+  "plotly>=5.20",
+  "google-api-python-client>=2.100",
+  "google-auth>=2.25",
+  "requests>=2.31",
+  "cryptography>=42",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ngm3d = "ngm3d.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ngm3d = ["dashboard/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-ra"
+markers = [
+  "real_data: reads a real Google Drive folder; runs only in an approved cloud environment with credentials",
+]

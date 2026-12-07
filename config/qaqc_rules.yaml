@@ -1,0 +1,55 @@
+# QA/QC and validation rules. Applied identically to every dataset.
+
+# Values that mean "not measured / below detection". They are NEVER converted to 0.
+value_tokens:
+  below_lod: ["<lod", "< lod", "lod", "nd", "n.d.", "bdl", "<dl", "< dl", "<mdl", "not detected", "-lod"]
+  missing: ["n/a", "na", "#n/a", "-", "--", "blank", "missing", "nan", "null", "none", "", "#value!", "#ref!", "#div/0!"]
+  above_range: [">"]
+
+# Sample-ID / sample-type patterns (case-insensitive regex) that identify QC samples.
+# Matching rows go to the QA/QC table and are excluded from the main 3D model.
+# Sample-ID patterns are applied only when the sample ID does not resolve to a collar
+# hole ID (so a project whose holes start with e.g. "STD" is not mistaken for CRMs);
+# an explicit sample-type column always applies.
+qc_sample_patterns:
+  CRM: ["^(crm|std|standard|oreas|gbm|amis|cdn|nist|srm|ncs|gbw|till|rcrm)\\b", "\\b(crm|oreas|amis|nist|srm|gbw)[ _-]?\\d", "\\bstandard\\b", "\\bstd[ _-]?\\d"]
+  BLANK: ["^(blank|blk)\\b", "\\bblank\\b", "^sio2\\b", "\\bsio2[ _-]?blank\\b", "\\bquartz blank\\b"]
+  CALIBRATION: ["^(cal|calib|calibration|cal check|calcheck|check sample|chk|tcc|cal ?coupon)\\b", "\\bcal[ _-]?check\\b", "\\b316\\b ?ss", "\\bcoupon\\b"]
+  QC_DUPLICATE: ["^(dup|duplicate|fd|field dup)\\b", "\\bfield[ _-]?dup", "\\b(dup|fd)[ _-]?\\d"]
+
+# Sample-type column values (normalised) that mark a QC sample.
+qc_sample_type_values:
+  CRM: [crm, std, standard, srm, reference]
+  BLANK: [blank, blk]
+  CALIBRATION: [cal, calibration, check, cal check]
+  QC_DUPLICATE: [dup, duplicate, field duplicate, fd]
+
+depth:
+  # Readings deeper than EOH + tolerance are excluded.
+  eoh_tolerance_m: 0.05
+  allow_zero_depth: true
+
+values:
+  # Negative concentrations are physically impossible; they are flagged, never used as 0.
+  negative_flag: NEGATIVE_VALUE
+  zero_is_valid: true
+
+duplicates:
+  # Export duplicates: identical measurement content (all analytes, sample, reading id,
+  # timestamp, instrument) appearing more than once (e.g. same readings in .xlsx, .csv
+  # and a Google Sheet copy, or in an "Integrated" file). Kept once, rest logged.
+  # True repeats: same hole + depth, different reading/time -> all kept, flagged.
+  repeat_depth_tolerance_m: 0.01
+
+coordinates:
+  # Coordinates of exactly 0 or empty are invalid.
+  reject_zero: true
+
+completeness:
+  required_collar_fields: [Easting, Northing, Elevation, Azimuth, Dip, Total_Depth]
+
+statistics:
+  percentiles: [90, 95, 99]
+  # Default anomaly threshold percentile shown in the viewer. A pXRF anomaly threshold is
+  # NOT an economic cut-off grade.
+  default_anomaly_percentile: 95

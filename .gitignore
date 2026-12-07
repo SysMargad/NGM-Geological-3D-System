@@ -1,0 +1,43 @@
+# --- Python / tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+
+# --- Credentials: never committed (use the host's secret manager / GitHub secrets)
+.env
+.env.*
+*.pem
+*.p12
+*.key
+*service_account*.json
+*service-account*.json
+*credentials*.json
+client_secret*.json
+token.json
+.secrets/
+
+# --- Geological data and outputs must never be committed (Google Drive is the only source)
+#     `ngm3d.cli check-repo` fails CI if any such file is tracked.
+*.xlsx
+*.xlsm
+*.xls
+*.ods
+*.csv
+*.tsv
+*.parquet
+*.feather
+*.zip
+*.json.gz
+datasets/
+site/
+rebuild/
+screenshots/
+*.tmp
+.staging-*

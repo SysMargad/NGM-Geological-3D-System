@@ -1,0 +1,69 @@
+name: Real-data integration test (Google Drive, counts only)
+
+# Reads real Google Drive folders with the read-only service account, processes them in the
+# runner's memory and reports COUNTS ONLY (no values, coordinates, hole IDs or names). Nothing is
+# written to the repository, to artifacts or to caches. Runs only in a PRIVATE repository, because
+# Actions logs of a public repository are public.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: "Google Drive folder link (shared with the read-only service account)"
+        required: true
+      holes:
+        description: "Optional hole filter, e.g. ABDH2601,ABDH2602 or ABDH26*"
+        required: false
+        default: ""
+      source_url_2:
+        description: "Optional second project folder (same engine, different dataset)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-data-test
+  cancel-in-progress: false
+
+jobs:
+  real-data:
+    if: github.event.repository.private == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # inputs and secrets reach the shell only through env (never expanded inside scripts)
+      SOURCE_URL: ${{ inputs.source_url }}
+      SOURCE_URL_2: ${{ inputs.source_url_2 }}
+      HOLES: ${{ inputs.holes }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - name: Mask folder links in logs
+        run: |
+          echo "::add-mask::$SOURCE_URL"
+          if [ -n "$SOURCE_URL_2" ]; then echo "::add-mask::$SOURCE_URL_2"; fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          pip install -r requirements-dev.txt
+          pip install --no-deps -e .
+      - name: Verify read-only access
+        run: python -m ngm3d.cli check-source --source-url "$SOURCE_URL"
+      - name: Process first dataset in memory (counts only)
+        run: python -m ngm3d.cli process --source-url "$SOURCE_URL" --holes "$HOLES"
+      - name: Process second dataset in memory (counts only)
+        if: env.SOURCE_URL_2 != ''
+        run: python -m ngm3d.cli process --source-url "$SOURCE_URL_2"
+      - name: Real-data integration tests
+        env:
+          NGM_REAL_DRIVE_URL: ${{ inputs.source_url }}
+          NGM_REAL_DRIVE_URL_2: ${{ inputs.source_url_2 }}
+          NGM_REAL_HOLES: ${{ inputs.holes }}
+        run: python -m pytest -q -m real_data tests/test_real_drive.py -p no:cacheprovider

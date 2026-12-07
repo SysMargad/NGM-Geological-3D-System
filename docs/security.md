@@ -1,0 +1,82 @@
+# Security and data handling
+
+## Principle
+
+Google Drive is the single source of truth. The dashboard reads it live, processes in memory,
+shows the result to the person who asked, and keeps nothing. GitHub holds application source
+code only.
+
+## Where data exists, and for how long
+
+| Place | What | Lifetime |
+|---|---|---|
+| Google Drive | Source files (owner-controlled) | Permanent (not ours) |
+| Server memory, one session | Processed model, QA/QC report, source summary, schema confirmations, the user's Drive token | Until **Clear Session**, sign-out, a successful replacement, 30 min idle, 8 h absolute, or instance stop |
+| Browser memory, one tab | The model being viewed | Until the tab is closed, **Clear Session** or a new model |
+| Browser `localStorage` | Display preferences only (language, colour scale, point size) | — |
+| Browser `sessionStorage` | The page address to return to after sign-in (removed on return) | Tab |
+| Disk (server), database, bucket, cache, repository, CI artifacts | **Nothing** | — |
+
+Persistent geological data files created by the system: **0** (enforced by tests and CI).
+
+## Controls
+
+**No persistence**
+- Engine reads files into memory (`BytesIO`); no temporary files (`tests` prove that the system
+  temp directory and working directory stay empty).
+- No archive, registry, versions, Parquet, backups or automatic commits exist in the code
+  (`test_no_storage_code_left_in_engine`).
+- API responses carry `Cache-Control: no-store`; the page itself is `no-store`; static code is
+  `private`. No service worker, IndexedDB or Cache API is used.
+- `ngm3d.cli check-repo` (CI) fails if spreadsheets, CSV, Parquet, ZIP, gzip models, images,
+  PDFs or HTML outputs are tracked; `.gitignore` and `.dockerignore` block them too.
+
+**Session isolation**
+- Random 256-bit session ID in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` on https); rotated
+  at sign-in; unknown IDs get a fresh empty session.
+- Each session holds its own model; another cookie, another user or an IAP identity change never
+  reaches it. Jobs started before Clear/sign-out cannot store their result (generation counter).
+- A new dataset replaces the old one only after it validated; failures leave the previous model
+  unchanged.
+- Limits: 20 sessions (least recently used idle session evicted and wiped), 2 concurrent
+  processing jobs, 256 KB request bodies.
+
+**Authentication and authorisation**
+- Google OAuth (PKCE S256, state, nonce, ID-token audience/issuer/nonce check, verified e-mail,
+  domain/e-mail allowlist). Only `drive.readonly` is requested; tokens with any write scope are
+  revoked and refused. Tokens stay in server memory, never in the browser; revoked at sign-out.
+- Service-account mode only behind IAP (assertion verified on every request).
+- Unsafe configurations are refused at start-up; real-data modes start only in an approved cloud
+  environment (`K_SERVICE`, `GITHUB_ACTIONS`, `CODESPACES`, `NGM_APPROVED_CLOUD_ENV`).
+
+**Web hardening**
+- CSP (`default-src 'self'`, no inline scripts, `frame-ancestors 'none'`), `X-Frame-Options: DENY`,
+  `nosniff`, `no-referrer`, COOP/CORP, Permissions-Policy, HSTS on https.
+- POST requests need the `X-NGM-Request` header, a JSON content type and a same-origin
+  `Origin` / `Sec-Fetch-Site`.
+- Data values are inserted into the page with `textContent` / escaping only.
+- Plotly is served from the server (no CDN).
+
+**Secrets and logs**
+- Secrets come from environment variables fed by the host's secret manager; `scan-secrets` (CI)
+  fails on keys/tokens in the repository; the frontend contains no credentials.
+- No access log; application logs hold event codes and durations only — no names, links, IDs or
+  values. Error messages are scrubbed of tokens and keys.
+
+**Drive**
+- Read-only scope; the connector uses only `files.get`, `files.list`, `export_media`, `get_media`
+  (tested). Access errors explain that the folder must be shared; the system never asks to make
+  a folder public.
+
+## Limits (stated honestly)
+
+- Data shown in a browser is in that computer's memory while displayed; the operating system may
+  page memory to disk, and users can take screenshots or copy values. These cannot be fully
+  prevented by any web application.
+- Python frees memory when references are dropped; it does not guarantee immediate overwriting.
+- The hosting platform keeps request logs (paths, status codes, timing), not bodies.
+- If the repository is public, the source code is public. It contains no data, credentials or
+  confidential company information; access to the dashboard does not depend on repository
+  visibility. Commit author e-mails are public in a public repository.
+- pXRF results are field screening measurements, **not** laboratory assays or verified mineral
+  resources; the dashboard labels them accordingly. Anomaly thresholds (P95) are not cut-off grades.

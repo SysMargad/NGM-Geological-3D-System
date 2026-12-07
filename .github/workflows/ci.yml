@@ -1,0 +1,36 @@
+name: CI (tests, secret scan, no data in repository)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          pip install -r requirements-dev.txt
+          pip install --no-deps -e .
+      - name: Unit, acceptance and service tests (synthetic fixtures only)
+        env:
+          # confidential project names to keep out of the repository (never written in it)
+          NGM_CONFIDENTIAL_TERMS: ${{ secrets.NGM_CONFIDENTIAL_TERMS }}
+        run: python -m pytest -q
+      - name: Credential scan
+        run: python -m ngm3d.cli scan-secrets --path .
+      - name: No geological data, outputs or screenshots tracked
+        run: python -m ngm3d.cli check-repo --path .

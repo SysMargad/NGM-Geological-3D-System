@@ -1,0 +1,583 @@
+"""NGM | Geological 3D Dashboard - live service.
+
+One page (the standard template NGM-3D-v1) and a small JSON API. A user pastes a Google
+Drive folder link; the server reads the folder live with that user's authorisation,
+processes it in memory (engine.process) and serves the resulting model only to the same
+user's session. Nothing is written to disk, nothing is cached, nothing is logged except
+event codes and durations.
+
+Routes
+  GET  /                      dashboard page          GET  /api/session    who am I, what is loaded
+  GET  /static/*, /vendor/*   code (no data)          GET  /api/progress   stage of the running job
+  GET  /healthz               liveness                GET  /api/model      3D model payload (gzip JSON)
+  GET  /auth/login            Google sign-in          GET  /api/model_config | qaqc | manifest | schema | report
+  GET  /auth/callback         OAuth redirect target   POST /api/process    {source_url, holes?, project_name?, mapping?}
+  POST /api/refresh           re-read current link    POST /api/clear      drop the loaded dataset
+  POST /api/logout            sign out (token revoked, session destroyed)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from .. import TEMPLATE_ID, config
+from ..cloud_guard import require_cloud
+from ..connectors.base import SourceAccessError, SourceConnector
+from ..connectors.urls import InvalidSourceURL, parse_drive_url
+from ..engine import STAGES, ProcessRequest, process, sanitize_mapping
+from ..util import scrub_secrets
+from .auth import AuthError, AuthSettings, ConfigError, GoogleOAuth, iap_identity
+from .sessions import Session, SessionLimitError, SessionStore
+
+log = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+COOKIE = "ngm_sid"
+CSP = ("default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; "
+       "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+SECURITY_HEADERS = {
+    "Content-Security-Policy": CSP,
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+}
+NO_STORE = "no-store, max-age=0"
+ERROR_HTTP = {"INVALID_URL": 400, "NOT_A_FOLDER": 400, "NOT_SIGNED_IN": 401, "AUTH_EXPIRED": 401,
+              "ACCESS_DENIED": 403, "NOT_FOUND": 403, "NO_CREDENTIALS": 503, "BAD_CREDENTIALS": 503,
+              "SCOPE_NOT_READONLY": 503, "EMPTY_SOURCE": 422, "NEEDS_MAPPING": 422, "NO_MODEL": 422,
+              "NO_HOLES_MATCH_FILTER": 422, "TOO_MANY_FILES": 422, "FILE_TOO_LARGE": 422, "DRIVE_ERROR": 502,
+              "INTERNAL_ERROR": 500}
+_HOLE_TOKEN = re.compile(r"^[A-Za-z0-9*?_.\-]{1,40}$")
+
+
+def plotly_js_path() -> Path | None:
+    try:
+        import plotly
+
+        p = Path(plotly.__file__).parent / "package_data" / "plotly.min.js"
+        return p if p.exists() else None
+    except ImportError:
+        return None
+
+
+def _clean(v: Any, limit: int) -> str:
+    return re.sub(r"[\x00-\x1f]", " ", str(v or "")).strip()[:limit]
+
+
+def parse_holes(value: Any) -> list[str] | None:
+    items = value if isinstance(value, list) else re.split(r"[,\s;]+", str(value or ""))
+    holes = [str(h).strip() for h in items if str(h).strip()]
+    if len(holes) > 500 or any(not _HOLE_TOKEN.match(h) for h in holes):
+        raise ValueError("Hole filter: use hole IDs or patterns such as ABDH26*, separated by commas.")
+    return holes or None
+
+
+@dataclass
+class ServerConfig:
+    auth: AuthSettings
+    idle_seconds: float = 1800
+    max_age_seconds: float = 8 * 3600
+    max_sessions: int = 20
+    max_jobs: int = 2
+    max_body: int = 256 * 1024
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> "ServerConfig":
+        srv = config.system().get("server", {})
+
+        def num(name: str, default: float) -> float:
+            try:
+                return float(env.get(name) or default)
+            except ValueError:
+                raise ConfigError(f"{name} must be a number") from None
+
+        return cls(auth=AuthSettings.from_env(env),
+                   idle_seconds=num("NGM_SESSION_IDLE_MINUTES", srv.get("session_idle_minutes", 30)) * 60,
+                   max_age_seconds=num("NGM_SESSION_MAX_HOURS", srv.get("session_max_hours", 8)) * 3600,
+                   max_sessions=int(num("NGM_MAX_SESSIONS", srv.get("max_sessions", 20))),
+                   max_jobs=int(num("NGM_MAX_CONCURRENT_JOBS", srv.get("max_concurrent_jobs", 2))),
+                   max_body=int(srv.get("max_request_kb", 256)) * 1024)
+
+
+ConnectorFactory = Callable[[Session], SourceConnector]
+
+
+class App:
+    """Shared state of one server process (sessions live here, in memory)."""
+
+    def __init__(self, cfg: ServerConfig, connector_factory: ConnectorFactory, *, cloud_env: str | None = None,
+                 oauth: GoogleOAuth | None = None, iap_verifier=None, demo_sources: list[dict] | None = None,
+                 store: SessionStore | None = None):
+        self.cfg = cfg
+        self.connector_factory = connector_factory
+        self.cloud_env = cloud_env
+        self.oauth = oauth
+        self.iap_verifier = iap_verifier
+        self.demo_sources = demo_sources or []
+        # `is None`: an empty SessionStore is falsy (it has __len__)
+        self.store = store if store is not None else SessionStore(cfg.idle_seconds, cfg.max_age_seconds,
+                                                                  cfg.max_sessions)
+        self.jobs = threading.BoundedSemaphore(max(1, cfg.max_jobs))
+
+    @property
+    def mode(self) -> str:
+        return self.cfg.auth.mode
+
+    def gate_identity(self, headers) -> str | None:
+        a = self.cfg.auth
+        if a.access_gate == "iap":
+            return iap_identity(headers, a.iap_audience or "", self.iap_verifier)
+        if a.access_gate == "codespaces":
+            return a.codespace_user or "codespace-owner"
+        return None
+
+    def connector_for(self, s: Session) -> SourceConnector:
+        if self.mode == "oauth":
+            if not s.auth:
+                raise AuthError("NOT_SIGNED_IN", "Sign in with Google to read Drive folders.", 401)
+            if time.time() > float(s.auth.get("expires_at", 0)) - 60:
+                s.auth = None
+                raise AuthError("AUTH_EXPIRED", "Google sign-in has expired. Sign in again; the loaded model "
+                                                "stays visible until then.", 401)
+        return self.connector_factory(s)
+
+
+class DashboardServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, addr, app: App):
+        super().__init__(addr, Handler)
+        self.app = app
+
+    def server_close(self) -> None:
+        super().server_close()
+        self.app.store.stop()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ngm3d"
+    sys_version = ""
+
+    # ------------------------------------------------------------------ plumbing
+    @property
+    def app(self) -> App:
+        return self.server.app  # type: ignore[attr-defined]
+
+    def log_message(self, fmt: str, *args) -> None:  # no access log: paths/queries may identify data
+        pass
+
+    def _secure(self) -> bool:
+        return self.app.cfg.auth.https or (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+
+    def _cookie_sid(self) -> str | None:
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except CookieError:
+            return None
+        m = jar.get(COOKIE)
+        return m.value if m else None
+
+    def _cookie_header(self, sid: str | None) -> str:
+        flags = "; Path=/; HttpOnly; SameSite=Lax" + ("; Secure" if self._secure() else "")
+        return f"{COOKIE}={sid}{flags}" if sid else f"{COOKIE}=; Max-Age=0{flags}"
+
+    def _send(self, code: int, body: bytes, ctype: str, cache: str = NO_STORE,
+              headers: dict[str, str] | None = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        if cache == NO_STORE:
+            self.send_header("Pragma", "no-cache")
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        if self._secure():
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+        if self._set_cookie is not None:
+            self.send_header("Set-Cookie", self._cookie_header(self._set_cookie or None))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, code: int, data: Any) -> None:
+        self._send(code, json.dumps(data, ensure_ascii=False, default=str).encode(), "application/json; charset=utf-8")
+
+    def _redirect(self, location: str) -> None:
+        self._send(302, b"", "text/plain; charset=utf-8", headers={"Location": location})
+
+    def _static(self, name: str) -> None:
+        target = (STATIC_DIR / name).resolve()
+        if target.parent != STATIC_DIR.resolve() or not target.is_file():
+            return self._json(404, {"error": "not found"})
+        ctype = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}.get(target.suffix,
+                                                                               "application/octet-stream")
+        cache = NO_STORE if target.suffix == ".html" else "private, max-age=3600"
+        self._send(200, target.read_bytes(), ctype, cache)
+
+    # ------------------------------------------------------------------ sessions
+    def _session(self, create: bool = False) -> Session | None:
+        app = self.app
+        s = app.store.get(self._cookie_sid())
+        if app.mode == "service_account":
+            ident = app.gate_identity(self.headers)
+            if ident is None:
+                raise AuthError("ACCESS_GATE", "Access to this dashboard is controlled by the platform sign-in; "
+                                               "the request carried no valid identity.", 401)
+            if s is not None and s.user != ident:  # a cookie never crosses users
+                app.store.destroy(s)
+                s = None
+            if s is None and create:
+                s = app.store.create()
+                s.user = ident
+                self._set_cookie = s.sid
+            return s
+        if s is None and create:
+            s = app.store.create()
+            if app.mode == "demo":
+                s.user = "demo-user"
+            self._set_cookie = s.sid
+        return s
+
+    def _require_session(self) -> Session:
+        s = self._session(create=self.app.mode != "oauth")
+        if s is None or not s.authenticated:
+            raise AuthError("NOT_SIGNED_IN", "Sign in with Google to use the dashboard.", 401)
+        return s
+
+    # ------------------------------------------------------------------ GET
+    def do_HEAD(self) -> None:
+        self.do_GET()
+
+    def do_GET(self) -> None:
+        self._set_cookie: str | None = None
+        url = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(url.path)
+        try:
+            if path in ("/", "/index.html"):
+                return self._static("index.html")
+            if path.startswith("/static/"):
+                return self._static(path[len("/static/"):])
+            if path == "/vendor/plotly.min.js":
+                p = plotly_js_path()
+                if not p:
+                    return self._json(404, {"error": "plotly not installed"})
+                return self._send(200, p.read_bytes(), "text/javascript; charset=utf-8", "private, max-age=86400")
+            if path == "/healthz":
+                return self._json(200, {"ok": True, "template": TEMPLATE_ID})
+            if path == "/auth/login":
+                return self._login()
+            if path == "/auth/callback":
+                return self._callback({k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()})
+            if path.startswith("/api/"):
+                return self._api_get(path[len("/api/"):])
+            return self._json(404, {"error": "not found"})
+        except AuthError as exc:
+            return self._json(exc.http_status, {"error": exc.message, "error_code": exc.code})
+        except SessionLimitError as exc:
+            return self._json(503, {"error": str(exc), "error_code": "SESSION_LIMIT"})
+
+    def _api_get(self, name: str) -> None:
+        if name == "session":
+            return self._json(200, self._session_info(self._session(create=self.app.mode != "oauth")))
+        s = self._require_session()
+        if name == "progress":
+            return self._json(200, s.progress or {"running": False})
+        m = s.model
+        if name == "schema":
+            return self._json(200, (m.schema if m else None) or {"needs_confirmation": False, "items": []})
+        if m is None:
+            return self._json(404, {"error": "No dataset is loaded in this session.", "error_code": "NO_MODEL"})
+        if name == "model":
+            return self._send(200, m.payload_gz, "application/gzip")
+        if name == "model_config":
+            return self._json(200, m.model_config)
+        if name == "qaqc":
+            return self._json(200, m.qaqc_report)
+        if name == "manifest":
+            return self._json(200, m.manifest)
+        if name == "report":
+            return self._send(200, m.report_md.encode(), "text/markdown; charset=utf-8")
+        return self._json(404, {"error": "not found"})
+
+    def _session_info(self, s: Session | None) -> dict[str, Any]:
+        app = self.app
+        return {"auth_mode": app.mode, "authenticated": bool(s and s.authenticated),
+                "user": s.user if s and s.authenticated else None,
+                "demo": app.mode == "demo", "demo_sources": app.demo_sources if app.mode == "demo" else [],
+                "busy": bool(s and s.busy.locked()), "model": self._model_info(s),
+                "request": ({k: (s.request or {}).get(k) for k in ("source_url", "holes", "project_name")}
+                            if s and s.request else None),
+                "mapping": (s.request or {}).get("mapping") if s and s.request else None,
+                "idle_timeout_s": int(app.cfg.idle_seconds), "engine_version": config.engine_version(),
+                "template": TEMPLATE_ID}
+
+    @staticmethod
+    def _model_info(s: Session | None) -> dict[str, Any] | None:
+        m = s.model if s else None
+        if m is None:
+            return None
+        return {"status": m.status, "message": m.message, "project_name": m.project_name,
+                "source": {k: m.source.get(k) for k in ("name", "url", "id", "type")},
+                "processed_at": m.processed_at, "summary": m.summary,
+                "schema_pending": sum(1 for i in m.schema.get("items", []) if i.get("blocking")),
+                "synthetic": m.source.get("type") == "memory_fixture", "timings": m.timings}
+
+    # ------------------------------------------------------------------ OAuth
+    def _login(self) -> None:
+        if self.app.mode != "oauth" or not self.app.oauth:
+            return self._redirect("/")
+        s = self._session(create=True)
+        url, pending = self.app.oauth.begin()
+        s.oauth_pending = pending
+        return self._redirect(url)
+
+    def _callback(self, params: dict[str, str]) -> None:
+        app = self.app
+        if app.mode != "oauth" or not app.oauth:
+            return self._redirect("/")
+        s = self._session()
+        try:
+            info = app.oauth.complete(s.oauth_pending if s else None, params)
+        except AuthError as exc:
+            if s is not None:
+                s.oauth_pending = None
+            log.info("sign-in refused code=%s", exc.code)
+            return self._redirect(f"/#auth_error={exc.code}")
+        s.oauth_pending = None
+        s.clear_data()  # never carry a previous user's data across a sign-in
+        s.user = info["email"]
+        s.auth = {"access_token": info["access_token"], "expires_at": info["expires_at"], "scope": info["scope"]}
+        app.store.rotate(s)
+        self._set_cookie = s.sid
+        log.info("sign-in ok")
+        return self._redirect("/")
+
+    # ------------------------------------------------------------------ POST
+    def _origin_ok(self) -> bool:
+        origin = self.headers.get("Origin")
+        if origin:
+            host = self.headers.get("Host") or ""
+            allowed = {f"http://{host}", f"https://{host}"}
+            if self.app.cfg.auth.public_url:
+                p = urllib.parse.urlsplit(self.app.cfg.auth.public_url)
+                allowed.add(f"{p.scheme}://{p.netloc}")
+            if origin not in allowed:
+                return False
+        site = self.headers.get("Sec-Fetch-Site")
+        return not site or site in ("same-origin", "none")
+
+    def do_POST(self) -> None:
+        self._set_cookie = None
+        path = urllib.parse.urlsplit(self.path).path
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > self.app.cfg.max_body:
+            self.close_connection = True
+            if 0 < length <= 4 * self.app.cfg.max_body:  # drain a bounded body so the client sees the 413
+                self.rfile.read(length)
+            return self._json(413, {"error": "request too large"})
+        # Read the bounded body before answering, also when rejecting: closing a socket with
+        # unread data makes some clients see a connection reset instead of the response.
+        raw = self.rfile.read(length) if length else b""
+        if (self.headers.get("X-NGM-Request") != "1"
+                or not (self.headers.get("Content-Type") or "").startswith("application/json")
+                or not self._origin_ok()):
+            return self._json(403, {"error": "request refused (missing request header or cross-site origin)",
+                                    "error_code": "CSRF"})
+        try:
+            body = json.loads(raw or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            return self._json(400, {"error": "invalid JSON"})
+        try:
+            if path == "/api/logout":
+                return self._logout()
+            s = self._require_session()
+            if path == "/api/process":
+                try:
+                    req = self._process_request(body, s)
+                except (ValueError, InvalidSourceURL) as exc:
+                    return self._json(400, {"ok": False, "error_code": "INVALID_INPUT", "error": str(exc),
+                                            "message": str(exc)})
+                return self._run_job(s, req, refresh=False)
+            if path == "/api/refresh":
+                if not s.request:
+                    return self._json(409, {"ok": False, "error_code": "NOTHING_LOADED",
+                                            "message": "No dataset is loaded; generate a model first."})
+                return self._run_job(s, dict(s.request), refresh=True)
+            if path == "/api/clear":
+                s.clear_data()
+                log.info("session cleared")
+                return self._json(200, {"ok": True})
+            return self._json(404, {"error": "not found"})
+        except AuthError as exc:
+            return self._json(exc.http_status, {"ok": False, "error": exc.message, "message": exc.message,
+                                                "error_code": exc.code})
+        except SessionLimitError as exc:
+            return self._json(503, {"ok": False, "error": str(exc), "message": str(exc),
+                                    "error_code": "SESSION_LIMIT"})
+
+    def _logout(self) -> None:
+        app = self.app
+        s = app.store.get(self._cookie_sid())
+        if s is not None:
+            if app.oauth and s.auth:
+                try:
+                    app.oauth.revoke(s.auth.get("access_token"))
+                except Exception:  # revocation is best effort; the token is dropped either way
+                    pass
+            app.store.destroy(s)
+        self._set_cookie = ""  # expire the cookie
+        log.info("signed out")
+        return self._json(200, {"ok": True})
+
+    def _process_request(self, body: dict, s: Session) -> dict[str, Any]:
+        url = _clean(body.get("source_url"), 2000)
+        parse_drive_url(url)  # raises InvalidSourceURL with a readable message
+        mapping = body.get("mapping")
+        return {"source_url": url, "holes": parse_holes(body.get("holes")),
+                "project_name": _clean(body.get("project_name"), 120) or None,
+                "mapping": sanitize_mapping(mapping, s.user or "") if mapping else None}
+
+    def _run_job(self, s: Session, req: dict[str, Any], refresh: bool) -> None:
+        app = self.app
+        if not s.busy.acquire(blocking=False):
+            return self._json(409, {"ok": False, "error_code": "BUSY",
+                                    "message": "A dataset is already being processed in this session."})
+        try:
+            connector = app.connector_for(s)
+            if not app.jobs.acquire(blocking=False):
+                return self._json(429, {"ok": False, "error_code": "SERVER_BUSY",
+                                        "message": "The server is processing other datasets. Retry in a minute."})
+            gen = s.generation
+            started = time.time()
+            s.progress = {"running": True, "stage": STAGES[0], "detail": None, "stages": list(STAGES),
+                          "started": started}
+
+            def progress(stage: str, detail: str | None) -> None:
+                if s.generation == gen:
+                    s.progress = {"running": True, "stage": stage, "detail": detail, "stages": list(STAGES),
+                                  "started": started}
+            try:
+                result = process(connector, ProcessRequest(**req), progress)
+            finally:
+                app.jobs.release()
+            log.info("process status=%s code=%s seconds=%.1f", result.status, result.error_code,
+                     time.time() - started)
+            if result.error_code == "AUTH_EXPIRED":
+                s.auth = None
+            if not app.store.alive(s) or s.generation != gen:
+                return self._json(409, {"ok": False, "error_code": "SESSION_CLEARED",
+                                        "message": "The session was cleared while processing; the result was "
+                                                   "discarded."})
+            previous_fp = s.model.manifest.get("fingerprint") if s.model else None
+            replaced = False
+            failure_extra: dict[str, Any] = {}
+            if result.ok:
+                result.release_tables()
+                s.model, s.request, replaced = result, req, True  # previous model dropped only now
+            elif result.status in ("NEEDS_MAPPING", "NO_MODEL"):
+                failure_extra = {"schema": result.schema, "report": result.report_md,
+                                 "discovery": result.manifest.get("discovery", []),
+                                 "candidate": {"source": {k: result.source.get(k) for k in ("name", "url", "id")},
+                                               "summary": result.summary, "request": {k: req.get(k) for k in (
+                                                   "source_url", "holes", "project_name", "mapping")}}}
+            s.progress = {"running": False, "stage": "done" if result.ok else "failed",
+                          "detail": result.error_code, "stages": list(STAGES), "started": started,
+                          "finished": time.time()}
+            body = {"ok": result.ok, "status": result.status, "error_code": result.error_code,
+                    "message": scrub_secrets(result.message), "replaced": replaced,
+                    "source_unchanged": (previous_fp == result.manifest.get("fingerprint")) if refresh and replaced
+                    else None, "model": self._model_info(s), **failure_extra}
+            return self._json(200 if result.ok else ERROR_HTTP.get(result.error_code or "", 422), body)
+        except SourceAccessError as exc:
+            return self._json(ERROR_HTTP.get(exc.code, 502), {"ok": False, "error_code": exc.code,
+                                                              "message": scrub_secrets(exc.message)})
+        finally:
+            s.busy.release()
+
+
+# ----------------------------------------------------------------------------- factory
+def make_server(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str] | None = None, *,
+                connector_factory: ConnectorFactory | None = None, oauth_http=None, iap_verifier=None,
+                store: SessionStore | None = None) -> DashboardServer:
+    """Build the server after checking that the configuration is safe.
+
+    Real-data modes (oauth, service_account) start only in an approved cloud environment;
+    demo mode serves synthetic fixtures only and may run anywhere."""
+    env = dict(os.environ) if env is None else dict(env)
+    cfg = ServerConfig.from_env(env)
+    cfg.auth.validate(env)
+    mode = cfg.auth.mode
+    cloud = None
+    sources: list[dict] = []
+    if mode in ("oauth", "service_account"):
+        cloud = require_cloud("serve real Google Drive project data", env)
+    if connector_factory is None:
+        if mode == "demo":
+            from .demo import demo_connector, demo_sources
+
+            shared = demo_connector()
+            sources = demo_sources()
+            connector_factory = lambda s: shared  # noqa: E731
+        elif mode == "service_account":
+            from ..connectors.gdrive import GoogleDriveConnector
+
+            shared_sa = GoogleDriveConnector.from_env(env=env)
+            connector_factory = lambda s: shared_sa  # noqa: E731
+        else:
+            from ..connectors.gdrive import GoogleDriveConnector
+
+            connector_factory = lambda s: GoogleDriveConnector.from_access_token(  # noqa: E731
+                s.auth["access_token"], s.user)
+    elif mode == "demo":
+        try:
+            from .demo import demo_sources
+
+            sources = demo_sources()
+        except RuntimeError:
+            sources = []
+    oauth = GoogleOAuth(cfg.auth, http=oauth_http) if mode == "oauth" else None
+    app = App(cfg, connector_factory, cloud_env=cloud, oauth=oauth, iap_verifier=iap_verifier,
+              demo_sources=sources, store=store)
+    srv = DashboardServer((host, port), app)
+    app.store.start_sweeper()
+    return srv
+
+
+def serve(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str] | None = None) -> None:
+    srv = make_server(host, port, env)
+    mode = srv.app.mode
+    note = "SYNTHETIC DEMO DATA ONLY" if mode == "demo" else f"auth={mode}, cloud={srv.app.cloud_env}"
+    print(f"NGM | Geological 3D Dashboard on http://{host}:{srv.server_address[1]}  ({note})", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()

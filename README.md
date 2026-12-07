@@ -1,0 +1,83 @@
+# NGM | Geological 3D Dashboard
+
+One dashboard + any authorised Google Drive link → a live interactive 3D model of drillholes and
+pXRF measurements — with **zero persistent geological data storage**.
+
+A geologist signs in with Google, pastes a Drive folder link and presses **Generate 3D Model**.
+The service reads the folder live (read-only), discovers collar, survey and pXRF files on its own,
+runs QA/QC and the trajectory calculation in memory, and shows the model in the same standard
+template for every project. Nothing is archived, versioned, cached or committed: Google Drive
+stays the single source of truth; this repository holds source code only.
+
+## Guarantees / Баталгаа
+- **Nothing stored.** Data lives in the user's server session (memory) and browser tab only, and
+  is removed on *Clear Session*, sign-out, replacement or 30 min inactivity. No files, database,
+  cache, backups or commits. / Өгөгдөл хаана ч хадгалагдахгүй.
+- **Read-only Drive access** with the user's own Google account (or an approved read-only
+  service account behind IAP). A link alone grants no access; folders are never made public.
+- **Never guesses.** Unknown columns, units, XY order or dip convention → schema-mapping dialog;
+  LOD is never 0; missing elevation is never filled; holes without survey are `STRAIGHT_ASSUMED`.
+- **pXRF ≠ assay.** Results are labelled as field screening, not laboratory assays or resources.
+- **Real data only in the cloud**: real-data modes refuse to run on a local computer.
+
+## How it works
+```
+Drive link ─▶ validate ─▶ verify access ─▶ discover files (XLSX/XLS/CSV/Google Sheets/ZIP, recursive)
+  ─▶ read tables ─▶ normalise (collar, survey, pXRF, units, LOD, QC, duplicates) ─▶ QA/QC + XYZ
+  ─▶ model (template NGM-3D-v1) ─▶ this user's session ─▶ browser
+```
+Layout: top bar (URL + Generate, sign-in), actions (Load New Link · Refresh Current Data · Clear
+Session), left filters (area, drillhole, element, instrument, method, depth, concentration,
+linear/log, anomaly threshold, QA/QC status), 3D viewport (rotate, zoom, pan, reset, top, side,
+iso), bottom tabs (Statistics, Depth Profile, QA/QC Report, Source Data Summary, Correlation,
+Plan View). Mongolian and English UI.
+
+## Quick start (local, synthetic demo data only)
+```bash
+python -m venv .venv                                    # Linux/macOS: use .venv/bin/python below
+.venv/Scripts/python -m pip install -r requirements-dev.txt
+.venv/Scripts/python -m pip install --no-deps -e .
+.venv/Scripts/python -m ngm3d.cli demo                  # http://127.0.0.1:8050 — two synthetic demo projects
+```
+
+## Deploy
+Google Cloud Run (one container instance, secrets from Secret Manager): see
+[docs/hosting.md](docs/hosting.md) and [docs/google_auth_setup.md](docs/google_auth_setup.md).
+Activating hosting requires the owner's approval (paid service).
+
+## Commands
+```bash
+python -m ngm3d.cli serve            # NGM_AUTH_MODE=oauth|service_account (cloud only) | demo
+python -m ngm3d.cli demo             # synthetic data, any computer
+python -m ngm3d.cli check-source --source-url <DRIVE_URL>       # cloud only, read-only check
+python -m ngm3d.cli process --source-url <DRIVE_URL> [--holes "ABDH26*"]   # cloud only, prints counts only
+python -m ngm3d.cli scan-secrets     # fail on credentials in the repository
+python -m ngm3d.cli check-repo       # fail on data files (spreadsheets, CSV, models, images) in the repository
+```
+
+## Tests
+```bash
+python -m pytest -q
+```
+Unit, acceptance (A initial dataset, B different dataset same template, C refresh reads current
+data), service (sessions, isolation, clear, expiry, CSRF, headers, OAuth and IAP with mocked
+Google), security and no-persistence tests run on **synthetic** in-memory fixtures.
+`tests/test_real_drive.py` reads real Drive folders and runs only in the cloud with credentials
+(workflow *Real-data integration test*); otherwise it is skipped, never reported as passed.
+
+## Repository layout
+```
+src/ngm3d/            engine.py, connectors/, discovery/, parsers/, normalization/, validation/,
+                      trajectory/, visualization/, dashboard/ (server, sessions, auth, static page)
+config/               aliases (EN/MN), instrument profiles, QA/QC rules, visualization, system
+tests/                synthetic fixtures + tests;  test_real_drive.py (cloud only)
+docs/                 architecture, data model, operations, hosting, Google auth, security, report
+Dockerfile            container for Cloud Run (code only)
+.github/workflows/    ci.yml, real_data_test.yml, deploy_cloud_run.yml (approval-gated)
+```
+
+## Documentation
+[Architecture](docs/architecture.md) · [Data model](docs/data_model.md) ·
+[Operations / user guide](docs/operations.md) · [Hosting](docs/hosting.md) ·
+[Google Drive access](docs/google_auth_setup.md) · [Security](docs/security.md) ·
+[Implementation report](docs/implementation_report.md)

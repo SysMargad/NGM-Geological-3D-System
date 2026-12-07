@@ -1,0 +1,35 @@
+# Standard visualization template NGM-3D-v1. The same template renders every dataset;
+# only the data payload changes.
+
+template_id: NGM-3D-v1
+
+theme:
+  navy: "#0B1A2E"
+  navy_2: "#12263F"
+  graphite: "#2A2F36"
+  graphite_2: "#3A4049"
+  white: "#F4F6F8"
+  muted: "#9AA6B2"
+  accent: "#F2B705"      # mining yellow
+  danger: "#E5484D"
+  ok: "#3FB950"
+
+defaults:
+  language: mn            # mn | en
+  color_scale: log        # log | linear
+  colormap: Viridis
+  point_size: 4
+  vertical_exaggeration: 1.0
+  display_mode: points    # points | traces | spheres | anomaly | section | collars
+  show_lod: false
+  show_qaqc: false
+  # Half-length (m) of the trace segment coloured around a point reading in
+  # "traces" mode. Unmeasured core stays grey.
+  point_reading_half_length_m: 0.25
+  anomaly_percentile: 95
+
+performance:
+  # Rendering-only level of detail. The processed model always keeps every record.
+  max_rendered_points: 250000
+
+display_modes: [points, traces, spheres, anomaly, section, collars]

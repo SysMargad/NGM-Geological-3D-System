@@ -1,0 +1,53 @@
+# pXRF instrument profiles. Each profile maps to an adapter class in
+# src/ngm3d/parsers/pxrf_adapters.py. A new instrument = new profile (+ adapter
+# subclass only if it has quirks the generic adapter cannot handle).
+#
+# Detection score (conservative - a brand is assigned only with clear evidence):
+#   +1 per distinctive column present (columns_any)
+#   +1 per header pattern that matches at least one column (header_patterns)
+#   +3 if a brand keyword appears in the file name, folder path, sheet name or preamble
+# The best profile with score >= min_score wins; otherwise "generic".
+
+profiles:
+  vanta:
+    adapter: vanta
+    display_name: Evident (Olympus) Vanta
+    min_score: 3
+    columns_any: [instrument serial num, method name, test index, test label]
+    header_patterns: ["^[A-Z][a-z]? Concentration$", "^[A-Z][a-z]? \\+/-"]
+    text_any: [vanta, olympus, evident]
+    # Vanta exports state units in a per-row "Units" column.
+    unit_source: units_column
+    error_sigma: from_header
+
+  bruker:
+    adapter: bruker
+    display_name: Bruker S1 Titan / Tracer
+    min_score: 3
+    columns_any: [file no, cal check, elapsedtime, elapsed time]
+    header_patterns: ["^[A-Z][a-z]? Err$"]
+    text_any: [bruker, s1 titan, titan, tracer]
+    # Bruker exports often omit units. Accept only an explicit unit (header, units row,
+    # units column, or a confirmed override). Otherwise the unit stays UNKNOWN.
+    unit_source: header_or_units_row
+    error_sigma: unknown
+
+  niton:
+    adapter: generic
+    display_name: Thermo Niton XL
+    min_score: 3
+    columns_any: [reading no, duration]
+    header_patterns: ["^[A-Z][a-z]? \\+/- ?2 ?(sigma|σ)$"]
+    text_any: [niton, xl3t, xl5]
+    unit_source: units_column
+    error_sigma: from_header
+
+  generic:
+    adapter: generic
+    display_name: Generic pXRF export
+    min_score: 0
+    columns_any: []
+    header_patterns: []
+    text_any: []
+    unit_source: any_explicit
+    error_sigma: unknown

@@ -1,0 +1,6 @@
+# Store text with LF so scripts and workflows run unchanged on Linux runners / Codespaces.
+* text=auto eol=lf
+*.sh text eol=lf
+*.parquet binary
+*.gz binary
+*.xlsx binary

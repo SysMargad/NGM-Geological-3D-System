@@ -1,0 +1,130 @@
+# Column alias mapping: source column name -> standard column.
+#
+# Header text is normalised before matching: lower case, "№" -> "no", degree signs and
+# bracketed units removed, every run of non-alphanumeric characters (Latin or Cyrillic)
+# collapsed to one space. Write aliases in that normalised form.
+#
+# strong: unambiguous names, accepted on their own.
+# weak:   short/ambiguous names (e.g. "x", "n", "id"), accepted only when the table
+#         is already recognised from strong columns. X/Y are additionally verified
+#         against coordinate magnitudes (see coordinate_checks) because some
+#         survey conventions use X = Northing.
+#
+# Per-dataset confirmations/corrections are made in the dashboard's schema mapping dialog (session only).
+
+columns:
+  Hole_ID:
+    strong: [hole id, holeid, hole no, hole number, hole name, drillhole, drill hole, drillhole id,
+             drill hole id, dh id, dhid, bhid, borehole, borehole id, bore id, цооног, цооног no,
+             цооногийн дугаар, цооног дугаар, цооногийн no, скважина, hole]
+    weak: [well id, well]
+  Easting:
+    strong: [easting, east, utm e, utm east, utm x, x utm, easting m, collar easting, east m, зүүн]
+    weak: [e, x, x coord, coord x, xcollar, collar x, х]
+  Northing:
+    strong: [northing, north, utm n, utm north, utm y, y utm, northing m, collar northing, north m, хойд, умард]
+    weak: [n, y, y coord, coord y, ycollar, collar y, у]
+  Elevation:
+    strong: [elevation, elev, rl, collar rl, collar elevation, altitude, mrl, rl m, z collar, abs elevation,
+             өндөр, өндөршил, абсолют өндөр, абс өндөр, далайн түвшнээс дээших өндөр]
+    weak: [z, h, alt, height, zcollar, collar z]
+  Azimuth:
+    strong: [azimuth, azi, azim, bearing, collar azimuth, hole azimuth, азимут]
+    weak: [az, azm]
+  Dip:
+    strong: [dip, inclination, collar dip, hole dip, dip angle, налуу, налалт, налуугийн өнцөг]
+    weak: [incl, inc, angle]
+  Total_Depth:
+    strong: [total depth, depth total, eoh, eoh m, end of hole, max depth, maxdepth, hole depth, drilled depth,
+             final depth, hole length, total length, нийт гүн, эцсийн гүн, өрөмдсөн гүн, цооногийн гүн]
+    weak: [td, length]
+  Depth_m:
+    strong: [depth, depth m, гүн, survey depth, measured depth, downhole depth, sample depth, reading depth]
+    weak: [at, md, distance, dist]
+  From_m:
+    strong: [from, from m, depth from, from depth, эхлэх гүн, гүн эхлэл, хаанаас]
+    weak: [start, эхлэл]
+  To_m:
+    strong: [to, to m, depth to, to depth, дуусах гүн, гүн төгсгөл, хүртэл]
+    weak: [end, төгсгөл]
+  Sample_ID:
+    strong: [sample id, sample, sample no, sample number, sampleid, sample name, sample code, test label,
+             field id, дээж, дээжийн дугаар, дээжийн no]
+    weak: [label, name, info, id, sample label]
+  Measurement_ID:
+    strong: [reading no, reading, reading number, reading id, test index, test no, test number, test id,
+             file no, file, measurement id, measurement no, measurement number, record no]
+    weak: [index, record, no, n o]
+  Date:
+    strong: [date, datetime, date time, timestamp, time stamp, test date, огноо]
+    weak: []
+  Time:
+    strong: [time, test time, цаг]
+    weak: []
+  Instrument:
+    strong: [instrument, instrument model, analyzer, analyser, device, model, багаж]
+    weak: []
+  Instrument_Serial:
+    strong: [instrument serial num, instrument serial, instrument serial number, serial, serial no,
+             serial number, instrument sn, analyzer serial, analyser serial, сериал дугаар]
+    weak: [sn]
+  Measurement_Method:
+    strong: [method name, method, mode, application, test mode, analysis mode, calibration, аргачлал]
+    weak: []
+  Beam_Status:
+    strong: [beam, beams, beam no, beam number, beam status, beam count]
+    weak: []
+  Units:
+    strong: [units, unit, concentration units, нэгж]
+    weak: []
+  Sample_Type:
+    strong: [sample type, qc type, qaqc type, sample category, дээжийн төрөл, qc, qaqc, type]
+    weak: []
+  Area:
+    strong: [area, prospect, license, licence, project area, tenement, талбай]
+    weak: [project]
+  Lithology:
+    strong: [lithology, lith, rock type, rock, lith code, rock code, чулуулаг, чулуулгийн төрөл, geology]
+    weak: []
+  CRS:
+    strong: [crs, coordinate system, projection, datum, epsg, srs, координатын систем, проекц]
+    weak: []
+  Duration:
+    strong: [duration, test duration, live time, elapsed time, elapsedtime, real time]
+    weak: []
+  Comment:
+    strong: [comment, comments, remark, remarks, note, notes, тайлбар]
+    weak: []
+  RQD:
+    strong: [rqd, rqd pct, rqd percent]
+    weak: []
+  Recovery:
+    strong: [recovery, core recovery, tcr, recovery pct, гарц]
+    weak: []
+
+# Element / oxide column recognition (elements themselves are never hardcoded:
+# any symbol of the periodic table from Na (Z=11) to U (Z=92) is accepted, plus oxides).
+element_columns:
+  value_suffixes: [concentration, conc, value, result, mean, ppm, pct, wt, mg kg, ppb, percent]
+  error_suffixes: [err, error, sd, stdev, std dev, std, 1s, 2s, 3s, sigma, 1 sigma, 2 sigma, 3 sigma,
+                   unc, uncertainty, 2sd, 1sd, 3sd, error 1s, error 2s, error 3s]
+  lod_suffixes: [lod, mdl, dl, detection limit, lld]
+  # Columns that look element-like but are not analytes.
+  ignore: [le, bal, balance, lel, sum, total]
+
+units:
+  ppm:
+    factor_to_ppm: 1
+    tokens: [ppm, mg/kg, mg kg-1, mg kg, ug/g, µg/g, μg/g, g/t, gpt, мг/кг]
+  percent:
+    factor_to_ppm: 10000
+    tokens: ["%", wt%, "wt %", wt.%, pct, percent, wt, мас%]
+  ppb:
+    factor_to_ppm: 0.001
+    tokens: [ppb, ug/kg, µg/kg, μg/kg, mg/t]
+
+coordinate_checks:
+  # Typical projected (UTM / Gauss-Kruger) magnitudes. Used only to verify X/Y order;
+  # never to invent a CRS.
+  easting_range: [100000, 999999.999]
+  northing_range: [1000000, 9999999.999]

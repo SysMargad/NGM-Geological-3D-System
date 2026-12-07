@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="mn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="ngm-template" content="NGM-3D-v1">
+<meta name="referrer" content="no-referrer">
+<title>NGM | Geological 3D Dashboard</title>
+<link rel="stylesheet" href="static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-mark">NGM</span><span class="brand-sep">|</span><span data-i18n="app_title">Geological 3D Dashboard</span></div>
+  <form id="srcForm" class="src" autocomplete="off">
+    <label for="fUrl" class="sr" data-i18n="drive_url">Google Drive Folder URL</label>
+    <input id="fUrl" type="url" spellcheck="false" data-i18n-ph="drive_url_ph" placeholder="Google Drive Folder URL">
+    <button id="btnGenerate" class="primary" type="submit" data-i18n="generate">Generate 3D Model</button>
+  </form>
+  <div class="auth">
+    <span id="userBox" class="muted"></span>
+    <button id="btnSignIn" type="button" hidden data-i18n="sign_in">Sign in with Google</button>
+    <button id="btnSignOut" type="button" hidden data-i18n="sign_out">Sign out</button>
+  </div>
+  <div class="lang"><button type="button" data-lang="mn">MN</button><button type="button" data-lang="en">EN</button></div>
+</header>
+
+<div class="actionbar">
+  <button id="btnNew" type="button" data-i18n="load_new">Load New Link</button>
+  <button id="btnRefresh" type="button" data-i18n="refresh">Refresh Current Data</button>
+  <button id="btnClear" type="button" data-i18n="clear">Clear Session</button>
+  <details class="opts"><summary data-i18n="options">Options</summary>
+    <div class="opts-pop">
+      <div class="optrow"><label for="fHoles" data-i18n="holes_filter">Hole filter</label><input id="fHoles" type="text" spellcheck="false" data-i18n-ph="holes_ph"></div>
+      <div class="optrow"><label for="fProject" data-i18n="project_label">Project label</label><input id="fProject" type="text" data-i18n-ph="auto_detect"></div>
+    </div>
+  </details>
+  <button id="btnMapping" type="button" class="warn" hidden></button>
+  <div id="statusLine" class="status" role="status" aria-live="polite"></div>
+  <div id="demoBanner" class="demo-banner" hidden data-i18n="demo_banner">SYNTHETIC DEMO DATA</div>
+</div>
+
+<main class="layout">
+  <aside class="sidebar">
+    <section class="grp ds" id="dsInfo"></section>
+    <div class="grp"><label for="cArea" data-i18n="area">Area</label><select id="cArea"></select></div>
+    <div class="grp"><label data-i18n="drillhole">Drillhole</label>
+      <div class="pair" style="margin-bottom:4px"><button id="hAll" type="button" data-i18n="all">All</button><button id="hNone" type="button" data-i18n="none">None</button></div>
+      <div id="cHoles" class="holes"></div></div>
+    <div class="grp"><label for="cElement" data-i18n="element">Element</label><select id="cElement"></select></div>
+    <div class="grp"><label for="cInst" data-i18n="instrument">Instrument</label><select id="cInst"></select></div>
+    <div class="grp"><label for="cMethod" data-i18n="method">Method</label><select id="cMethod"></select></div>
+    <div class="grp"><label data-i18n="depth">Depth (m)</label>
+      <div class="pair"><input id="cDmin" type="number" placeholder="min"><input id="cDmax" type="number" placeholder="max"></div></div>
+    <div class="grp"><label data-i18n="grade">Concentration (ppm)</label>
+      <div class="pair"><input id="cGmin" type="number" placeholder="min"><input id="cGmax" type="number" placeholder="max"></div></div>
+    <div class="grp"><label for="cScale" data-i18n="scale">Color scale</label>
+      <select id="cScale"><option value="log" data-i18n="log">Logarithmic</option><option value="linear" data-i18n="linear">Linear</option></select></div>
+    <div class="grp"><label for="cThr" data-i18n="anomaly">Anomaly threshold (ppm)</label><input id="cThr" type="number">
+      <div class="muted small" data-i18n="anomaly_note"></div></div>
+    <div class="grp"><label data-i18n="qaqc_status">QA/QC status</label>
+      <div class="checks">
+        <label><input id="sValid" type="checkbox" checked><span data-i18n="st_valid">Valid</span></label>
+        <label><input id="sLod" type="checkbox"><span data-i18n="st_lod">Below LOD</span></label>
+        <label><input id="sQc" type="checkbox"><span data-i18n="st_qc">QC samples</span></label>
+        <label><input id="sExcl" type="checkbox"><span data-i18n="st_excl">Excluded</span></label>
+        <label><input id="cRel" type="checkbox"><span data-i18n="relative">Relative-depth preview</span></label>
+      </div></div>
+    <div class="grp"><label data-i18n="display">Display mode</label>
+      <div class="modes" id="cModes">
+        <button type="button" data-mode="points" data-i18n="m_points">Points</button>
+        <button type="button" data-mode="traces" data-i18n="m_traces">Traces</button>
+        <button type="button" data-mode="spheres" data-i18n="m_spheres">Spheres</button>
+        <button type="button" data-mode="anomaly" data-i18n="m_anomaly">Anomaly</button>
+        <button type="button" data-mode="section" data-i18n="m_section">Section</button>
+        <button type="button" data-mode="collars" data-i18n="m_collars">Collars</button>
+      </div></div>
+    <div class="grp" id="secCtl"><div class="pair">
+      <div><label for="cSecAz" data-i18n="sec_az">Section azimuth</label><input id="cSecAz" type="number" min="0" max="360" value="0"></div>
+      <div><label for="cSecHalf" data-i18n="sec_half">Half-width</label><input id="cSecHalf" type="number" min="1" value="50"></div></div></div>
+    <div class="grp"><label for="cSize"><span data-i18n="point_size">Point size</span> <span id="vSize" class="num"></span></label><input id="cSize" type="range" min="2" max="14" step="1"></div>
+    <div class="grp"><label for="cVe"><span data-i18n="vexag">Vertical exaggeration</span> <span id="vVe" class="num"></span></label><input id="cVe" type="range" min="0.5" max="5" step="0.5"></div>
+  </aside>
+
+  <section class="viewport-wrap" id="vpWrap">
+    <div class="toolbar">
+      <button type="button" data-cam="reset" data-i18n="reset">Reset</button>
+      <button type="button" data-cam="top" data-i18n="top">Top</button>
+      <button type="button" data-cam="north" data-i18n="side_n">Side (N)</button>
+      <button type="button" data-cam="east" data-i18n="side_e">Side (E)</button>
+      <button type="button" data-cam="iso" data-i18n="iso">Iso</button>
+      <button type="button" id="btnFull" data-i18n="fullscreen">Fullscreen</button>
+    </div>
+    <div class="vp-title" id="vpTitle"></div>
+    <div id="viewport"></div>
+    <div class="vp-info" id="vpInfo"></div>
+    <div class="vp-hint muted" data-i18n="nav_hint">Drag: rotate · Right-drag: pan · Scroll: zoom</div>
+    <div class="empty" id="emptyState">
+      <h2 data-i18n="empty_title">Load a Google Drive folder</h2>
+      <ol>
+        <li id="stepSignIn" data-i18n="empty_step1">Sign in with your Google account.</li>
+        <li data-i18n="empty_step2">Paste the Drive folder link of the drilling data.</li>
+        <li data-i18n="empty_step3">Press Generate 3D Model.</li>
+      </ol>
+      <p class="muted" data-i18n="empty_access">A link alone grants no access.</p>
+      <p class="muted" data-i18n="empty_privacy">Nothing is stored.</p>
+      <div id="demoList" class="demo-list"></div>
+    </div>
+    <div class="loading" id="vpLoading" hidden>
+      <div class="loading-box"><div id="vpLoadingText" data-i18n="loading">Loading…</div>
+        <div class="bar"><div id="progressBar"></div></div></div>
+    </div>
+  </section>
+
+  <section class="bottom">
+    <div class="btabs" id="btabs" role="tablist">
+      <button type="button" data-tab="stats" data-i18n="t_stats">Statistics</button>
+      <button type="button" data-tab="profile" data-i18n="t_profile">Depth Profile</button>
+      <button type="button" data-tab="qaqc" data-i18n="t_qaqc">QA/QC Report</button>
+      <button type="button" data-tab="source" data-i18n="t_source">Source Data Summary</button>
+      <button type="button" data-tab="corr" data-i18n="t_corr">Correlation</button>
+      <button type="button" data-tab="plan" data-i18n="t_plan">Plan View</button>
+    </div>
+    <div class="bpanel" id="p-stats"><div class="split"><div id="statTable"></div><div class="split"><div id="chHist" class="chart"></div><div id="chBox" class="chart"></div></div></div></div>
+    <div class="bpanel" id="p-profile"><div id="chProfile" class="chart"></div></div>
+    <div class="bpanel" id="p-qaqc"><div id="qaqcBody"></div></div>
+    <div class="bpanel" id="p-source"><div id="sourceBody"></div></div>
+    <div class="bpanel" id="p-corr"><div id="chCorr" class="chart"></div></div>
+    <div class="bpanel" id="p-plan"><div id="chPlan" class="chart"></div></div>
+  </section>
+</main>
+
+<div class="modal" id="modal"><div class="box"><header><b id="modalTitle"></b><button type="button" id="modalClose" data-i18n="close">Close</button></header><pre id="modalBody"></pre></div></div>
+
+<div class="modal" id="mapModal"><div class="box wide"><header><b id="mapTitle" data-i18n="map_title">Schema mapping</b>
+  <span><button type="button" id="mapCancel" data-i18n="cancel">Cancel</button> <button type="button" id="mapApply" class="primary" data-i18n="map_apply">Apply &amp; reprocess</button></span></header>
+  <div id="mapBody" class="map-body"></div></div></div>
+
+<script src="vendor/plotly.min.js"></script>
+<script src="static/i18n.js"></script>
+<script src="static/app.js"></script>
+</body>
+</html>

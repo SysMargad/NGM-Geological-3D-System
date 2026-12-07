@@ -1,4 +1,4 @@
-# CLAUDE.md — working on the NGM Geological 3D Dashboard (v3, live Drive, zero persistence)
+# CLAUDE.md — working on the NGM Geological 3D Dashboard (v4, live Drive, zero persistence)
 
 ## Non-negotiable rules
 - **Zero persistent geological data.** No archive, versions, Parquet/CSV outputs, registry,
@@ -12,17 +12,24 @@
   in tests (`tests/test_dashboard.py` checks fixture names, and real names supplied at run time via
   `NGM_CONFIDENTIAL_TERMS`, a CI secret). Session confirmations go through the schema mapping.
 - Never fabricate data: no LOD→0, no unit guessing, no Z=0 or borrowed elevations, no invented
-  EPSG, no "surveyed" label for assumed trajectories. Unknown → schema-mapping item.
+  EPSG, no "surveyed" label for assumed trajectories, no synthetic terrain. DEM-derived collar
+  elevations only after the CRS and vertical checks (`DEM_DERIVED`, measured values never
+  replaced). Unknown → schema-mapping item. Every discovered hole appears in the audit with a reason.
 - Read-only Drive only. Never commit credentials; secrets come from env / secret manager.
 - No names, links, IDs or values in logs (event codes and durations only).
+- Test rasters are generated in memory inside tests only (`tests/test_terrain_audit.py`); never
+  commit raster files.
 - Run `python -m pytest -q` before reporting anything as done; report failures honestly. Never
   report real-data tests as passed when only synthetic data ran.
 
 ## Layout
-- `src/ngm3d/engine.py` — orchestration (`process` → `ModelResult`), schema report, mapping sanitising.
-- `connectors/` (Drive read-only, in-memory fixture) → `discovery/` (files → tables, classification)
-  → `parsers/` → `normalization/` (collar, survey, pXRF, intervals, areas, CRS, session mapping)
-  → `validation/` (QA/QC, completeness, report) → `trajectory/` → `visualization/` (stats, payload)
+- `src/ngm3d/engine.py` — orchestration (`process` → `ModelResult`), schema report, mapping
+  sanitising, discovery checklist.
+- `connectors/` (Drive read-only, batched `list_tree`, ranged `fetch_range`; in-memory fixture)
+  → `discovery/` (files → tables, classification) → `parsers/` → `normalization/` (collar,
+  survey, pXRF, intervals, areas, CRS, session mapping) → `terrain/` (raster classification,
+  read-only rasterio opener over Drive ranges, patches, DEM-derived elevations) → `validation/`
+  (QA/QC, completeness, `audit.py` hole inclusion, report) → `trajectory/` → `visualization/`
   → `dashboard/` (`server.py` API, `sessions.py`, `auth.py` OAuth/IAP, `demo.py`, `static/` page).
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 

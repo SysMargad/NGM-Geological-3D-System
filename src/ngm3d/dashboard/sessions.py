@@ -35,6 +35,7 @@ class Session:
     request: dict[str, Any] | None = field(default=None, repr=False)  # request that produced `model`
     progress: dict[str, Any] = field(default_factory=dict)
     generation: int = 0  # bumped by clear/sign-out: a job that started earlier must not store its result
+    cancel_requested: bool = False  # set by POST /api/cancel; the running job stops at its next step
     busy: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
@@ -46,6 +47,7 @@ class Session:
         self.request = None
         self.progress = {}
         self.generation += 1
+        self.cancel_requested = True  # a running job stops instead of finishing for nothing
 
     def wipe(self) -> None:
         self.clear_data()

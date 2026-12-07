@@ -1,4 +1,38 @@
-# Implementation report — v3.0 live Google Drive 3D dashboard
+# Implementation report
+
+## v4.0 — master project link, drillhole inclusion audit, real terrain (2026-12-07, engine 4.0.0)
+
+- **One master project link.** `list_tree` lists the whole project tree (batched folders per Drive
+  query, pagination, shortcuts followed once, file shortcuts resolved, de-duplication, budget/admin
+  folders and photo/video/audio skipped in the query) and keeps tables, rasters + sidecars, vectors
+  and point clouds. Collar, pXRF, survey, DEM/DSM and orthophoto files are found without separate
+  inputs. Cancel button; progress per stage including *terrain*.
+- **Drillhole inclusion audit.** Every hole found in collar (drilled/planned), survey, pXRF,
+  geology/geotech/assay tables or in folder/file names is listed with what was found, whether it is
+  drawn in absolute 3D or the relative preview, the exclusion reasons, planned vs drilled, and a
+  typo hint for unexpected IDs. Show-all switch; absolute/relative switch; dashed "Z?" markers.
+- **Real terrain.** GeoTIFF/COG/IMG/ASC DEM and orthophoto read with ranged Drive requests through a
+  read-only rasterio opener (no files), content-classified (FeOx/indices/magnetics never
+  elevation), aligned by CRS (reprojection when needed, never a guessed CRS), clipped to collar
+  clusters, decimated with overviews, mosaicked, hillshaded, and drawn as a textured Plotly mesh.
+  ECW/MrSID: `DRIVER_UNAVAILABLE` + request for GeoTIFF/COG. Views: realistic, transparent,
+  drillholes only, cutaway, top; VE 1/2/3/5×. DEM + ortho → textured; DEM only → shaded relief;
+  ortho only → labelled flat preview; neither → drillholes only. No synthetic relief.
+- **DEM-derived collar elevations** only with a stated/confirmed CRS, valid coverage and a DEM that
+  agrees with the measured collars (`CONSISTENT_WITH_MEASURED_COLLARS`); marked `DEM_DERIVED`,
+  measured values never replaced, discrepancies reported per hole. No manual confirmation step.
+- **Tests:** 240 passed, 3 skipped (real-data tests: need the cloud environment and credentials —
+  **not run**, not reported as passed). Terrain tests use rasters generated in memory inside the
+  tests (synthetic), never committed.
+- **Measured (synthetic stress rasters, local):** tiled 7000² float32 DSM + 14 000² RGB ortho
+  without overviews → 24.5 MB read, < 1 s, ≈ +100 MB peak memory.
+- **Real-data results** (counts of folders, files, holes, DEM/ortho used) exist only in the
+  dashboard's *Discovery & Processing* and *Data Completeness* tabs after a signed-in run in the
+  cloud; they are not recorded here.
+
+---
+
+## v3.0 live Google Drive 3D dashboard
 
 Date: 2026-12-07 · Engine 3.0.0 · Template NGM-3D-v1
 

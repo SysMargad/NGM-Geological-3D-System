@@ -178,3 +178,28 @@ table.grid td.n { text-align: right; font-variant-numeric: tabular-nums; }
 .map-item select, .map-item input[type=number] { max-width: 320px; }
 .chk { display: flex; gap: 6px; align-items: center; color: var(--ink); font-size: 13px; margin: 6px 0; }
 :fullscreen.viewport-wrap { background: var(--navy); }
+
+/* v4: coordinate-mode switch, terrain panel, discovery checklist, inclusion audit */
+.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 0; margin-bottom: 6px; border: 1px solid var(--graphite-2); border-radius: 6px; overflow: hidden; }
+.seg button { border: none; border-radius: 0; padding: 5px 6px; font-size: 12px; background: var(--navy); }
+.seg button.active { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+button.badge { background: none; cursor: pointer; color: var(--ink); }
+button.badge.good { color: var(--good); }
+button.badge.warning { color: var(--warning); }
+button.badge.critical { color: var(--critical); }
+.terrain { border-top: 1px solid var(--hair); padding-top: 8px; }
+.terrain .kv { font-size: 11px; }
+.terrain .modes { margin: 6px 0; }
+.terrain select, .terrain input[type=range] { margin-bottom: 4px; }
+.relative-mode #viewport { box-shadow: inset 0 0 0 2px var(--warning); }
+table.steps td.state { width: 22px; text-align: center; font-weight: 700; }
+table.steps tr.st-done td.state { color: var(--good); }
+table.steps tr.st-warning td.state { color: var(--warning); }
+table.steps tr.st-missing td.state { color: var(--critical); }
+table.steps .files { margin-top: 2px; line-height: 1.5; }
+table.audit td { white-space: nowrap; }
+table.audit tr.row-ok td:first-child { box-shadow: inset 3px 0 0 var(--good); }
+table.audit tr.row-warn td:first-child { box-shadow: inset 3px 0 0 var(--warning); }
+table.audit tr.row-bad td:first-child { box-shadow: inset 3px 0 0 var(--critical); }
+table.completeness { width: auto; }
+table.completeness th, table.completeness td { text-align: center; padding-left: 14px; padding-right: 14px; }

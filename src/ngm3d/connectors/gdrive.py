@@ -32,6 +32,11 @@ _FILE_FIELDS = ("id,name,mimeType,size,md5Checksum,modifiedTime,version,parents,
                 "shortcutDetails(targetId,targetMimeType),capabilities(canDownload)")
 
 
+# Photos, scans and media are never data for the model: excluded by the listing query itself.
+_MEDIA_MIMES = ("image/jpeg", "image/png", "image/heic", "image/heif", "image/gif", "image/bmp", "image/webp",
+                "image/x-adobe-dng", "image/x-canon-cr2", "image/x-nikon-nef", "image/x-sony-arw")
+
+
 def _http_status(exc: Exception) -> int | None:
     resp = getattr(exc, "resp", None)
     status = getattr(resp, "status", None)
@@ -62,6 +67,8 @@ class GoogleDriveConnector(SourceConnector):
         self.max_files = int(cfg.get("max_files", 20000))
         self.max_bytes = int(float(cfg.get("max_file_mb", 250)) * 1024 * 1024)
         self.export_mime = cfg.get("google_sheet_export_mime")
+        self.tree_batch = int(cfg.get("tree_batch_folders", 40))
+        self.max_tree_items = int(cfg.get("max_tree_items", 100000))
         self._sleep = sleep
 
     # ------------------------------------------------------------------ factory
@@ -226,6 +233,104 @@ class GoogleDriveConnector(SourceConnector):
                 if not token:
                     break
         return files
+
+    def list_tree(self, root: SourceRoot, accept: Callable[[SourceFile], bool],
+                  descend: Callable[[str], bool] | None = None, stats: dict | None = None,
+                  progress: Callable[[int, int], None] | None = None) -> list[SourceFile]:
+        """Metadata-only recursive listing of a (large) project tree, keeping the files `accept`
+        keeps. Many folders are listed per request ('a' in parents or 'b' in parents ...), photos,
+        video and audio are excluded by the query itself, folders for which `descend(path)` is
+        false are not entered, folder shortcuts are followed and file shortcuts resolved, and every
+        folder and file is visited once (no shortcut loops, no duplicates)."""
+        stats = stats if stats is not None else {}
+        stats.update(folders=1, items=0, kept=0, skipped_folders=0, shortcuts=0)
+        names: list[str] = stats.setdefault("paths", [])  # folder + unkept file paths (hole IDs in names)
+        if root.kind == "file":
+            out = [f for f in self.list_files(root) if accept(f)]
+            stats["kept"] = len(out)
+            return out
+        out: list[SourceFile] = []
+        paths: dict[str, str] = {root.id: ""}
+        frontier: list[str] = [root.id]
+        seen_folders = {root.id}
+        seen_files: set[str] = set()
+        media = " and ".join(f"mimeType != '{m}'" for m in _MEDIA_MIMES)
+        while frontier:
+            batch, frontier = frontier[:self.tree_batch], frontier[self.tree_batch:]
+            in_batch = set(batch)
+            q = ("(" + " or ".join(f"'{fid}' in parents" for fid in batch) + ") and trashed = false and "
+                 "not mimeType contains 'video/' and not mimeType contains 'audio/' and " + media)
+            token = None
+            while True:
+                kwargs = dict(q=q, fields=f"nextPageToken, files({_FILE_FIELDS})", pageSize=self.page_size,
+                              supportsAllDrives=True, includeItemsFromAllDrives=True, pageToken=token)
+                if root.shared_drive_id:
+                    kwargs.update(corpora="drive", driveId=root.shared_drive_id)
+                resp = self._execute(self.service.files().list(**kwargs), f"Listing '{root.name}'")
+                for meta in resp.get("files", []):
+                    stats["items"] += 1
+                    if stats["items"] > self.max_tree_items:
+                        raise SourceAccessError("TOO_MANY_FILES",
+                                                f"More than {self.max_tree_items} items under the folder")
+                    parent = next((p for p in meta.get("parents") or [] if p in in_batch), batch[0])
+                    folder_path = paths.get(parent, "")
+                    path = f"{folder_path}/{meta.get('name', '')}".strip("/")
+                    mime = meta.get("mimeType")
+                    if mime == GOOGLE_SHORTCUT_MIME:
+                        stats["shortcuts"] += 1
+                        details = meta.get("shortcutDetails") or {}
+                        target = details.get("targetId")
+                        if details.get("targetMimeType") != GOOGLE_FOLDER_MIME:
+                            if not target or target in seen_files:
+                                continue
+                            try:
+                                meta = self._execute(self.service.files().get(
+                                    fileId=target, fields=_FILE_FIELDS, supportsAllDrives=True), "Shortcut")
+                            except SourceAccessError as exc:
+                                log.warning("Skipping a shortcut (%s)", exc.code)  # no names in logs
+                                continue
+                            mime = meta.get("mimeType")
+                    else:
+                        target = meta["id"] if mime == GOOGLE_FOLDER_MIME else None
+                    if mime == GOOGLE_FOLDER_MIME or (mime == GOOGLE_SHORTCUT_MIME and target):
+                        if target and target not in seen_folders:
+                            seen_folders.add(target)
+                            if descend is not None and not descend(path):
+                                stats["skipped_folders"] += 1
+                                continue
+                            paths[target] = path
+                            frontier.append(target)
+                            stats["folders"] += 1
+                            if len(names) < 50000:
+                                names.append(path)
+                        continue
+                    if meta["id"] in seen_files:
+                        continue
+                    seen_files.add(meta["id"])
+                    sf = self._to_source_file(meta, folder_path)
+                    if sf and accept(sf):
+                        out.append(sf)
+                        stats["kept"] += 1
+                        if len(out) > self.max_files:
+                            raise SourceAccessError("TOO_MANY_FILES",
+                                                    f"More than {self.max_files} relevant files under the folder")
+                    elif sf and len(names) < 50000:
+                        names.append(sf.full_path)
+                token = resp.get("nextPageToken")
+                if not token:
+                    break
+            if progress:
+                progress(stats["folders"], stats["kept"])
+        return out
+
+    def fetch_range(self, source_file: SourceFile, start: int, end: int) -> bytes:
+        request = self.service.files().get_media(fileId=source_file.file_id, supportsAllDrives=True)
+        request.headers["Range"] = f"bytes={int(start)}-{int(end)}"
+        data = self._execute(request, "Reading a raster file")
+        data = bytes(data or b"")
+        if len(data) > end - start + 1:  # the server ignored the range header
+            data = data[start:end + 1]
+        return data
 
     def _to_source_file(self, meta: dict, path: str) -> SourceFile | None:
         mime = meta.get("mimeType", "")

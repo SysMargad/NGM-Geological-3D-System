@@ -16,7 +16,7 @@
     trace: "#5b6675", lod: "#7d8794", accent: "#F2B705", good: "#0aac23", warning: "#fbb315",
     serious: "#f18a59", critical: "#dc3c3d" };
   const CHARTS = ["viewport", "chHist", "chBox", "chProfile", "chCorr", "chPlan"];
-  const TABS = ["stats", "profile", "qaqc", "source", "corr", "plan"];
+  const TABS = ["stats", "profile", "qaqc", "source", "corr", "plan", "discovery", "audit"];
 
   // ------------------------------------------------------------------ state (memory only)
   const prefs = Object.assign({ lang: "mn", scale: "log", size: 4 },
@@ -25,7 +25,9 @@
     area: "", holes: new Set(), focus: [], slotMap: new Map(), element: null, inst: "", method: "",
     dmin: null, dmax: null, gmin: null, gmax: null, scale: prefs.scale, thr: null, size: prefs.size, ve: 1,
     mode: "points", show: { valid: true, lod: false, qc: false, excl: false }, relative: false, secAz: 0, secHalf: 50,
-    point: null, tab: "stats", plotKind: null, busy: false, poll: null, candidate: null, lastFailure: null };
+    point: null, tab: "stats", plotKind: null, busy: false, poll: null, candidate: null, lastFailure: null,
+    showAll: false, labels: true, view: "real", T: null, TR: null, AU: null, DS: null, origin: { x: 0, y: 0 },
+    ter: { on: true, ortho: true, hs: false, opacity: 100, res: 1, cutAxis: "n", cut: 50 } };
   let I18N = window.NGM_I18N[prefs.lang] || window.NGM_I18N.mn;
 
   // ------------------------------------------------------------------ utils
@@ -123,6 +125,7 @@
   function setBusy(on) {
     S.busy = on;
     ["btnGenerate", "btnRefresh", "btnClear", "btnNew", "mapApply"].forEach((id) => { $(id).disabled = on; });
+    $("btnCancel").hidden = !on;
     showProgress(on);
     if (on) { S.poll = setInterval(pollProgress, 700); pollProgress(); }
     else if (S.poll) { clearInterval(S.poll); S.poll = null; }
@@ -196,6 +199,7 @@
     const d = res.data || {};
     if (d.ok) {
       await loadSession();
+      if (!isRefresh) S.tab = "discovery"; // show what the run discovered first
       try { await loadModel(); }
       catch (e) { setStatus("error", t("model_load_failed")); return; }
       const note = isRefresh ? (d.source_unchanged ? t("refreshed_unchanged") : t("refreshed")) : t("generated");
@@ -209,6 +213,11 @@
   }
   function handleFailure(status, d) {
     const kept = S.P ? ` ${t("previous_kept")}` : "";
+    if (!S.P && (d.discovery_steps || d.audit)) { // no model: still show what was discovered and why
+      S.DS = d.discovery_steps || null; S.TR = d.terrain_report || null;
+      S.AU = d.audit ? { summary: (d.candidate && d.candidate.summary) || {}, holes: d.audit } : null;
+      S.tab = "discovery"; renderHoleSummary(); renderBottom();
+    }
     const code = d.error_code || "";
     if (status === 401) {
       setStatus("error", `${d.message || t("sign_in_first")}${kept}`, S.session && S.session.auth_mode === "oauth" ? linkButton(t("sign_in"), signIn) : null);
@@ -224,6 +233,10 @@
     } else {
       setStatus(status === 409 || status === 429 ? "warn" : "error", `${d.message || d.error || t("failed")}${kept}`);
     }
+  }
+  async function cancelRun() {
+    const r = await apiPost("api/cancel", {});
+    if (r.status === 200) setStatus("warn", t("cancelling"));
   }
   async function clearSession() {
     const r = await apiPost("api/clear", {});
@@ -248,9 +261,14 @@
       if (cfg.template_id !== TEMPLATE) console.warn("Model built for template", cfg.template_id);
       const [qa, manifest, schema] = await Promise.all([getJSON("api/qaqc").catch(() => null),
         getJSON("api/manifest").catch(() => null), getJSON("api/schema").catch(() => null)]);
-      Object.assign(S, { cfg, P, qa, manifest, schema, point: null, focus: [], slotMap: new Map(), _traceIdx: null });
+      const [AU, DS, TR, T] = await Promise.all([getJSON("api/audit").catch(() => null), getJSON("api/discovery").catch(() => null),
+        getJSON("api/terrain_report").catch(() => null), getGzJSON("api/terrain").catch(() => null)]);
+      Object.assign(S, { cfg, P, qa, manifest, schema, AU, DS, TR, T, point: null, focus: [], slotMap: new Map(), _traceIdx: null });
+      S.origin = localOrigin(P);
       initControls();
       renderInfo();
+      renderHoleSummary();
+      renderTerrainStatus();
       renderMappingButton();
       $("emptyState").hidden = true;
       renderAll();
@@ -258,9 +276,10 @@
   }
   function resetView() {
     Object.assign(S, { cfg: null, P: null, qa: null, manifest: null, schema: null, point: null, focus: [], slotMap: new Map(),
-      candidate: null, lastFailure: null, _traceIdx: null, plotKind: null });
+      candidate: null, lastFailure: null, _traceIdx: null, plotKind: null, T: null, TR: null, AU: null, DS: null });
     CHARTS.forEach((id) => { try { Plotly.purge(id); } catch (e) { /* not plotted */ } $(id).innerHTML = ""; });
-    ["statTable", "qaqcBody", "sourceBody", "cHoles", "dsInfo", "vpInfo", "vpTitle"].forEach((id) => { $(id).innerHTML = ""; });
+    ["statTable", "qaqcBody", "sourceBody", "cHoles", "dsInfo", "vpInfo", "vpTitle", "discoveryBody", "auditBody", "holeSummary",
+      "terrainStatus"].forEach((id) => { $(id).innerHTML = ""; });
     ["cArea", "cElement", "cInst", "cMethod"].forEach((id) => { $(id).innerHTML = ""; });
     $("emptyState").hidden = false;
     renderMappingButton();
@@ -286,7 +305,11 @@
     S.holes = new Set(P.holes.map((_, i) => i));
     S.scale = prefs.scale || d.color_scale || "log"; $("cScale").value = S.scale;
     S.size = prefs.size || d.point_size || 4; $("cSize").value = S.size;
-    S.ve = d.vertical_exaggeration || 1; $("cVe").value = S.ve;
+    S.ve = [1, 2, 3, 5].includes(d.vertical_exaggeration) ? d.vertical_exaggeration : 1; $("cVe").value = String(S.ve);
+    // realistic terrain by default when a real (non-flat) terrain patch exists, else drillholes only
+    S.view = S.T && (S.T.patches || []).some((p) => !p.flat) ? "real" : (S.T && (S.T.patches || []).length ? "top" : "holes");
+    S.relative = false; S.showAll = false; $("cShowAll").checked = false;
+    S.ter.opacity = 100; $("tOpacity").value = 100;
     S.mode = d.display_mode || "points";
     ["cDmin", "cDmax", "cGmin", "cGmax"].forEach((id) => { $(id).value = ""; });
     S.dmin = S.dmax = S.gmin = S.gmax = null;
@@ -352,10 +375,15 @@
   }
 
   // ------------------------------------------------------------------ filtering
+  // "Show all discovered drillholes" ignores the hole/area/instrument/method/depth/grade filters
+  function holeListed(h) {
+    if (S.showAll) return true;
+    const hole = S.P.holes[h];
+    return S.holes.has(h) && (S.area === "" || String(hole.area) === S.area);
+  }
   function holeVisible(h) {
     const hole = S.P.holes[h];
-    if (!S.holes.has(h)) return false;
-    if (S.area !== "" && String(hole.area) !== S.area) return false;
+    if (!holeListed(h)) return false;
     if (S.relative) return hole.mode === "ABSOLUTE" || hole.mode === "RELATIVE";
     return hole.mode === "ABSOLUTE";
   }
@@ -368,11 +396,12 @@
     for (let i = 0; i < n; i++) {
       const h = R.hole[i];
       if (h < 0 || !holeVisible(h)) continue;
-      if (S.inst !== "" && R.inst[i] !== +S.inst) continue;
-      if (S.method !== "" && R.method[i] !== +S.method) continue;
+      const free = S.showAll;
+      if (!free && S.inst !== "" && R.inst[i] !== +S.inst) continue;
+      if (!free && S.method !== "" && R.method[i] !== +S.method) continue;
       const d = R.depth[i];
-      if (S.dmin != null && (d == null || d < S.dmin)) continue;
-      if (S.dmax != null && (d == null || d > S.dmax)) continue;
+      if (!free && S.dmin != null && (d == null || d < S.dmin)) continue;
+      if (!free && S.dmax != null && (d == null || d > S.dmax)) continue;
       const st = statusName[R.status[i]];
       const z = S.relative ? R.rz[i] : R.z[i];
       if (z == null) continue;
@@ -380,8 +409,8 @@
         out.all.push(i);
         const v = vals[i];
         if (v != null) {
-          if (S.gmin != null && v < S.gmin) continue;
-          if (S.gmax != null && v > S.gmax) continue;
+          if (!free && S.gmin != null && v < S.gmin) continue;
+          if (!free && S.gmax != null && v > S.gmax) continue;
           if (S.show.valid) out.valid.push(i);
         } else if (lodSet.has(i) && S.show.lod) out.lod.push(i);
       } else if (st === "QC" && S.show.qc) out.qc.push(i);
@@ -439,6 +468,124 @@
     return [lerp(tr.e), lerp(tr.n), lerp(zz)];
   }
 
+  // ------------------------------------------------------------------ terrain (real DEM + orthophoto only)
+  // Large projected coordinates lose precision in WebGL: the scene is drawn relative to a local
+  // origin and the axes are labelled with the true coordinates.
+  function localOrigin(P) {
+    const es = P.holes.map((h) => h.e).filter((v) => v != null), ns = P.holes.map((h) => h.n).filter((v) => v != null);
+    if (!es.length) return { x: 0, y: 0 };
+    return { x: Math.floor(Math.min(...es) / 1000) * 1000, y: Math.floor(Math.min(...ns) / 1000) * 1000 };
+  }
+  const lx = (v) => (v == null ? null : v - S.origin.x);
+  const ly = (v) => (v == null ? null : v - S.origin.y);
+  function b64bytes(s) {
+    const b = atob(s), u = new Uint8Array(b.length);
+    for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+    return u;
+  }
+  function patchBytes(p, key) {
+    if (!p[key]) return null;
+    p._dec = p._dec || {};
+    if (!p._dec[key]) p._dec[key] = b64bytes(p[key]);
+    return p._dec[key];
+  }
+  function terrainPatches() {
+    if (!S.T || !S.ter.on || S.relative || S.view === "holes") return [];
+    return (S.T.patches || []).filter((p) => S.showAll || S.area === "" ||
+      p.holes.some((id) => { const i = S.P.holes.findIndex((h) => h.id === id); return i >= 0 && String(S.P.holes[i].area) === S.area; }));
+  }
+  function terrainMesh(p, flatZ) {
+    const st = S.ter.res, nx = p.nx, ny = p.ny;
+    const key = `${st}/${p.flat ? flatZ : ""}`;
+    p._mesh = p._mesh || {};
+    if (p._mesh[key]) return p._mesh[key];
+    const cols = Math.floor((nx - 1) / st) + 1, rows = Math.floor((ny - 1) / st) + 1;
+    const alpha = p.flat ? patchBytes(p, "a") : null;
+    const idx = new Int32Array(cols * rows).fill(-1);
+    const x = [], y = [], z = [], src = [];
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const gi = r * st * nx + c * st;
+      const zz = p.flat ? (alpha && alpha[gi] ? flatZ : null) : p.z[gi];
+      if (zz == null) continue;
+      idx[r * cols + c] = x.length;
+      x.push(p.x0 + c * st * p.cell - S.origin.x); y.push(p.y0 - r * st * p.cell - S.origin.y); z.push(zz); src.push(gi);
+    }
+    const I = [], J = [], K = [];
+    for (let r = 0; r < rows - 1; r++) for (let c = 0; c < cols - 1; c++) {
+      const a = idx[r * cols + c], b = idx[r * cols + c + 1], d = idx[(r + 1) * cols + c], e = idx[(r + 1) * cols + c + 1];
+      if (a >= 0 && b >= 0 && d >= 0) { I.push(a); J.push(b); K.push(d); }
+      if (b >= 0 && e >= 0 && d >= 0) { I.push(b); J.push(e); K.push(d); }
+    }
+    const m = { x, y, z, I, J, K, src, idx, cols, rows };
+    p._mesh[key] = m;
+    return m;
+  }
+  function terrainColors(p, m) {
+    const rgb = S.ter.ortho ? patchBytes(p, "rgb") : null, a = rgb ? patchBytes(p, "a") : null, hs = patchBytes(p, "hs");
+    const zmin = p.z_min ?? 0, zr = ((p.z_max ?? 1) - zmin) || 1;
+    const cl = (v) => Math.max(0, Math.min(255, Math.round(v)));
+    return m.src.map((gi, k) => {
+      const shade = hs ? hs[gi] / 255 : 0.8;
+      let r, g, b;
+      if (rgb && a[gi]) {
+        r = rgb[3 * gi]; g = rgb[3 * gi + 1]; b = rgb[3 * gi + 2];
+        if (S.ter.hs && hs) { const f = 0.45 + 0.75 * shade; r *= f; g *= f; b *= f; }
+      } else { // shaded relief from the DEM (no orthophoto here): neutral earth tone by elevation
+        const tz = p.flat ? 0.5 : (m.z[k] - zmin) / zr, f = hs ? 0.3 + 0.95 * shade : 1;
+        r = (112 + 70 * tz) * f; g = (110 + 52 * tz) * f; b = (98 + 38 * tz) * f;
+      }
+      return `rgb(${cl(r)},${cl(g)},${cl(b)})`;
+    });
+  }
+  function cutPosition(patches) {
+    const ax = S.ter.cutAxis;
+    let lo = Infinity, hi = -Infinity;
+    patches.forEach((p) => {
+      const a = ax === "n" ? [p.y0 - (p.ny - 1) * p.cell - S.origin.y, p.y0 - S.origin.y] : [p.x0 - S.origin.x, p.x0 + (p.nx - 1) * p.cell - S.origin.x];
+      lo = Math.min(lo, a[0]); hi = Math.max(hi, a[1]);
+    });
+    return lo + (hi - lo) * S.ter.cut / 100;
+  }
+  function terrainTraces(patches, flatZ) {
+    const out = [], ext = { x: [], y: [], z: [] };
+    const cut = S.view === "cut" && patches.length ? cutPosition(patches) : null;
+    const opacity = S.ter.opacity / 100;
+    patches.forEach((p) => {
+      const m = terrainMesh(p, flatZ);
+      if (!m.x.length) return;
+      let I = m.I, J = m.J, K = m.K;
+      if (cut != null) {
+        const keep = (v) => (S.ter.cutAxis === "n" ? m.y[v] <= cut : m.x[v] <= cut);
+        I = []; J = []; K = [];
+        for (let f = 0; f < m.I.length; f++) if (keep(m.I[f]) && keep(m.J[f]) && keep(m.K[f])) { I.push(m.I[f]); J.push(m.J[f]); K.push(m.K[f]); }
+        // terrain profile along the cutting plane
+        const px = [], py = [], pz = [];
+        const st = S.ter.res;
+        if (S.ter.cutAxis === "n") {
+          const r = Math.round((p.y0 - S.origin.y - cut) / (p.cell * st));
+          if (r >= 0 && r < m.rows) for (let c = 0; c < m.cols; c++) { const v = m.idx[r * m.cols + c]; px.push(v >= 0 ? m.x[v] : null); py.push(v >= 0 ? m.y[v] : null); pz.push(v >= 0 ? m.z[v] : null); }
+        } else {
+          const c = Math.round((cut - (p.x0 - S.origin.x)) / (p.cell * st));
+          if (c >= 0 && c < m.cols) for (let r = 0; r < m.rows; r++) { const v = m.idx[r * m.cols + c]; px.push(v >= 0 ? m.x[v] : null); py.push(v >= 0 ? m.y[v] : null); pz.push(v >= 0 ? m.z[v] : null); }
+        }
+        if (px.length) out.push({ type: "scatter3d", mode: "lines", x: px, y: py, z: pz, line: { color: C.accent, width: 5 },
+          name: t("terrain_profile"), hoverinfo: "skip", showlegend: false });
+      }
+      const name = `${p.flat ? t("flat_preview") : t("terrain")} · ${p.label || p.id}`;
+      out.push({ type: "mesh3d", x: m.x, y: m.y, z: m.z, i: I, j: J, k: K, vertexcolor: terrainColors(p, m), opacity,
+        flatshading: false, lighting: { ambient: 0.85, diffuse: 0.3, specular: 0.02, roughness: 1, fresnel: 0 },
+        name, showlegend: true, showscale: false, hovertemplate: `${esc(name)}<br>%{z:.1f} m<extra></extra>` });
+      if (p.flat) {
+        const cx = p.x0 + (p.nx - 1) * p.cell / 2 - S.origin.x, cy = p.y0 - (p.ny - 1) * p.cell / 2 - S.origin.y;
+        out.push({ type: "scatter3d", mode: "text", x: [cx], y: [cy], z: [flatZ], text: [t("flat_label")],
+          textfont: { color: C.warning, size: 13 }, hoverinfo: "skip", showlegend: false, name: "flat" });
+      }
+      const xs = m.x, ys = m.y, zs = m.z;
+      ext.x.push(Math.min(...xs), Math.max(...xs)); ext.y.push(Math.min(...ys), Math.max(...ys)); ext.z.push(Math.min(...zs), Math.max(...zs));
+    });
+    return { traces: out, ext };
+  }
+
   // ------------------------------------------------------------------ 3D viewport
   function pointCustom(i) {
     const R = S.P.readings, H = S.P.holes;
@@ -459,22 +606,24 @@
     const tx = [], ty = [], tz = [], tc = [];
     for (const [h, tr] of tmap) {
       if (!holeVisible(h)) continue;
-      for (let k = 0; k < tr.depth.length; k++) { tx.push(tr.e[k]); ty.push(tr.n[k]); tz.push(tr[zKey][k]); tc.push(h); }
+      for (let k = 0; k < tr.depth.length; k++) { tx.push(lx(tr.e[k])); ty.push(ly(tr.n[k])); tz.push(tr[zKey][k]); tc.push(h); }
       tx.push(null); ty.push(null); tz.push(null); tc.push(null);
     }
     traces.push({ type: "scatter3d", mode: "lines", x: tx, y: ty, z: tz, customdata: tc, name: t("drillholes"),
       line: { color: C.trace, width: 3 }, hoverinfo: "skip", showlegend: false });
-    const cx = [], cy = [], cz = [], ct = [], cc = [], ccol = [];
+    const cx = [], cy = [], cz = [], ct = [], cc = [], ccol = [], dsym = [];
     P.holes.forEach((h, i) => {
       if (!holeVisible(i)) return;
-      cx.push(h.e); cy.push(h.n); cz.push(S.relative ? 0 : h.z); ct.push(h.id); cc.push([i, h.id, h.method, h.mode]);
+      cx.push(lx(h.e)); cy.push(ly(h.n)); cz.push(S.relative ? 0 : h.z); ct.push(h.id);
+      cc.push([i, h.id, `${h.method} · ${h.mode}`, h.zsrc ? `Z: ${h.zsrc}` : ""]);
       ccol.push(S.focus.includes(i) ? C.accent : C.ink);
+      dsym.push(!S.relative && h.zsrc === "DEM_DERIVED" ? "diamond-open" : "diamond");
     });
-    traces.push({ type: "scatter3d", mode: "markers+text", x: cx, y: cy, z: cz, text: ct, customdata: cc, name: t("collars"),
-      textposition: "top center", textfont: { color: ccol, size: 11 }, marker: { size: 4, color: ccol, symbol: "diamond" },
+    traces.push({ type: "scatter3d", mode: S.labels ? "markers+text" : "markers", x: cx, y: cy, z: cz, text: ct, customdata: cc, name: t("collars"),
+      textposition: "top center", textfont: { color: ccol, size: 11 }, marker: { size: 4, color: ccol, symbol: dsym },
       hovertemplate: "<b>%{customdata[1]}</b><br>%{customdata[2]}<br>%{customdata[3]}<extra></extra>", showlegend: true });
 
-    const xyz = (idx) => ({ x: idx.map((i) => R.e[i]), y: idx.map((i) => R.n[i]), z: idx.map((i) => R[zKey][i]) });
+    const xyz = (idx) => ({ x: idx.map((i) => lx(R.e[i])), y: idx.map((i) => ly(R.n[i])), z: idx.map((i) => R[zKey][i]) });
     const vals = P.values[S.element] || [];
     if (S.mode !== "collars" && range) {
       let idx = F.valid;
@@ -494,7 +643,7 @@
           const p1 = posAt(tr, a), p2 = posAt(tr, b);
           if (!p1 || !p2) continue;
           const c = cval(vals[i]); const cu = pointCustom(i);
-          x.push(p1[0], p2[0], null); y.push(p1[1], p2[1], null); z.push(p1[2], p2[2], null);
+          x.push(lx(p1[0]), lx(p2[0]), null); y.push(ly(p1[1]), ly(p2[1]), null); z.push(p1[2], p2[2], null);
           col.push(c, c, range[0]); cd.push(cu, cu, cu);
         }
         traces.push({ type: "scatter3d", mode: "lines", x, y, z, customdata: cd, name: `${S.element} (ppm)`,
@@ -521,14 +670,43 @@
     };
     if (S.mode !== "collars" && F.qc.length) qcTrace(F.qc, t("st_qc"), C.serious, "x");
     if (S.mode !== "collars" && F.excl.length) qcTrace(F.excl, t("st_excl"), C.critical, "cross");
-    const geo = extent(cx, cy, cz, tx, ty, tz);
+
+    // terrain: real DEM geometry + orthophoto texture (absolute frame only)
+    const holesGeo = extent(cx, cy, cz, tx, ty, tz);
+    const patches = terrainPatches();
+    const flatZ = holesGeo ? holesGeo.z[1] : 0;
+    const terr = terrainTraces(patches, flatZ);
+    traces.push(...terr.traces);
+    let geo = holesGeo;
+    if (terr.ext.x.length) {
+      const g0 = geo || { x: [Infinity, -Infinity], y: [Infinity, -Infinity], z: [Infinity, -Infinity] };
+      geo = { x: [Math.min(g0.x[0], ...terr.ext.x), Math.max(g0.x[1], ...terr.ext.x)],
+        y: [Math.min(g0.y[0], ...terr.ext.y), Math.max(g0.y[1], ...terr.ext.y)],
+        z: [Math.min(g0.z[0], ...terr.ext.z), Math.max(g0.z[1], ...terr.ext.z)] };
+    }
+    // discovered holes that cannot be placed in absolute 3D are never silently hidden: position
+    // known, elevation unknown -> dashed vertical marker; no trajectory -> open collar marker
+    if (!S.relative && geo) {
+      const gx = [], gy = [], gz = [], gt = [], ox = [], oy = [], oz = [], ot = [];
+      P.holes.forEach((h, i) => {
+        if (!holeListed(i) || h.mode === "ABSOLUTE" || h.e == null || h.n == null) return;
+        if (h.z == null) { gx.push(lx(h.e), lx(h.e), null); gy.push(ly(h.n), ly(h.n), null); gz.push(geo.z[1], geo.z[0], null); gt.push(`${h.id} · Z?`, "", ""); }
+        else { ox.push(lx(h.e)); oy.push(ly(h.n)); oz.push(h.z); ot.push(h.id); }
+      });
+      if (gx.length) traces.push({ type: "scatter3d", mode: S.labels ? "lines+text" : "lines", x: gx, y: gy, z: gz, text: gt,
+        textposition: "top center", textfont: { color: C.ink2, size: 10 }, line: { color: C.warning, width: 2, dash: "dash" },
+        name: t("ghost_legend"), hovertemplate: `%{text}<br>${esc(t("ghost_hover"))}<extra></extra>`, showlegend: true });
+      if (ox.length) traces.push({ type: "scatter3d", mode: S.labels ? "markers+text" : "markers", x: ox, y: oy, z: oz, text: ot,
+        textposition: "top center", textfont: { color: C.ink2, size: 10 }, marker: { size: 5, color: C.ink2, symbol: "circle-open" },
+        name: t("excluded_collars"), hovertemplate: `%{text}<br>${esc(t("excluded_hover"))}<extra></extra>`, showlegend: true });
+    }
     if (geo) traces.push(...northAndScale(geo));
     return { traces, F, geo };
   }
   function extent(...arrs) {
     const [cx, cy, cz, tx, ty, tz] = arrs;
     const xs = cx.concat(tx).filter((v) => v != null), ys = cy.concat(ty).filter((v) => v != null), zs = cz.concat(tz).filter((v) => v != null);
-    if (!xs.length) return null;
+    if (!xs.length || !zs.length) return null;
     const mm = (a) => [Math.min(...a), Math.max(...a)];
     return { x: mm(xs), y: mm(ys), z: mm(zs) };
   }
@@ -544,11 +722,23 @@
     ];
   }
   const CAMERAS = {
-    iso: { eye: { x: 1.5, y: -1.5, z: 1.1 }, up: { x: 0, y: 0, z: 1 } },
-    top: { eye: { x: 0, y: 0, z: 2.4 }, up: { x: 0, y: 1, z: 0 } },
-    north: { eye: { x: 0, y: -2.4, z: 0.2 }, up: { x: 0, y: 0, z: 1 } },
-    east: { eye: { x: 2.4, y: 0, z: 0.2 }, up: { x: 0, y: 0, z: 1 } },
+    iso: { eye: { x: 1.5, y: -1.5, z: 1.1 }, up: { x: 0, y: 0, z: 1 }, projection: { type: "perspective" } },
+    top: { eye: { x: 0, y: 0, z: 2.4 }, up: { x: 0, y: 1, z: 0 }, projection: { type: "orthographic" } },
+    north: { eye: { x: 0, y: -2.4, z: 0.2 }, up: { x: 0, y: 0, z: 1 }, projection: { type: "perspective" } },
+    east: { eye: { x: 2.4, y: 0, z: 0.2 }, up: { x: 0, y: 0, z: 1 }, projection: { type: "perspective" } },
   };
+  // a flat scene (terrain patch kilometres wide, holes tens of metres deep) is viewed from closer
+  function camera(name) {
+    const c = CAMERAS[name], z = (S.aspect && S.aspect.z) || 0.6;
+    const k = name === "top" ? 0.75 : z < 0.3 ? 0.7 + z : 1;
+    return Object.assign({}, c, { eye: { x: c.eye.x * k, y: c.eye.y * k, z: c.eye.z * k } });
+  }
+  // true-coordinate tick labels for an axis drawn relative to the local origin
+  function trueTicks(lo, hi, off) {
+    const step = niceStep(hi - lo || 1), vals = [];
+    for (let v = Math.ceil((lo + off) / step) * step; v <= hi + off + 1e-6 && vals.length < 12; v += step) vals.push(v - off);
+    return { tickmode: "array", tickvals: vals, ticktext: vals.map((v) => Math.round(v + off).toLocaleString("en-US")) };
+  }
   function render3D() {
     const vp = $("viewport");
     const { traces, F, geo } = build3D();
@@ -558,19 +748,23 @@
       const m = Math.max(dx, dy, dz);
       aspect = { x: dx / m, y: dy / m, z: Math.max(dz / m, 0.05) };
     }
+    S.aspect = aspect;
     const axis = (title) => ({ title: { text: title, font: { color: C.ink2 } }, color: C.ink2, gridcolor: C.grid,
       zerolinecolor: C.grid, backgroundcolor: C.navy, showbackground: true, tickfont: { size: 10 },
       tickformat: ",.0f", nticks: 6 }); // full grid coordinates, never "5.1M"
     const d = S.P.dataset || {};
+    const xa = axis(`${t("easting")} (m)`), ya = axis(`${t("northing")} (m)`);
+    if (geo) { Object.assign(xa, trueTicks(geo.x[0], geo.x[1], S.origin.x)); Object.assign(ya, trueTicks(geo.y[0], geo.y[1], S.origin.y)); }
+    const top = S.view === "top" && !S.relative;
     const layout = {
       paper_bgcolor: C.navy, plot_bgcolor: C.navy, font: { color: C.ink, family: "system-ui, Segoe UI, sans-serif" },
-      margin: { l: 0, r: 0, t: 0, b: 0 }, uirevision: `${d.source_id}/${d.processed_at}/${S.relative}`,
+      margin: { l: 0, r: 0, t: 0, b: 0 }, uirevision: `${d.source_id}/${d.processed_at}/${S.relative}/${top}`,
       legend: { x: 0.01, y: 0.06, bgcolor: "rgba(18,38,63,.8)", font: { color: C.ink, size: 11 }, orientation: "h" },
-      scene: { xaxis: axis(`${t("easting")} (m)`), yaxis: axis(`${t("northing")} (m)`),
+      scene: { xaxis: xa, yaxis: ya,
         // a short (true-scale) vertical axis gets fewer ticks so labels never overlap
-        zaxis: Object.assign(axis(S.relative ? t("rel_axis") : `${t("elevation")} (m)`),
-          { nticks: Math.max(2, Math.min(6, Math.round(aspect.z * 12))) }),
-        aspectmode: "manual", aspectratio: aspect, bgcolor: C.navy, camera: CAMERAS.iso },
+        zaxis: Object.assign(axis(top ? "" : S.relative ? t("rel_axis") : `${t("elevation")} (m)`),
+          { nticks: Math.max(2, Math.min(6, Math.round(aspect.z * 12))), showticklabels: !top }),
+        aspectmode: "manual", aspectratio: aspect, bgcolor: C.navy, camera: camera(top ? "top" : "iso") },
     };
     if (S.plotKind !== "3d") { Plotly.purge(vp); S.plotKind = "3d"; }
     Plotly.react(vp, traces, layout, { displaylogo: false, responsive: true, modeBarButtonsToRemove: ["toImage"] });
@@ -600,6 +794,20 @@
     const vals = P.values[S.element] || [];
     const idx = F.valid.filter((i) => Math.abs(proj(R.e[i], R.n[i])[1]) <= S.secHalf);
     const traces = [{ type: "scatter", mode: "lines", x: tx, y: ty, line: { color: C.trace, width: 2 }, hoverinfo: "skip", name: t("drillholes"), showlegend: false }];
+    for (const p of terrainPatches()) { // terrain surface profile in the section band (real DEM only)
+      if (p.flat) continue;
+      const pts = [], st = S.ter.res, tol = p.cell * st * 0.75;
+      for (let r = 0; r < p.ny; r += st) for (let c = 0; c < p.nx; c += st) {
+        const z = p.z[r * p.nx + c]; if (z == null) continue;
+        const [a, o] = proj(p.x0 + c * p.cell, p.y0 - r * p.cell);
+        if (Math.abs(o) <= tol) pts.push([a, z]);
+      }
+      pts.sort((u, v) => u[0] - v[0]);
+      const px = [], pz = [];
+      pts.forEach((q, k) => { if (k && q[0] - pts[k - 1][0] > 3 * p.cell * st) { px.push(null); pz.push(null); } px.push(q[0]); pz.push(q[1]); });
+      if (px.length) traces.push({ type: "scatter", mode: "lines", x: px, y: pz, line: { color: C.accent, width: 1.5 },
+        name: `${t("terrain_profile")} · ${p.label || p.id}`, hovertemplate: "%{y:.1f} m<extra></extra>", showlegend: false });
+    }
     if (range) traces.push({ type: "scatter", mode: "markers", name: `${S.element} (ppm)`, x: idx.map((i) => proj(R.e[i], R.n[i])[0]),
       y: idx.map((i) => R[zKey][i]), customdata: idx.map(pointCustom), hovertemplate: HOVER,
       marker: { size: S.size + 3, color: idx.map((i) => cval(vals[i])), colorscale: COLORSCALE, cmin: range[0], cmax: range[1], showscale: true, colorbar: colorbar(range) } });
@@ -632,7 +840,11 @@
     const P = S.P; const nrel = P.holes.filter((h) => h.mode === "RELATIVE").length;
     const parts = [`${F.valid.length.toLocaleString("en-US")} ${t("readings_shown")}`];
     if (F.lod.length) parts.push(`${F.lod.length} <LOD`);
-    if (!S.relative && nrel) parts.push(`${nrel}: ${t("rel_notice")}`);
+    if (S.relative) parts.unshift(t("rel_banner"));
+    else if (nrel) parts.push(`${nrel}: ${t("rel_notice")}`);
+    if (S.showAll) parts.push(t("show_all_on"));
+    if (!S.relative && terrainPatches().some((p) => p.flat)) parts.push(t("flat_notice"));
+    if (S.relative && S.T && (S.T.patches || []).length) parts.push(t("terrain_abs_only"));
     const crs = (P.dataset || {}).crs || {};
     parts.push(crs.epsg ? `CRS EPSG:${crs.epsg}` : t("crs_unknown"));
     if (P.holes.some((h) => h.method === "STRAIGHT_ASSUMED")) parts.push(t("straight_note"));
@@ -642,9 +854,151 @@
   }
   function renderViewport() {
     document.querySelectorAll("#cModes button").forEach((b) => b.classList.toggle("active", b.dataset.mode === S.mode));
+    document.querySelectorAll("#cFrame button").forEach((b) => b.classList.toggle("active", b.dataset.frame === (S.relative ? "rel" : "abs")));
+    document.querySelectorAll("#cView button[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === S.view));
     $("secCtl").style.display = S.mode === "section" ? "" : "none";
-    $("vSize").textContent = S.size; $("vVe").textContent = `${S.ve}×`;
+    $("cutCtl").style.display = S.view === "cut" ? "" : "none";
+    $("vSize").textContent = S.size; $("vVe").textContent = `${S.ve}×`; $("vOpacity").textContent = `${S.ter.opacity}%`;
+    $("vpWrap").classList.toggle("relative-mode", S.relative);
     if (S.mode === "section") renderSection(); else render3D();
+  }
+
+  // ------------------------------------------------------------------ hole summary + terrain status (sidebar)
+  function renderHoleSummary() {
+    const a = (S.AU && S.AU.summary) || {};
+    const box = $("holeSummary");
+    if (!S.AU) { box.innerHTML = ""; return; }
+    const b = (cls, key, n) => `<button type="button" class="badge ${cls}" data-goto="audit">${esc(t(key))}: <b class="num">${esc(n ?? 0)}</b></button>`;
+    box.innerHTML = `<label>${esc(t("hole_inclusion"))}</label><div class="badges">
+      ${b("", "h_discovered", a.holes_discovered)} ${b("good", "h_absolute", a.holes_absolute_3d)}
+      ${b("warning", "h_relative", a.holes_relative_only)} ${b("critical", "h_excluded", a.holes_excluded)}
+      ${a.collars_dem_derived ? b("", "h_dem_derived", a.collars_dem_derived) : ""}</div>`;
+    box.querySelectorAll("[data-goto]").forEach((n) => { n.onclick = () => { S.tab = "audit"; renderBottom(); }; });
+  }
+  function renderTerrainStatus() {
+    const r = S.TR || {};
+    const rasters = r.rasters || [];
+    const used = (what) => rasters.filter((x) => (x.used_for || []).includes(what)).map((x) => x.name);
+    const found = (roles) => rasters.filter((x) => roles.includes(x.role)).map((x) => x.name);
+    const dem = used("terrain geometry"), tex = used("terrain texture");
+    const cc = r.collar_crs || {};
+    const rows = [
+      [t("ts_enabled"), r.status ? `${t("tstat_" + String(r.status).toLowerCase())}` : t("tstat_no_terrain")],
+      [t("ts_dem"), dem.length ? dem.join(", ") : (found(["dem", "dsm"]).length ? `${t("ts_found_not_used")}: ${found(["dem", "dsm"]).join(", ")}` : t("ts_none"))],
+      [t("ts_ortho"), tex.length ? tex.join(", ") : (found(["ortho"]).length ? `${t("ts_found_not_used")}: ${found(["ortho"]).join(", ")}` : t("ts_none"))],
+      [t("ts_crs"), `${cc.status || "—"}${cc.epsg ? ` · EPSG:${cc.epsg}` : ""}`],
+      [t("ts_alignment"), r.message || "—"],
+    ];
+    $("terrainStatus").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+    const has = S.T && (S.T.patches || []).length;
+    ["tOn", "tOrtho", "tHs", "tOpacity", "tRes", "tCutAxis", "tCut"].forEach((id) => { $(id).disabled = !has; });
+  }
+
+  // ------------------------------------------------------------------ discovery & processing panel
+  function driveLink(f) {
+    const src = (S.DS && S.DS.source_type) || "";
+    if (src !== "google_drive" || !f.file_id) return esc(f.name);
+    return `<a href="https://drive.google.com/file/d/${encodeURIComponent(f.file_id)}/view" target="_blank" rel="noopener noreferrer">${esc(f.name)}</a>`;
+  }
+  function renderDiscovery() {
+    const D = S.DS;
+    if (!D) { $("discoveryBody").innerHTML = `<div class="muted">${esc(t("no_dataset"))}</div>`; return; }
+    const icon = { done: "✓", warning: "!", missing: "✕" };
+    let html = `<h2>${esc(t("discovery_title"))}</h2><table class="grid steps"><tr><th></th><th>${esc(t("step"))}</th><th>n</th><th>${esc(t("details"))}</th></tr>`;
+    for (const st of D.steps || []) {
+      const files = (st.files || []).slice(0, 40).map((f) => `${driveLink(f)}${f.status ? ` <span class="muted">(${esc(f.status)}${f.used ? `, ${esc(t("used"))}` : ""})</span>` : ""}<span class="muted small"> ${esc(f.path || "")}</span>`).join("<br>");
+      const more = (st.files || []).length > 40 ? `<br><span class="muted">+${(st.files || []).length - 40}</span>` : "";
+      html += `<tr class="st-${esc(st.state)}"><td class="state">${icon[st.state] || ""}</td><td>${esc(t("ds_" + st.key))}</td>
+        <td class="n">${esc(st.count ?? "")}</td><td>${st.detail ? esc(st.detail) : ""}${files ? `<div class="files">${files}${more}</div>` : (st.state === "missing" ? esc(t("ds_missing")) : "")}</td></tr>`;
+    }
+    html += "</table>";
+    const sm = ((S.session || {}).model || {}).summary || {};
+    html += `<p class="muted small">${esc(t("ds_resources"))}: ${esc(t("ds_read_mb"))} ${esc(sm.terrain_read_mb ?? "—")} MB · ${esc(t("ds_peak_mb"))} ${esc(sm.peak_rss_mb ?? "—")} MB</p>`;
+    $("discoveryBody").innerHTML = html;
+  }
+
+  // ------------------------------------------------------------------ data completeness / inclusion audit / terrain source
+  const yes = (v) => (v === true ? "✓" : v === false ? "✗" : v ?? "");
+  function reasonText(codes) {
+    return String(codes || "").split(";").map((c) => c.trim()).filter(Boolean).map((c) => t("reason_" + c)).join("; ");
+  }
+  function renderAudit() {
+    const A = S.AU, holes = (A && A.holes) || [], a = (A && A.summary) || {};
+    let html = `<div class="badges">
+      <span class="badge">${esc(t("h_discovered"))}: <b class="num">${esc(a.holes_discovered ?? 0)}</b></span>
+      <span class="badge good">${esc(t("h_absolute"))}: <b class="num">${esc(a.holes_absolute_3d ?? 0)}</b></span>
+      <span class="badge warning">${esc(t("h_relative"))}: <b class="num">${esc(a.holes_relative_only ?? 0)}</b></span>
+      <span class="badge critical">${esc(t("h_excluded"))}: <b class="num">${esc(a.holes_excluded ?? 0)}</b></span>
+      <span class="badge">${esc(t("h_filtered"))}: <b class="num">${esc(a.holes_filtered_out ?? 0)}</b></span>
+      <span class="badge">${esc(t("h_dem_derived"))}: <b class="num">${esc(a.collars_dem_derived ?? 0)}</b></span></div>`;
+    // data completeness: how many discovered holes have each input
+    const fields = [["pXRF_File_Found", "c_pxrf"], ["Collar_Easting_Found", "c_e"], ["Collar_Northing_Found", "c_n"],
+      ["Collar_Elevation_Found", "c_z"], ["Azimuth_Found", "c_az"], ["Dip_Found", "c_dip"], ["EOH_Found", "c_eoh"], ["Downhole_Survey_Found", "c_survey"]];
+    html += `<h2>${esc(t("data_completeness"))}</h2><table class="grid completeness"><tr>${fields.map(([, k]) => `<th>${esc(t(k))}</th>`).join("")}</tr><tr>${fields
+      .map(([f]) => `<td class="n">${holes.filter((h) => h[f]).length} / ${holes.length}</td>`).join("")}</tr></table>`;
+    // inclusion report, with a live column for holes hidden by the current filters
+    const idxOf = new Map((S.P ? S.P.holes : []).map((h, i) => [h.id, i]));
+    const cols = [["Hole_ID", "c_hole"], ["Area", "area"], ["Hole_Status", "c_status"], ["pXRF_File_Found", "c_pxrf"],
+      ["Collar_Easting_Found", "c_e"], ["Collar_Northing_Found", "c_n"], ["Collar_Elevation_Found", "c_z"], ["Azimuth_Found", "c_az"],
+      ["Dip_Found", "c_dip"], ["EOH_Found", "c_eoh"], ["Downhole_Survey_Found", "c_survey"], ["Included_Absolute_3D", "c_abs"],
+      ["Relative_Preview_Only", "c_rel"], ["Elevation_Source", "c_zsrc"], ["Measured_Elevation", "c_zmeas"], ["DEM_Elevation", "c_zdem"],
+      ["DEM_Discrepancy_m", "c_dz"], ["Exclusion_Reason", "c_reason"], ["Notes", "c_notes"]];
+    html += `<h2>${esc(t("inclusion_report"))} (${holes.length})</h2><div class="muted small">${esc(t("inclusion_help"))}</div>
+      <table class="grid audit"><tr>${cols.map(([, k]) => `<th>${esc(t(k))}</th>`).join("")}<th>${esc(t("c_hidden"))}</th></tr>`;
+    for (const h of holes) {
+      const i = idxOf.get(h.Hole_ID);
+      const drawn = h.Included_Absolute_3D || h.Relative_Preview_Only;
+      const hidden = !S.P || !drawn || i == null ? "" : !holeListed(i) ? t("yes_filter")
+        : h.Relative_Preview_Only && !S.relative ? t("yes_rel_frame") : "";
+      const cls = h.Included_Absolute_3D ? "row-ok" : h.Relative_Preview_Only ? "row-warn" : "row-bad";
+      html += `<tr class="${cls}">${cols.map(([f]) => {
+        let v = h[f];
+        if (f === "Exclusion_Reason" || f === "Notes") v = reasonText(v) + (f === "Notes" && h.Possible_Typo_Of ? `${v ? "; " : ""}${t("typo_of")} ${h.Possible_Typo_Of}` : "");
+        else if (f === "Hole_Status") v = v ? t("hs_" + String(v).toLowerCase()) : "";
+        else if (typeof v === "number") v = fmt(v);
+        return `<td>${esc(yes(v))}</td>`;
+      }).join("")}<td>${esc(hidden)}</td></tr>`;
+    }
+    html += "</table>";
+    html += renderTerrainSource();
+    $("auditBody").innerHTML = html;
+    const apply = $("btnRoles");
+    if (apply) apply.onclick = applyRoles;
+  }
+  function renderTerrainSource() {
+    const r = S.TR;
+    if (!r) return "";
+    const cc = r.collar_crs || {};
+    let html = `<h2>${esc(t("terrain_source"))}</h2><dl class="kv"><dt>${esc(t("ts_enabled"))}</dt><dd>${esc(t("tstat_" + String(r.status || "NO_TERRAIN").toLowerCase()))}</dd>
+      <dt>${esc(t("ts_alignment"))}</dt><dd>${esc(r.message || "—")}</dd>
+      <dt>${esc(t("ts_crs"))}</dt><dd>${esc(cc.status || "—")}${cc.epsg ? ` · EPSG:${esc(cc.epsg)}` : ""}</dd>
+      <dt>${esc(t("ts_read"))}</dt><dd>${esc(r.bytes_read_mb ?? 0)} MB · ${esc(r.requests ?? 0)} · ${esc(r.seconds ?? 0)} s</dd></dl>`;
+    (r.hints || []).forEach((h) => { html += `<div class="notice">${esc(h)}</div>`; });
+    const prev = ((S.session && S.session.mapping) || {}).terrain_roles || {};
+    const roleOpts = [["", t("role_auto")], ["dem", "DEM/DTM"], ["dsm", "DSM"], ["ortho", t("role_ortho")], ["ignore", t("role_ignore")]];
+    html += `<table class="grid"><tr><th>${esc(t("file"))}</th><th>MB</th><th>${esc(t("tr_content"))}</th><th>${esc(t("tr_role"))}</th><th>${esc(t("status"))}</th>
+      <th>CRS</th><th>${esc(t("tr_alignment"))}</th><th>${esc(t("tr_collars"))}</th><th>${esc(t("tr_used"))}</th><th>${esc(t("tr_note"))}</th><th>${esc(t("tr_override"))}</th></tr>`;
+    for (const x of r.rasters || []) {
+      html += `<tr><td>${driveLink(x)}<div class="muted small">${esc(x.path)}</div></td><td class="n">${esc(x.size_mb)}</td><td>${esc(x.content || "")}</td>
+        <td>${esc(x.role || "—")}${x.name_role ? ` <span class="muted small">(${esc(t("tr_name"))}: ${esc(x.name_role)})</span>` : ""}</td><td>${esc(x.status)}</td>
+        <td>${esc(x.crs || "—")}</td><td>${esc(x.alignment || "")}</td><td class="n">${esc(x.collars_valid ?? 0)} / ${esc(x.collars_in_bounds ?? 0)}</td>
+        <td>${esc((x.used_for || []).join(", "))}</td><td class="small">${esc(x.note || "")}</td>
+        <td>${sel("role", roleOpts, prev[x.file_id] || "", `data-fid="${esc(x.file_id)}"`)}</td></tr>`;
+    }
+    html += `</table><button type="button" id="btnRoles">${esc(t("apply_roles"))}</button>`;
+    if ((r.vertical || []).length) html += `<h2>${esc(t("vertical_check"))}</h2><table class="grid"><tr><th>${esc(t("file"))}</th><th>${esc(t("tr_role"))}</th><th>n</th><th>median ΔZ</th><th>max |ΔZ|</th><th>${esc(t("status"))}</th></tr>${r.vertical
+      .map((v) => `<tr><td>${esc(v.file)}</td><td>${esc(v.role)}</td><td class="n">${esc(v.reference_collars)}</td><td class="n">${esc(v.median_dz_m ?? "—")}</td><td class="n">${esc(v.max_abs_dz_m ?? "—")}</td><td>${esc(v.status)}</td></tr>`).join("")}</table>`;
+    if ((r.other_files || []).length) html += `<h2>${esc(t("other_geo_files"))}</h2><table class="grid">${r.other_files
+      .map((f) => `<tr><td>${driveLink(f)}</td><td>${esc(f.kind)}</td><td>${esc(f.status)}</td><td class="small">${esc(f.note)}</td></tr>`).join("")}</table>`;
+    return html;
+  }
+  async function applyRoles() {
+    const roles = {};
+    document.querySelectorAll('#auditBody select[data-k="role"]').forEach((s) => { if (s.value) roles[s.dataset.fid] = s.value; });
+    const req = (S.session && S.session.request) || currentInputs();
+    const mapping = Object.assign({}, (S.session && S.session.mapping) || {}, { terrain_roles: roles });
+    $("fUrl").value = req.source_url || $("fUrl").value;
+    await run("api/process", Object.assign(currentInputs(), { mapping }), false);
   }
 
   // ------------------------------------------------------------------ bottom panels
@@ -833,9 +1187,13 @@
     $("sourceBody").innerHTML = html;
   }
   function renderBottom() {
-    if (!S.P) return;
+    const noModelTab = S.tab === "discovery" || S.tab === "audit";
+    if (!S.P && !(noModelTab && (S.DS || S.AU))) return;
     document.querySelectorAll("#btabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === S.tab));
     document.querySelectorAll(".bpanel").forEach((p) => p.classList.toggle("active", p.id === "p-" + S.tab));
+    if (S.tab === "discovery") return renderDiscovery();
+    if (S.tab === "audit") return renderAudit();
+    if (!S.P) return;
     const F = filtered();
     if (S.tab === "stats") renderStats(F);
     else if (S.tab === "profile") renderProfile(F);
@@ -979,16 +1337,39 @@
       $(id).addEventListener("input", () => { S[key] = num(id); if (key === "secAz" && S.secAz == null) S.secAz = 0; if (key === "secHalf" && !S.secHalf) S.secHalf = 50; update(); });
     $("cScale").onchange = (e) => { S.scale = e.target.value; prefs.scale = S.scale; savePrefs(); update(); };
     $("cSize").oninput = (e) => { S.size = +e.target.value; prefs.size = S.size; savePrefs(); update(); };
-    $("cVe").oninput = (e) => { S.ve = +e.target.value; update(); };
+    $("cVe").onchange = (e) => { S.ve = +e.target.value; update(); };
+    $("btnCancel").onclick = cancelRun;
+    document.querySelectorAll("#cFrame button").forEach((b) => { b.onclick = () => { S.relative = b.dataset.frame === "rel"; renderAll(); }; });
+    $("cShowAll").onchange = (e) => { S.showAll = e.target.checked; renderHoleList(); update(); };
+    $("cLabels").onchange = (e) => { S.labels = e.target.checked; update(); };
+    document.querySelectorAll("#cView button[data-view]").forEach((b) => {
+      b.onclick = () => {
+        S.view = b.dataset.view;
+        if (S.view === "transparent" && S.ter.opacity > 60) S.ter.opacity = 45;
+        if (S.view === "real") S.ter.opacity = 100;
+        if (S.view !== "holes") S.ter.on = true;
+        $("tOpacity").value = S.ter.opacity; $("tOn").checked = S.ter.on;
+        if (S.view !== "holes" && S.relative) S.relative = false; // terrain is absolute: leave the relative preview
+        if (S.mode === "section" && S.view === "top") S.mode = "points";
+        renderAll();
+      };
+    });
+    $("tReset").onclick = () => { if (S.plotKind === "3d") Plotly.relayout("viewport", { "scene.camera": camera(S.view === "top" ? "top" : "iso") }); };
+    $("tOn").onchange = (e) => { S.ter.on = e.target.checked; if (!S.ter.on && S.view !== "holes") S.view = "holes"; else if (S.ter.on && S.view === "holes") S.view = "real"; renderAll(); };
+    $("tOrtho").onchange = (e) => { S.ter.ortho = e.target.checked; update(); };
+    $("tHs").onchange = (e) => { S.ter.hs = e.target.checked; update(); };
+    $("tOpacity").oninput = (e) => { S.ter.opacity = +e.target.value; update(); };
+    $("tRes").onchange = (e) => { S.ter.res = +e.target.value; update(); };
+    $("tCutAxis").onchange = (e) => { S.ter.cutAxis = e.target.value; update(); };
+    $("tCut").oninput = (e) => { S.ter.cut = +e.target.value; update(); };
     for (const [id, key] of [["sValid", "valid"], ["sLod", "lod"], ["sQc", "qc"], ["sExcl", "excl"]])
       $(id).onchange = (e) => { S.show[key] = e.target.checked; update(); };
-    $("cRel").onchange = (e) => { S.relative = e.target.checked; update(); };
     document.querySelectorAll("#cModes button").forEach((b) => { b.onclick = () => { S.mode = b.dataset.mode; renderAll(); }; });
     document.querySelectorAll("#btabs button").forEach((b) => { b.onclick = () => { S.tab = b.dataset.tab; renderBottom(); }; });
     document.querySelectorAll(".toolbar [data-cam]").forEach((b) => {
       b.onclick = () => {
         if (S.plotKind !== "3d") return;
-        const cam = CAMERAS[b.dataset.cam === "reset" ? "iso" : b.dataset.cam];
+        const cam = camera(b.dataset.cam === "reset" ? "iso" : b.dataset.cam);
         if (b.dataset.cam === "reset") Plotly.relayout("viewport", { "scene.camera": cam, "scene.xaxis.autorange": true, "scene.yaxis.autorange": true, "scene.zaxis.autorange": true });
         else Plotly.relayout("viewport", { "scene.camera": cam });
       };

@@ -602,3 +602,40 @@ def test_unsafe_configuration_refused(env, exc):
 def test_default_mode_is_oauth_and_needs_configuration():
     with pytest.raises(ConfigError):
         make_server("127.0.0.1", 0, {}, connector_factory=Router())
+
+
+# ------------------------------------------------------------------ v4: audit, discovery, terrain, cancel
+def test_audit_discovery_and_terrain_endpoints(demo):
+    _, base = demo
+    b = Browser(base)
+    assert b.post("/api/process", {"source_url": syn.ALPHA_URL})[0] == 200
+    code, a = b.json("/api/audit")
+    assert code == 200 and a["summary"]["holes_discovered"] == len(a["holes"]) == 8
+    assert {h["Hole_ID"] for h in a["holes"] if h["Exclusion_Reason"]} == {"FXDH2604", "FXDH2701", "FXHD2605"}
+    code, d = b.json("/api/discovery")
+    assert code == 200 and [s["key"] for s in d["steps"]][:2] == ["project", "listing"]
+    code, t = b.json("/api/terrain_report")
+    assert code == 200 and t["status"] == "NO_TERRAIN" and t["rasters"] == []
+    code, body = b.json("/api/terrain")
+    assert code == 404 and body["error_code"] == "NO_TERRAIN"  # nothing is invented when no raster exists
+    code, s = b.json("/api/session")
+    assert s["model"]["summary"]["terrain_status"] == "NO_TERRAIN"
+
+
+def test_cancel_running_job_keeps_nothing(start):
+    slow = SlowConnector(syn.ALPHA_FOLDER_ID, syn.ALPHA_NAME, syn.alpha_files())
+    _, base = start(DEMO, connector_factory=lambda s: slow)
+    a = Browser(base)
+    a.json("/api/session")
+    assert a.post("/api/cancel")[1] == {"ok": True, "running": False}
+    out = {}
+    th = threading.Thread(target=lambda: out.update(r=a.post("/api/process", {"source_url": syn.ALPHA_URL})))
+    th.start()
+    assert slow.entered.wait(10)
+    code, r = a.post("/api/cancel")
+    assert code == 200 and r["running"] is True
+    slow.gate.set()
+    th.join(30)
+    code, r = out["r"]
+    assert code == 409 and r["error_code"] == "CANCELLED"
+    assert a.json("/api/session")[1]["model"] is None

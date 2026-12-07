@@ -1,12 +1,14 @@
 # NGM | Geological 3D Dashboard
 
-One dashboard + any authorised Google Drive link → a live interactive 3D model of drillholes and
-pXRF measurements — with **zero persistent geological data storage**.
+One dashboard + one authorised **master project** Google Drive link → a live interactive 3D
+model of drillholes, pXRF measurements and the real terrain (DEM + orthophoto) — with **zero
+persistent geological data storage**.
 
-A geologist signs in with Google, pastes a Drive folder link and presses **Generate 3D Model**.
-The service reads the folder live (read-only), discovers collar, survey and pXRF files on its own,
-runs QA/QC and the trajectory calculation in memory, and shows the model in the same standard
-template for every project. Nothing is archived, versioned, cached or committed: Google Drive
+A geologist signs in with Google, pastes the master project folder link and presses **Generate 3D
+Model**. The service lists the whole project tree live (read-only, metadata first), discovers
+collar, survey, pXRF, DEM/DSM and orthophoto files on its own, runs QA/QC and the trajectory
+calculation in memory, drapes the orthophoto on the DEM around the drillholes, and shows the
+model in the same standard template for every project. Nothing is archived, versioned, cached or committed: Google Drive
 stays the single source of truth; this repository holds source code only.
 
 ## Guarantees / Баталгаа
@@ -16,21 +18,30 @@ stays the single source of truth; this repository holds source code only.
 - **Read-only Drive access** with the user's own Google account (or an approved read-only
   service account behind IAP). A link alone grants no access; folders are never made public.
 - **Never guesses.** Unknown columns, units, XY order or dip convention → schema-mapping dialog;
-  LOD is never 0; missing elevation is never filled; holes without survey are `STRAIGHT_ASSUMED`.
+  LOD is never 0; holes without survey are `STRAIGHT_ASSUMED`. A missing collar elevation is
+  taken from a DEM only when the CRS is confirmed, the collar is inside valid DEM coverage and the
+  DEM agrees with the measured collars (marked `DEM_DERIVED`); measured elevations are never
+  replaced. No terrain is drawn without a real DEM — never synthetic relief.
+- **No hole is dropped silently.** Every discovered hole is listed in the *Data Completeness*
+  tab with what was found for it and why it is (not) drawn in absolute 3D.
 - **pXRF ≠ assay.** Results are labelled as field screening, not laboratory assays or resources.
 - **Real data only in the cloud**: real-data modes refuse to run on a local computer.
 
 ## How it works
 ```
-Drive link ─▶ validate ─▶ verify access ─▶ discover files (XLSX/XLS/CSV/Google Sheets/ZIP, recursive)
-  ─▶ read tables ─▶ normalise (collar, survey, pXRF, units, LOD, QC, duplicates) ─▶ QA/QC + XYZ
-  ─▶ model (template NGM-3D-v1) ─▶ this user's session ─▶ browser
+Master link ─▶ validate ─▶ verify access ─▶ list the project tree (batched, paginated, shortcuts,
+  budget/admin folders and photos skipped) ─▶ read tables (XLSX/XLS/CSV/Google Sheets/ZIP)
+  ─▶ normalise (collar, survey, pXRF, units, LOD, QC, duplicates) ─▶ CRS ─▶ terrain (windowed
+  ranged reads of GeoTIFF/COG DEM + orthophoto, clipped to the drillhole areas) ─▶ QA/QC + XYZ
+  ─▶ drillhole audit ─▶ model (template NGM-3D-v1) ─▶ this user's session ─▶ browser
 ```
 Layout: top bar (URL + Generate, sign-in), actions (Load New Link · Refresh Current Data · Clear
 Session), left filters (area, drillhole, element, instrument, method, depth, concentration,
-linear/log, anomaly threshold, QA/QC status), 3D viewport (rotate, zoom, pan, reset, top, side,
-iso), bottom tabs (Statistics, Depth Profile, QA/QC Report, Source Data Summary, Correlation,
-Plan View). Mongolian and English UI.
+linear/log, anomaly threshold, QA/QC status, absolute/relative mode, show all discovered holes,
+terrain: realistic / transparent / drillholes only / cutaway / top view, ortho, hillshade, opacity,
+resolution, vertical exaggeration 1/2/3/5×), 3D viewport, bottom tabs (Statistics, Depth Profile,
+QA/QC Report, Source Data Summary, Correlation, Plan View, Discovery & Processing, Data
+Completeness). Mongolian and English UI.
 
 ## Quick start (local, synthetic demo data only)
 ```bash
@@ -61,7 +72,9 @@ python -m ngm3d.cli check-repo       # fail on data files (spreadsheets, CSV, mo
 python -m pytest -q
 ```
 Unit, acceptance (A initial dataset, B different dataset same template, C refresh reads current
-data), service (sessions, isolation, clear, expiry, CSRF, headers, OAuth and IAP with mocked
+data), drillhole audit and terrain (synthetic test rasters generated in memory: DEM + ortho,
+vertical offset, ortho only, FeOx/index/magnetics never elevation, reprojection, unknown CRS,
+no overlap, ECW, read budget, striped rasters, overrides, mosaics), master-tree listing, service (sessions, isolation, clear, expiry, CSRF, headers, OAuth and IAP with mocked
 Google), security and no-persistence tests run on **synthetic** in-memory fixtures.
 `tests/test_real_drive.py` reads real Drive folders and runs only in the cloud with credentials
 (workflow *Real-data integration test*); otherwise it is skipped, never reported as passed.
@@ -69,7 +82,8 @@ Google), security and no-persistence tests run on **synthetic** in-memory fixtur
 ## Repository layout
 ```
 src/ngm3d/            engine.py, connectors/, discovery/, parsers/, normalization/, validation/,
-                      trajectory/, visualization/, dashboard/ (server, sessions, auth, static page)
+                      terrain/ (classify, Drive ranged raster I/O, build), trajectory/,
+                      visualization/, dashboard/ (server, sessions, auth, static page)
 config/               aliases (EN/MN), instrument profiles, QA/QC rules, visualization, system
 tests/                synthetic fixtures + tests;  test_real_drive.py (cloud only)
 docs/                 architecture, data model, operations, hosting, Google auth, security, report

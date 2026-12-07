@@ -10,9 +10,11 @@ Routes
   GET  /                      dashboard page          GET  /api/session    who am I, what is loaded
   GET  /static/*, /vendor/*   code (no data)          GET  /api/progress   stage of the running job
   GET  /healthz               liveness                GET  /api/model      3D model payload (gzip JSON)
-  GET  /auth/login            Google sign-in          GET  /api/model_config | qaqc | manifest | schema | report
+  GET  /auth/login            Google sign-in          GET  /api/model_config | qaqc | manifest | schema | report | audit | discovery
+  GET  /api/terrain           terrain patches (gzip JSON, 404 when none) | /api/terrain_report
   GET  /auth/callback         OAuth redirect target   POST /api/process    {source_url, holes?, project_name?, mapping?}
   POST /api/refresh           re-read current link    POST /api/clear      drop the loaded dataset
+  POST /api/cancel            stop the running job (nothing is stored)
   POST /api/logout            sign out (token revoked, session destroyed)
 """
 
@@ -60,8 +62,10 @@ NO_STORE = "no-store, max-age=0"
 ERROR_HTTP = {"INVALID_URL": 400, "NOT_A_FOLDER": 400, "NOT_SIGNED_IN": 401, "AUTH_EXPIRED": 401,
               "ACCESS_DENIED": 403, "NOT_FOUND": 403, "NO_CREDENTIALS": 503, "BAD_CREDENTIALS": 503,
               "SCOPE_NOT_READONLY": 503, "EMPTY_SOURCE": 422, "NEEDS_MAPPING": 422, "NO_MODEL": 422,
-              "NO_HOLES_MATCH_FILTER": 422, "TOO_MANY_FILES": 422, "FILE_TOO_LARGE": 422, "DRIVE_ERROR": 502, "DRIVE_API_DISABLED": 503,
-              "INTERNAL_ERROR": 500}
+              "NO_HOLES_MATCH_FILTER": 422, "TOO_MANY_FILES": 422, "FILE_TOO_LARGE": 422, "DRIVE_ERROR": 502,
+              "DRIVE_API_DISABLED": 503, "CANCELLED": 409, "INTERNAL_ERROR": 500}
+AUDIT_KEYS = ("holes_discovered", "holes_absolute_3d", "holes_relative_only", "holes_excluded", "holes_filtered_out",
+              "holes_by_exclusion_reason", "collars_dem_derived", "collars_measured_elevation")
 _HOLE_TOKEN = re.compile(r"^[A-Za-z0-9*?_.\-]{1,40}$")
 
 
@@ -319,6 +323,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, m.manifest)
         if name == "report":
             return self._send(200, m.report_md.encode(), "text/markdown; charset=utf-8")
+        if name == "audit":
+            return self._json(200, {"summary": {k: m.summary.get(k) for k in AUDIT_KEYS}, "holes": m.audit})
+        if name == "discovery":
+            return self._json(200, m.discovery)
+        if name == "terrain_report":
+            return self._json(200, m.terrain_report)
+        if name == "terrain":
+            if not m.terrain_gz:
+                return self._json(404, {"error": "No terrain was built for this dataset.", "error_code": "NO_TERRAIN",
+                                        "terrain_status": m.terrain_report.get("status")})
+            return self._send(200, m.terrain_gz, "application/gzip")
         return self._json(404, {"error": "not found"})
 
     def _session_info(self, s: Session | None) -> dict[str, Any]:
@@ -430,6 +445,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(409, {"ok": False, "error_code": "NOTHING_LOADED",
                                             "message": "No dataset is loaded; generate a model first."})
                 return self._run_job(s, dict(s.request), refresh=True)
+            if path == "/api/cancel":
+                running = s.busy.locked()
+                s.cancel_requested = running
+                log.info("cancel requested running=%s", running)
+                return self._json(200, {"ok": True, "running": running})
             if path == "/api/clear":
                 s.clear_data()
                 log.info("session cleared")
@@ -475,6 +495,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(429, {"ok": False, "error_code": "SERVER_BUSY",
                                         "message": "The server is processing other datasets. Retry in a minute."})
             gen = s.generation
+            s.cancel_requested = False
             started = time.time()
             s.progress = {"running": True, "stage": STAGES[0], "detail": None, "stages": list(STAGES),
                           "started": started}
@@ -484,7 +505,8 @@ class Handler(BaseHTTPRequestHandler):
                     s.progress = {"running": True, "stage": stage, "detail": detail, "stages": list(STAGES),
                                   "started": started}
             try:
-                result = process(connector, ProcessRequest(**req), progress)
+                result = process(connector, ProcessRequest(**req), progress,
+                                 cancelled=lambda: s.cancel_requested or s.generation != gen)
             finally:
                 app.jobs.release()
             log.info("process status=%s code=%s seconds=%.1f", result.status, result.error_code,
@@ -504,6 +526,8 @@ class Handler(BaseHTTPRequestHandler):
             elif result.status in ("NEEDS_MAPPING", "NO_MODEL"):
                 failure_extra = {"schema": result.schema, "report": result.report_md,
                                  "discovery": result.manifest.get("discovery", []),
+                                 "discovery_steps": result.discovery, "audit": result.audit,
+                                 "terrain_report": result.terrain_report,
                                  "candidate": {"source": {k: result.source.get(k) for k in ("name", "url", "id")},
                                                "summary": result.summary, "request": {k: req.get(k) for k in (
                                                    "source_url", "holes", "project_name", "mapping")}}}

@@ -41,7 +41,10 @@ def render_report(meta: dict[str, Any], built: dict[str, Any], summary: dict[str
       "**not verified mineral resources**.\n")
 
     w("## 1. Summary / Хураангуй\n")
-    keys = ["source_files", "holes_collar", "holes_with_pxrf", "holes_in_3d", "readings_total", "readings_valid",
+    keys = ["folders_listed", "folders_skipped", "source_files", "holes_discovered", "holes_absolute_3d",
+            "holes_relative_only", "holes_excluded", "holes_filtered_out", "collars_measured_elevation",
+            "collars_dem_derived", "terrain_status", "holes_collar", "holes_with_pxrf", "holes_in_3d",
+            "readings_total", "readings_valid",
             "readings_relative_only", "readings_qc", "readings_excluded", "export_duplicates_removed",
             "repeat_readings", "pxrf_values", "values_valid", "values_below_lod", "values_unit_unknown",
             "survey_holes"]
@@ -96,7 +99,47 @@ def render_report(meta: dict[str, Any], built: dict[str, Any], summary: dict[str
                 "Coordinate_Mode", "In_3D_Model", "Issues"]
         w(_md_table(comp[cols], 1000))
 
-    w("## 6. Issues / Анхааруулга\n")
+    w("## 6. Drillhole inclusion audit / Цооног оруулсан эсэхийн шалгалт\n")
+    w(f"- Discovered: **{summary.get('holes_discovered', 0)}** · absolute 3D: **{summary.get('holes_absolute_3d', 0)}**"
+      f" · relative preview only: **{summary.get('holes_relative_only', 0)}** · not drawn: "
+      f"**{summary.get('holes_excluded', 0)}** (of which filtered out: {summary.get('holes_filtered_out', 0)})  ")
+    w(f"- Holes by exclusion reason: {summary.get('holes_by_exclusion_reason') or 'none'}  ")
+    w(f"- Collar elevations: {summary.get('collars_measured_elevation', 0)} measured (SURVEY_MEASURED), "
+      f"{summary.get('collars_dem_derived', 0)} from the DEM (DEM_DERIVED)\n")
+    w("A hole is discovered when a collar (actual or planned), pXRF, survey, geology/geotech or assay table, or a "
+      "file/folder name of the source names it. Relative preview = no collar elevation: drawn only in the "
+      "relative view (Z = depth below collar); no elevation is invented.\n")
+    audit = built.get("audit")
+    if audit is not None and len(audit):
+        cols = ["Hole_ID", "Area", "Hole_Status", "Discovered_From", "pXRF_File_Found", "Collar_Easting_Found",
+                "Collar_Northing_Found", "Collar_Elevation_Found", "Azimuth_Found", "Dip_Found", "EOH_Found",
+                "Downhole_Survey_Found", "Included_Absolute_3D", "Relative_Preview_Only", "Elevation_Source",
+                "Measured_Elevation", "DEM_Elevation", "DEM_Discrepancy_m", "Exclusion_Reason", "Notes",
+                "Possible_Typo_Of"]
+        w(_md_table(audit[cols], 2000))
+
+    w("## 7. Terrain / Газрын гадарга\n")
+    tr = built.get("terrain")
+    if tr is not None:
+        cc = tr.collar_crs or {}
+        w(f"- Status: **{tr.status}** — {tr.message}  ")
+        w(f"- Collar CRS: {cc.get('status')} {('EPSG:' + str(cc['epsg'])) if cc.get('epsg') else ''}  ")
+        w(f"- Read from Drive: {round(tr.bytes_read / 1048576, 1)} MB in {tr.requests} ranged requests\n")
+        if tr.rasters:
+            w(_md_table(pd.DataFrame([{k: r.get(k) for k in ("path", "name", "size_mb", "content", "role", "status",
+                                                              "crs", "alignment", "collars_valid", "used_for",
+                                                              "note")} for r in tr.rasters])))
+        if tr.vertical:
+            w("Vertical check of each DEM against measured collars:\n")
+            w(_md_table(pd.DataFrame(tr.vertical)))
+        if tr.other_files:
+            w(_md_table(pd.DataFrame(tr.other_files)[["path", "name", "kind", "status", "note"]]))
+        for h in tr.hints:
+            w(f"- {h}  ")
+        w("\nNo terrain is generated where data is missing: an orthophoto without a DEM is a labelled flat "
+          "preview; a raster without a CRS, or collars without a confirmed CRS, are not overlaid.\n")
+
+    w("## 8. Issues / Анхааруулга\n")
     issues = built["issues"]
     if issues:
         df = pd.DataFrame([i.as_dict() for i in issues])
@@ -110,7 +153,7 @@ def render_report(meta: dict[str, Any], built: dict[str, Any], summary: dict[str
     else:
         w("_none_\n")
 
-    w("## 7. Notes / Тэмдэглэл\n")
+    w("## 9. Notes / Тэмдэглэл\n")
     w("- pXRF anomaly thresholds in the viewer are statistical (percentiles of valid readings), "
       "**not economic cut-off grades**.\n- No resource estimation or block model is produced.\n"
       "- Unknown/below-LOD values are never replaced with 0; incompatible units are never mixed.\n"

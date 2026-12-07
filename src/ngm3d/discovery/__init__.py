@@ -58,6 +58,7 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
     cfg = config.system()["discovery"]
     tabular = set(cfg.get("tabular_extensions", [])) | {".gsheet"}
     archives = set(cfg.get("archive_extensions", []))
+    max_bytes = int(config.system().get("google_drive", {}).get("max_file_mb", 250)) * 1024 * 1024
     result = DiscoveryResult()
 
     queue: list[tuple[SourceFile, bytes | None]] = [(f, None) for f in files]
@@ -79,6 +80,9 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
             continue
         if ext not in tabular and ext not in archives:
             report["status"] = "SKIPPED_NON_TABULAR"
+            continue
+        if data is None and sf.size and sf.size > max_bytes:  # e.g. a zipped photo archive in a master project
+            report["status"] = "SKIPPED_TOO_LARGE"
             continue
         try:
             if data is None:

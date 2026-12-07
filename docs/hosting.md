@@ -81,6 +81,24 @@ Render sets `RENDER=true` (the approved-cloud marker) and `RENDER_EXTERNAL_URL` 
 A misconfiguration stops the service at start-up with a clear message in the Render log (for
 example a missing allowlist).
 
+### Terrain (DEM / orthophoto) on Render
+- GDAL comes with the `rasterio` wheel in the image (no system packages). That GDAL build reads
+  GeoTIFF/COG, IMG (HFA), ASCII grids and most open formats; it does **not** include the
+  proprietary ECW and MrSID decoders. ECW files are listed as `DRIVER_UNAVAILABLE` with a request
+  for a GeoTIFF/COG export, e.g. `gdal_translate -of COG -co COMPRESS=DEFLATE -co OVERVIEWS=AUTO
+  in.ecw out.tif` (run by the data owner with a licensed/ECW-enabled GDAL, result put in Drive).
+- Rasters are read with ranged Drive requests, only the window around the drillholes and at the
+  overview level matching the grid cell. Per run: `terrain.max_read_mb` (350 MB transferred),
+  `terrain.max_seconds` (240 s), `cache_mb` (48 MB in memory), GDAL block cache 64 MB.
+- Measured locally on synthetic stress rasters (a tiled 7000 × 7000 float32 DSM and a
+  14 000 × 14 000 RGB orthophoto, no overviews): 24.5 MB read, < 1 s, about +100 MB peak memory
+  above the idle process. That fits the free plan's 512 MB together with a medium workbook; Render
+  reports `peak_rss_mb` for each real run in the *Discovery & Processing* tab.
+- A large **untiled** (striped) GeoTIFF without overviews must be read in full-width strips; when
+  the window would exceed the budget the raster is reported `WINDOW_TOO_LARGE` before it is read.
+  Fix: a COG (tiled, with overviews) — not a bigger plan.
+- Free instances sleep after ~15 min idle; the first request after that takes ~1 min.
+
 ## Cloud Run settings (why each one)
 
 | Setting | Value | Reason |

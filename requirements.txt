@@ -9,3 +9,4 @@ google-api-python-client>=2.100
 google-auth>=2.25
 requests>=2.31
 cryptography>=42
+rasterio>=1.4          # GeoTIFF/COG DEM and orthophoto reads (wheels bundle GDAL; ECW/MrSID not included)

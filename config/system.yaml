@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 3.0.0
+engine_version: 4.0.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -68,3 +68,66 @@ discovery:
   csv_encodings: ["utf-8-sig", "utf-16", "cp1251", "latin-1"]
   dem_keywords: ["dem", "dtm", "dsm", "topo", "lidar", "elevation model"]
   dem_extensions: [".tif", ".tiff", ".asc", ".grd", ".xyz"]
+  # A master project link covers the whole project tree. Folders whose name contains one of
+  # these words are not entered (budget, finance, contracts, HR...): never geological data.
+  skip_folder_keywords: ["budget", "төсөв", "finance", "financial", "санхүү", "accounting", "нягтлан",
+                         "invoice", "нэхэмжлэх", "contract", "contracts", "гэрээ", "procurement",
+                         "худалдан авалт", "tender", "тендер", "payroll", "цалин", "human resources",
+                         "хүний нөөц", "legal", "хууль эрх зүй", "marketing", "commercial"]
+  # Files kept by the listing (metadata only; content is read only when used). Photos, video,
+  # audio, office documents and PDFs are listed by count only.
+  keep_extensions: [".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".xls", ".zip", ".asc",
+                    ".tif", ".tiff", ".img", ".ecw", ".jp2", ".sid", ".vrt",
+                    ".ovr", ".tfw", ".tifw", ".tiffw", ".prj", ".ige", ".rrd", ".rde", ".msk", ".wld", ".eww",
+                    ".ers", ".xml", ".kml", ".kmz", ".geojson", ".gpkg", ".shp", ".las", ".laz"]
+
+terrain:
+  # Real terrain only: DEM/DTM/DSM geometry and RGB orthophoto texture read from the source.
+  # Nothing is generated when a layer is missing; nothing is written to disk.
+  enabled: true
+  raster_extensions: [".tif", ".tiff", ".img", ".ecw", ".jp2", ".sid", ".asc", ".vrt"]
+  sidecar_suffixes: [".ovr", ".aux.xml", ".tfw", ".tifw", ".tiffw", ".prj", ".ige", ".rrd", ".rde", ".msk",
+                     ".wld", ".eww", ".ers", ".xml"]
+  vector_extensions: [".kml", ".kmz", ".geojson", ".gpkg", ".shp"]
+  pointcloud_extensions: [".las", ".laz"]
+  # Formats whose GDAL driver is proprietary and absent from the open-source build used here.
+  unsupported_formats: {".ecw": "ECW (ERDAS ECW/JP2 SDK, proprietary)", ".sid": "MrSID (LizardTech SDK, proprietary)"}
+  # Name/folder words: a hint only - every raster's content is checked (bands, data type, values).
+  role_keywords:
+    hillshade: ["hillshade", "hill shade", "hs", "shaded relief", "shade", "relief"]
+    dsm: ["dsm", "digital surface", "surface model"]
+    dem: ["dem", "dtm", "digital elevation", "digital terrain", "elevation", "elev", "srtm", "topo", "terrain",
+          "height", "heights", "bare earth"]
+    ortho: ["ortho", "orthomosaic", "orthophoto", "orthoimage", "orthophotomap", "dom", "mosaic", "rgb",
+            "true color", "truecolor"]
+  folder_role_keywords:
+    dem: ["dem", "dtm", "lidar", "elevation", "topography"]
+    dsm: ["dsm"]
+    ortho: ["ortho", "orthomosaic", "orthophoto", "photogrammetry", "rgb"]
+  # Derived/thematic products (spectral indices, geophysics, classifications) are never terrain.
+  derived_keywords: ["feox", "fe ox", "ferric", "ferrous", "iron oxide", "anomaly", "anom", "anomclass", "class",
+                     "classified", "classification", "fraction", "cellmean", "ndvi", "ndwi", "savi", "index",
+                     "ratio", "slope", "aspect", "curvature", "debanded", "rtp", "tmi", "mag", "magnetic",
+                     "magnetics", "gravity", "analytic", "aster", "sentinel", "landsat", "pca", "mnf", "clay",
+                     "alunite", "sericite", "kaolinite", "gossan", "alteration", "lineament", "density",
+                     "kriging", "idw", "ppm", "contour", "geochem", "radiometric", "thorium", "uranium",
+                     "potassium"]
+  max_rasters_inspected: 16      # headers read per run (a few small range requests each)
+  max_read_mb: 350               # Drive bytes read for terrain per run, all rasters together
+  max_seconds: 240
+  cache_mb: 48                   # in-memory range cache (released after the run)
+  chunk_kb: 512
+  readahead_chunks: 4             # sequential reads fetch up to chunk x readahead per request
+  grid_max_cells: 320            # longest side of one terrain patch grid (vertices)
+  margin_m: 250                  # around the collars of a patch
+  min_patch_size_m: 600
+  cluster_distance_m: 3000       # collars closer than this share one terrain patch
+  max_patches: 6
+  max_tiles_per_layer: 4         # virtual mosaic: tiles combined in memory per patch and layer
+  max_asc_mb: 50
+  sample_mb: 8                    # content-classification sample per raster (untiled rasters: fewer rows)
+  # DEM-derived collar elevation (Elevation_Source = DEM_DERIVED) is allowed only when the DEM
+  # agrees with measured collars it covers (vertical datum/units verified empirically), or both
+  # vertical datums are stated and equal.
+  collar_dz_tolerance_m: 5
+  min_reference_collars: 2

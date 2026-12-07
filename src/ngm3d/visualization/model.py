@@ -57,9 +57,17 @@ def build_payload(tables: dict[str, pd.DataFrame], meta: dict[str, Any]) -> dict
     traces = tables["traces"]
     stats = tables["pxrf_statistics"]
     comp = tables["completeness"]
+    audit = tables.get("audit")
+    if audit is None:
+        audit = pd.DataFrame(columns=["Hole_ID", "Included_Absolute_3D", "Relative_Preview_Only", "Exclusion_Reason"])
+    incl = {h: ("abs" if a else "rel" if r else "none") for h, a, r in
+            zip(audit["Hole_ID"], audit["Included_Absolute_3D"], audit["Relative_Preview_Only"])}
+    why = dict(zip(audit["Hole_ID"], audit["Exclusion_Reason"]))
 
     located = coords[coords["Easting"].notna() & coords["Northing"].notna()].reset_index(drop=True)
-    holes_df = comp.merge(collars[["Hole_ID", "Easting", "Northing", "Elevation", "Azimuth", "Dip", "Total_Depth"]],
+    ccols = [c for c in ["Hole_ID", "Easting", "Northing", "Elevation", "Azimuth", "Dip", "Total_Depth", "Elevation_Source"]
+             if c in collars.columns]
+    holes_df = comp.merge(collars[ccols],
                           on="Hole_ID", how="left", suffixes=("", "_c"))
     hole_ids = holes_df["Hole_ID"].tolist()
     hidx = {h: i for i, h in enumerate(hole_ids)}
@@ -78,7 +86,9 @@ def build_payload(tables: dict[str, pd.DataFrame], meta: dict[str, Any]) -> dict
                       "az": _num(h["Azimuth"], 2), "dip": _num(h["Dip"], 2), "eoh": _num(h["Total_Depth"], 2),
                       "method": h["Trajectory_Method"], "mode": h["Coordinate_Mode"],
                       "stations": int(h["Survey_Stations"]), "n_readings": int(h["pXRF_Readings"]),
-                      "n_valid": int(h["Valid_Readings"]), "issues": _txt(h["Issues"]) or ""})
+                      "n_valid": int(h["Valid_Readings"]), "issues": _txt(h["Issues"]) or "",
+                      "incl": incl.get(h["Hole_ID"], "none"), "why": _txt(why.get(h["Hole_ID"])) or "",
+                      "zsrc": (_txt(h.get("Elevation_Source")) or "") if pd.notna(h.get("Elevation")) else ""})
 
     tr = traces.sort_values(["Hole_ID", "Depth_m"]) if len(traces) else traces
     trace_block = {
@@ -154,7 +164,13 @@ def build_payload(tables: dict[str, pd.DataFrame], meta: dict[str, Any]) -> dict
         "lod": lod_block,
         "stats": stats_records,
         "completeness": json.loads(comp.to_json(orient="records")) if len(comp) else [],
+        "audit": audit_records(audit),
     }
+
+
+def audit_records(audit: pd.DataFrame | None) -> list[dict[str, Any]]:
+    """The drillhole inclusion audit as JSON records (NaN -> null)."""
+    return json.loads(audit.to_json(orient="records")) if audit is not None and len(audit) else []
 
 
 def model_config(payload: dict[str, Any], payload_sha256: str) -> dict[str, Any]:

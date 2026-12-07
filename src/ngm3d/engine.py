@@ -33,18 +33,22 @@ from .normalization import (Overrides, detect_crs, normalize_collars, normalize_
 from .normalization.areas import areas_from_paths, assign_areas, clean_folder_name
 from .normalization.overrides import TABLE_KINDS
 from .parsers.sample_id import _GENERIC_HOLE_RE, SampleIdParser, canon_hole_id
+from .terrain import TerrainResult, build_terrain
+from .terrain.classify import OVERRIDE_ROLES, descend_folder, keep_file
+from .terrain.drive_io import ReadLimit
 from .trajectory import build_trajectories, detect_dip_convention, locate, trace_polylines
 from .util import fingerprint, scrub_secrets, utcnow
+from .validation.audit import audit_summary, hole_audit, holes_in_paths
 from .validation.completeness import completeness
 from .validation.qaqc import apply_qaqc
 from .validation.report import render_report
-from .visualization.model import build_payload, encode_payload
+from .visualization.model import audit_records, build_payload, encode_payload
 from .visualization.model import model_config as build_model_config
 from .visualization.stats import element_statistics
 
 log = logging.getLogger(__name__)
 
-STAGES = ("validate_url", "verify_access", "discover_files", "read_tables", "normalise", "qaqc_xyz",
+STAGES = ("validate_url", "verify_access", "discover_files", "read_tables", "normalise", "terrain", "qaqc_xyz",
           "build_model")
 ProgressFn = Callable[[str, "str | None"], None]
 STATUSES = ("MODEL_READY", "NEEDS_MAPPING", "NO_MODEL", "FAILED")
@@ -59,7 +63,9 @@ _READING_COLS = ["Reading_UID", "Hole_ID", "Sample_ID", "Measurement_ID", "Depth
                  "QC_Flag", "Repeat_Flag", "Source_File_ID", "Source_File_Name", "Source_Sheet", "Source_Row",
                  "Trajectory_Method", "Validation_Status", "Exclusion_Reason", "Coordinate_Mode", "Depth_From",
                  "Depth_To", "Depth_Source", "Measurement_Time", "Hole_Status", "Hole_Candidate"]
-COUNT_KEYS = ("source_files", "holes_collar", "holes_with_pxrf", "holes_in_3d", "readings_total", "readings_valid",
+COUNT_KEYS = ("source_files", "holes_collar", "holes_with_pxrf", "holes_in_3d", "holes_discovered",
+              "holes_absolute_3d", "holes_relative_only", "holes_excluded", "holes_filtered_out",
+              "holes_by_exclusion_reason", "readings_total", "readings_valid",
               "readings_relative_only", "readings_qc", "readings_excluded", "export_duplicates_removed",
               "repeat_readings", "pxrf_values", "values_valid", "values_below_lod", "values_unit_unknown",
               "survey_holes")
@@ -123,6 +129,11 @@ class ModelResult:
     payload_gz: bytes | None = None
     model_config: dict[str, Any] | None = None
     report_md: str = ""
+    audit: list[dict[str, Any]] = field(default_factory=list)  # drillhole inclusion audit (kept after release)
+    geo_context: dict[str, Any] = field(default_factory=dict)  # collar CRS + positions
+    terrain_report: dict[str, Any] = field(default_factory=dict)  # terrain source report (no grids)
+    terrain_gz: bytes | None = None  # terrain patches for the viewer (gzip JSON), kept after release
+    discovery: dict[str, Any] = field(default_factory=dict)  # listing statistics and discovery checklist
     timings: dict[str, float] = field(default_factory=dict)
     base_tables: dict[str, pd.DataFrame] = field(default_factory=dict, repr=False)
 
@@ -181,12 +192,17 @@ def _meaningful_name(name: str) -> str | None:
 class _Progress:
     """Forwards stage changes to the caller and records per-stage timings."""
 
-    def __init__(self, fn: ProgressFn | None, timings: dict[str, float]):
+    def __init__(self, fn: ProgressFn | None, timings: dict[str, float],
+                 cancelled: Callable[[], bool] | None = None):
         self.fn, self.timings = fn, timings
+        self.cancelled = cancelled or (lambda: False)
         self.stage: str | None = None
         self.t0 = time.perf_counter()
 
     def __call__(self, stage: str, detail: str | None = None) -> None:
+        if self.cancelled():
+            raise ProcessingError("CANCELLED", "Processing was cancelled. Nothing was stored; the previous model "
+                                               "(if any) is unchanged.")
         if stage != self.stage:
             self.close()
             self.stage, self.t0 = stage, time.perf_counter()
@@ -212,15 +228,20 @@ def _failure_location(exc: BaseException) -> str:
 
 
 # ----------------------------------------------------------------------------- entry point
-def process(connector: SourceConnector, req: ProcessRequest, progress: ProgressFn | None = None) -> ModelResult:
+def process(connector: SourceConnector, req: ProcessRequest, progress: ProgressFn | None = None,
+            cancelled: Callable[[], bool] | None = None) -> ModelResult:
     """Run the whole live pipeline. Never raises for data or access problems: the outcome is
-    in ModelResult.status / error_code / message (messages contain no credentials)."""
+    in ModelResult.status / error_code / message (messages contain no credentials).
+    `cancelled()` returning True stops the run at the next step (status FAILED, CANCELLED)."""
     timings: dict[str, float] = {}
-    step = _Progress(progress, timings)
+    step = _Progress(progress, timings, cancelled)
     try:
         result = _process(connector, req, step)
     except (SourceAccessError, ProcessingError) as exc:
         result = ModelResult("FAILED", scrub_secrets(exc.message), exc.code)
+    except ReadLimit:  # raised only for a cancellation during terrain reads
+        result = ModelResult("FAILED", "Processing was cancelled. Nothing was stored; the previous model "
+                                       "(if any) is unchanged.", "CANCELLED")
     except Exception as exc:  # unexpected: class + code location only (messages may quote cell values)
         log.error("Processing failed: %s at %s", type(exc).__name__, _failure_location(exc))
         result = ModelResult("FAILED", f"Internal processing error ({type(exc).__name__}). Nothing was stored; "
@@ -245,11 +266,13 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
     filt = _hole_filter(req.holes)
 
     step("discover_files")
-    files = connector.list_files(root)
+    listing: dict[str, Any] = {}
+    files = connector.list_tree(root, keep_file, descend_folder, listing,
+                                progress=lambda nf, nk: step("discover_files", f"{nf} folders · {nk} files"))
     manifest_files = [f.manifest_entry() for f in sorted(files, key=lambda f: (f.path, f.name, f.file_id))]
     if not files:
-        raise ProcessingError("EMPTY_SOURCE", f"No files were found under '{root.name}'. Check that the link points "
-                                              "to the project data folder.")
+        raise ProcessingError("EMPTY_SOURCE", f"No data files (tables or rasters) were found under '{root.name}'. "
+                                              "Check that the link points to the project folder.")
     source_fp = fingerprint([(f["file_id"], f["checksum"] or f["modified_time"] or f["size"]) for f in manifest_files]
                             + [sorted(req.holes or []), ov.raw])
 
@@ -258,8 +281,14 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
                     kind_for=ov.kind_for, on_file=lambda i, n, sf: step("read_tables", f"{i}/{n}"))
 
     step("normalise")
-    built = _normalise(disc, files, ov, filt, connector, step)
+    built = _normalise(disc, files, ov, filt, connector, step, listing.pop("paths", []))
+    terrain: TerrainResult = built["terrain"]
+    _label_patches(terrain, built["areas"])
     summary = _summary(built, disc, files)
+    summary.update(_terrain_summary(terrain, built))
+    summary["folders_listed"] = listing.get("folders")
+    summary["folders_skipped"] = listing.get("skipped_folders")
+    summary["items_listed"] = listing.get("items")
     schema = schema_report(disc, built)
 
     abs_areas = sorted({a for a, src in built["areas"].values() if src != "hole_prefix"})
@@ -271,11 +300,13 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
             "hole_filter": ",".join(req.holes or []), "processed_at": processed_at,
             "engine_version": config.engine_version(), "visualization_template": TEMPLATE_ID,
             "crs": built["crs"], "dip_convention": built["dip_convention"],
-            "synthetic": root.source_type == "memory_fixture"}
+            "synthetic": root.source_type == "memory_fixture", "terrain_status": terrain.status}
 
     placeable = summary["readings_valid"] + summary["readings_relative_only"]
     status, code = "MODEL_READY", None
-    message = (f"{summary['holes_in_3d']} drillholes and {summary['readings_valid']} pXRF readings placed in 3D "
+    message = (f"{summary['holes_discovered']} drillholes discovered: {summary['holes_absolute_3d']} in absolute 3D, "
+               f"{summary['holes_relative_only']} in relative preview only, {summary['holes_excluded']} not drawn "
+               f"(reasons in the drillhole inclusion audit); {summary['readings_valid']} pXRF readings placed in 3D "
                f"({len(summary['elements'])} elements/oxides).")
     if filt and built["collar"].empty and summary["readings_total"] == 0:
         status, code = "NO_MODEL", "NO_HOLES_MATCH_FILTER"
@@ -292,7 +323,7 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
     step("build_model")
     base = {"collar": built["collar"], "survey": built["survey"], "pxrf_3d_coordinates": built["readings"],
             "pxrf_values": built["values"], "pxrf_duplicates": built["duplicates"], "traces": built["traces"],
-            "pxrf_statistics": built["stats"], "completeness": built["completeness"],
+            "pxrf_statistics": built["stats"], "completeness": built["completeness"], "audit": built["audit"],
             "geology": built["geology"], "geotech": built["geotech"],
             "assay_readings": built["assay_readings"], "assay_values": built["assay_values"]}
     payload = payload_gz = cfg = None
@@ -300,7 +331,7 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
         payload = build_payload(base, {k: meta[k] for k in ("project_name", "source_name", "source_id",
                                                              "processed_at", "engine_version", "crs",
                                                              "dip_convention", "status", "hole_filter",
-                                                             "synthetic")})
+                                                             "synthetic", "terrain_status")})
         payload_gz = encode_payload(payload)
         cfg = build_model_config(payload, hashlib.sha256(payload_gz).hexdigest())
 
@@ -312,11 +343,109 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress) -
     qaqc_report = json.loads(json.dumps(qaqc_report, default=str))
     manifest = {"source": source, "listed_at": processed_at, "fingerprint": source_fp, "files": manifest_files,
                 "discovery": disc.file_reports}
+    summary["peak_rss_mb"] = peak_rss_mb()
     report_md = render_report(meta, built, summary, disc)
+    terrain_gz = encode_payload(terrain.payload()) if terrain.patches and status == "MODEL_READY" else None
+    discovery = _discovery_checklist(root, listing, disc, built, summary, terrain, status)
     return ModelResult(status=status, message=message, error_code=code, source=source, project_name=project_name,
                        processed_at=processed_at, summary=summary, qaqc_report=qaqc_report, manifest=manifest,
                        schema=schema, payload=payload, payload_gz=payload_gz, model_config=cfg, report_md=report_md,
-                       base_tables=base)
+                       audit=audit_records(built["audit"]), geo_context=_geo_context(built),
+                       terrain_report=json.loads(json.dumps(terrain.report(), default=str)), terrain_gz=terrain_gz,
+                       discovery=discovery, base_tables=base)
+
+
+def _label_patches(terrain: TerrainResult, areas: dict[str, tuple[str, str]]) -> None:
+    for p in terrain.patches:
+        names = [areas.get(h, ("", ""))[0] for h in p["holes"]]
+        names = [n for n in names if n]
+        p["label"] = max(set(names), key=names.count) if names else p["id"]
+        p["areas"] = sorted(set(names))
+
+
+def _terrain_summary(terrain: TerrainResult, built: dict) -> dict[str, Any]:
+    used = lambda what: sorted({r["name"] for r in terrain.rasters if what in r.get("used_for", [])})  # noqa: E731
+    c = built["collar"]
+    return {"terrain_status": terrain.status,
+            "terrain_rasters_found": len(terrain.rasters),
+            "terrain_dem_used": used("terrain geometry"), "terrain_texture_used": used("terrain texture"),
+            "terrain_patches": len(terrain.patches),
+            "collars_dem_derived": int((c["Elevation_Source"] == "DEM_DERIVED").sum()) if len(c) else 0,
+            "collars_measured_elevation": int((c["Elevation_Source"] == "SURVEY_MEASURED").sum()) if len(c) else 0,
+            "terrain_read_mb": round(terrain.bytes_read / 1048576, 1)}
+
+
+def peak_rss_mb() -> float | None:
+    """Peak resident memory of this process (Linux / cloud host); None where unavailable."""
+    try:
+        with open("/proc/self/status", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("VmHWM:"):
+                    return round(int(line.split()[1]) / 1024, 1)
+    except OSError:
+        return None
+    return None
+
+
+def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict, summary: dict,
+                         terrain: TerrainResult, status: str) -> dict[str, Any]:
+    """What the run actually found, step by step (shown in the discovery panel). A step is
+    'done' only when it completed; missing or incompatible data is stated explicitly."""
+    def files_of(kind):
+        seen, out = set(), []
+        for t in disc.by_kind(kind):
+            if t.source.file_id not in seen:
+                seen.add(t.source.file_id)
+                out.append({"name": t.source.name, "path": t.source.path, "file_id": t.source.file_id})
+        return out
+    rasters = terrain.rasters
+    def rasters_with(roles):
+        return [{"name": r["name"], "path": r["path"], "file_id": r["file_id"], "status": r["status"],
+                 "used": bool(r.get("used_for"))} for r in rasters if r.get("role") in roles]
+    crs = built["crs"]
+    a = summary
+    steps = [
+        {"key": "project", "state": "done", "count": None, "detail": root.name},
+        {"key": "listing", "state": "done", "count": listing.get("kept"),
+         "detail": f"{listing.get('folders', 0)} folders, {listing.get('items', 0)} items listed, "
+                   f"{listing.get('skipped_folders', 0)} non-geological folders skipped"},
+        {"key": "collar_files", "state": "done" if disc.by_kind("collar") else "missing",
+         "count": len(files_of("collar")), "files": files_of("collar")},
+        {"key": "pxrf_files", "state": "done" if disc.by_kind("pxrf") else "missing",
+         "count": len(files_of("pxrf")), "files": files_of("pxrf")},
+        {"key": "survey_files", "state": "done" if disc.by_kind("survey") else "missing",
+         "count": len(files_of("survey")), "files": files_of("survey")},
+        {"key": "dem", "state": "done" if a.get("terrain_dem_used") else "warning" if rasters_with(("dem", "dsm"))
+         else "missing", "count": len(rasters_with(("dem", "dsm"))), "files": rasters_with(("dem", "dsm"))},
+        {"key": "ortho", "state": "done" if a.get("terrain_texture_used") else "warning" if rasters_with(("ortho",))
+         else "missing", "count": len(rasters_with(("ortho",))), "files": rasters_with(("ortho",))},
+        {"key": "crs", "state": "done" if crs.get("status") in ("STATED_IN_SOURCE", "CONFIRMED_BY_USER") else "warning",
+         "count": None, "detail": f"{crs.get('status')} {('EPSG:' + str(crs['epsg'])) if crs.get('epsg') else ''}".strip()},
+        {"key": "terrain", "state": "done" if terrain.status == "READY" else "warning" if terrain.status in (
+            "PARTIAL", "FLAT_ONLY", "NOT_ALIGNED", "FAILED") else "missing", "count": len(terrain.patches),
+         "detail": terrain.message},
+        {"key": "holes", "state": "done" if a.get("holes_absolute_3d") else "warning",
+         "count": a.get("holes_absolute_3d"),
+         "detail": f"{a.get('holes_discovered', 0)} discovered, {a.get('holes_absolute_3d', 0)} absolute 3D, "
+                   f"{a.get('holes_relative_only', 0)} relative only, {a.get('holes_excluded', 0)} not drawn, "
+                   f"{a.get('collars_dem_derived', 0)} DEM-derived elevations"},
+        {"key": "model", "state": "done" if status == "MODEL_READY" else "missing", "count": None, "detail": status},
+    ]
+    return {"source_type": root.source_type, "steps": steps, "listing": listing}
+
+
+def _geo_context(built: dict) -> dict[str, Any]:
+    """What terrain alignment needs: the collar CRS (as detected - never guessed) and collar
+    positions of the holes the audit lists."""
+    a = built["audit"]
+    holes = []
+    for _, r in a.iterrows() if len(a) else []:
+        if r["Easting"] is not None and r["Northing"] is not None and pd.notna(r["Easting"]) and pd.notna(r["Northing"]):
+            z = r["Elevation"] if r["Elevation"] is not None and pd.notna(r["Elevation"]) else None
+            mode = "abs" if r["Included_Absolute_3D"] else "rel" if r["Relative_Preview_Only"] else "none"
+            holes.append({"id": r["Hole_ID"], "e": float(r["Easting"]), "n": float(r["Northing"]),
+                          "z": float(z) if z is not None else None, "mode": mode})
+    return {"crs": built["crs"], "holes": holes}
 
 
 def _no_model_reasons(disc: DiscoveryResult, built: dict, summary: dict) -> list[str]:
@@ -336,20 +465,28 @@ def _no_model_reasons(disc: DiscoveryResult, built: dict, summary: dict) -> list
 
 # ----------------------------------------------------------------------------- normalise
 def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, filt, connector: SourceConnector,
-               step: _Progress) -> dict[str, Any]:
+               step: _Progress, other_paths: list[str] | None = None) -> dict[str, Any]:
     issues: list[Issue] = []
     collars, ci = normalize_collars(disc.by_kind("collar"), ov)
     issues += ci
     planned = disc.by_kind("collar_planned")
+    planned_ids: set[str] = set()
+    if planned:
+        try:
+            pc, _ = normalize_collars(planned, ov)
+            planned_ids = {h for h in pc["Hole_ID"] if isinstance(h, str) and h}
+        except Exception:  # a planned table that does not parse only loses the planned/drilled distinction
+            planned_ids = set()
     if planned:
         issues.append(Issue("INFO", "PLANNED_COLLARS_IGNORED", "Planned/design collar tables are not used for "
                             "the model", count=len(planned)))
     if collars.empty:
         issues.append(Issue("ERROR", "NO_COLLAR_TABLE", "No collar table found: readings cannot be placed in 3D"))
+    collars_all = collars  # before the hole filter: the audit reports every hole, filtered or not
     if filt:
         collars = collars[collars["Hole_ID"].map(filt)].reset_index(drop=True)
 
-    known = set(collars["Hole_ID"])
+    known = set(collars_all["Hole_ID"])
     if not known:  # no collars: still identify holes (for the QA/QC report) from names/columns
         for t in disc.by_kind("pxrf"):
             for m in _GENERIC_HOLE_RE.finditer(t.source.full_path):
@@ -358,11 +495,13 @@ def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, fi
 
     surveys, si = normalize_surveys(disc.by_kind("survey"), parser)
     issues += si
+    surveys_all = surveys
     if filt and len(surveys):
         surveys = surveys[surveys["Hole_ID"].map(filt)].reset_index(drop=True)
 
     readings, values, pi = normalize_pxrf_tables(disc.by_kind("pxrf"), parser, ov)
     issues += pi
+    pxrf_holes_all = _reading_holes(readings)
     if filt and len(readings):
         keep = readings["Hole_ID"].map(lambda h: filt(h) if h else False) | readings["Hole_Candidate"].map(
             lambda h: filt(h) if isinstance(h, str) else False)
@@ -373,6 +512,20 @@ def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, fi
     geotech = normalize_intervals(disc.by_kind("geotech"), parser, "geotech")
 
     collars = _fill_dtm(collars, files, ov, issues, connector)
+
+    crs_texts = [x for x in collars_all["CRS_Text"].dropna().astype(str)] if len(collars_all) else []
+    for t in disc.by_kind("collar"):
+        crs_texts += t.preamble + [t.source.name, t.sheet or ""]
+    crs = detect_crs(crs_texts, ov.crs)
+    if crs["status"] in ("UNKNOWN", "CONFLICTING", "PARTIAL"):
+        issues.append(Issue("WARNING", f"CRS_{crs['status']}", "Coordinate reference system not confirmed; "
+                            "coordinates are shown in source units without reprojection (no EPSG assigned)."))
+
+    # real terrain from the project's own rasters; DEM elevation for collars that have none
+    step("terrain")
+    terrain = build_terrain(connector, files, collars, crs, ov.terrain_roles,
+                            progress=lambda d: step("terrain", d), cancelled=step.cancelled)
+    collars = _apply_dem_elevation(collars, terrain, issues)
 
     step("qaqc_xyz")
     dips = list(collars["Dip"].dropna()) + (list(surveys["Dip"].dropna()) if len(surveys) else [])
@@ -401,19 +554,70 @@ def _normalise(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, fi
     comp = completeness(collars, surveys, located, trajs, areas)
     stats = element_statistics(qa.values, located)
 
-    crs_texts = [x for x in collars["CRS_Text"].dropna().astype(str)] if len(collars) else []
-    for t in disc.by_kind("collar"):
-        crs_texts += t.preamble + [t.source.name, t.sheet or ""]
-    crs = detect_crs(crs_texts, ov.crs)
-    if crs["status"] in ("UNKNOWN", "CONFLICTING", "PARTIAL"):
-        issues.append(Issue("WARNING", f"CRS_{crs['status']}", "Coordinate reference system not confirmed; "
-                            "coordinates are shown in source units without reprojection (no EPSG assigned)."))
+    # inclusion audit: every hole mentioned anywhere in the source, and why it is (not) drawn
+    discovered: dict[str, set[str]] = {}
+    for src, holes in (("collar", collars_all["Hole_ID"]), ("collar_planned", planned_ids), ("pxrf", pxrf_holes_all),
+                       ("survey", surveys_all["Hole_ID"] if len(surveys_all) else []),
+                       ("geology", geology["Hole_ID"] if len(geology) else []),
+                       ("geotech", geotech["Hole_ID"] if len(geotech) else []),
+                       ("assay", _reading_holes(assay_r))):
+        for h in holes:
+            if isinstance(h, str) and h:
+                discovered.setdefault(h, set()).add(src)
+    for h in holes_in_paths(all_paths + list(other_paths or []), discovered):
+        discovered.setdefault(h, set()).add("file_name")
+    pxrf_paths = [t.source.full_path for t in disc.by_kind("pxrf")]
+    pxrf_found = pxrf_holes_all | holes_in_paths(pxrf_paths, discovered)
+    filtered_out = {h for h in discovered if filt and not filt(h)}
+    collar_area_all = {h: a for h, a in zip(collars_all["Hole_ID"], collars_all["Area"]) if isinstance(a, str) and a}
+    audit_areas = {**assign_areas(sorted(discovered), collar_area_all, path_area, ov.areas), **areas}
+    audit = hole_audit(discovered=discovered, filtered_out=filtered_out, collars_all=collars_all,
+                       surveys_all=surveys_all, readings=located, pxrf_found=pxrf_found, trajectories=trajs,
+                       traces=traces, areas=audit_areas, collars_final=collars, dem_samples=terrain.samples,
+                       planned=planned_ids)
+    shown_abs = set(audit.loc[audit["Included_Absolute_3D"], "Hole_ID"]) if len(audit) else set()
+    if len(comp):
+        comp["In_3D_Model"] = comp["Hole_ID"].isin(shown_abs)
+    hidden = audit[~(audit["Included_Absolute_3D"] | audit["Relative_Preview_Only"])] if len(audit) else audit
+    if len(hidden):
+        issues.append(Issue("WARNING", "HOLES_NOT_IN_3D", "Discovered drillholes not drawn in the 3D model "
+                            "(see the drillhole inclusion audit for each hole's reason)", count=int(len(hidden))))
 
     return {"collar": collars, "survey": surveys, "readings": located, "values": qa.values,
             "duplicates": qa.duplicates, "traces": traces, "completeness": comp, "stats": stats,
             "geology": geology, "geotech": geotech, "assay_readings": assay_r, "assay_values": assay_v,
-            "areas": areas, "crs": crs, "dip_convention": {"convention": convention, "status": conv_status},
+            "audit": audit, "terrain": terrain, "areas": areas, "crs": crs, "dip_convention": {"convention": convention, "status": conv_status},
             "issues": issues, "unit_hints": unit_hints(located, qa.values), "planned_tables": len(planned)}
+
+
+def _apply_dem_elevation(collars: pd.DataFrame, terrain: TerrainResult, issues: list[Issue]) -> pd.DataFrame:
+    """Collars without a measured elevation get the DEM value (Elevation_Source = DEM_DERIVED)
+    where build_terrain verified it (confirmed CRS, valid pixel, DEM vertical datum agreeing with
+    measured collars). Measured elevations are never changed or snapped."""
+    if not terrain.filled or collars.empty:
+        return collars
+    out = collars.copy()
+    n = 0
+    for i in out.index:
+        h = out.at[i, "Hole_ID"]
+        fill = terrain.filled.get(h)
+        if fill and pd.isna(out.at[i, "Elevation"]):
+            out.at[i, "Elevation"] = fill["z"]
+            out.at[i, "Elevation_Source"] = "DEM_DERIVED"
+            n += 1
+    if n:
+        issues.append(Issue("INFO", "ELEVATION_DEM_DERIVED", "Collar elevation taken from the project DEM (no measured "
+                            "elevation; DEM verified against measured collars)", count=n))
+    return out
+
+
+def _reading_holes(readings: pd.DataFrame) -> set[str]:
+    """Holes named by readings: matched IDs plus unmatched hole-like IDs (Hole_Candidate)."""
+    out: set[str] = set()
+    for col in ("Hole_ID", "Hole_Candidate"):
+        if col in readings.columns:
+            out.update(h for h in readings[col] if isinstance(h, str) and h)
+    return out
 
 
 def _fill_dtm(collars: pd.DataFrame, files: list[SourceFile], ov: Overrides, issues: list[Issue],
@@ -447,12 +651,14 @@ def _summary(built: dict, disc: DiscoveryResult, files: list[SourceFile]) -> dic
     r = built["readings"]
     v = built["values"]
     st = r["Validation_Status"].value_counts().to_dict() if len(r) else {}
+    hole_counts = audit_summary(built["audit"])
     return {
         "source_files": len(files),
         "tables_by_kind": disc.kinds_summary(),
         "holes_collar": int(len(built["collar"])),
         "holes_with_pxrf": int(r["Hole_ID"].nunique()) if len(r) else 0,
-        "holes_in_3d": int(built["completeness"]["In_3D_Model"].sum()) if len(built["completeness"]) else 0,
+        "holes_in_3d": hole_counts["holes_absolute_3d"],
+        **hole_counts,
         "readings_total": int(len(r)),
         "readings_valid": int(st.get("VALID", 0)),
         "readings_relative_only": int(st.get("RELATIVE_ONLY", 0)),
@@ -596,4 +802,13 @@ def sanitize_mapping(data: Any, confirmed_by: str) -> dict[str, Any]:
     excl = [_clean_text(p) for p in list(data.get("exclude_files") or [])[:_MAX_RULES] if _clean_text(p)]
     if excl:
         out["exclude_files"] = excl
+    roles = data.get("terrain_roles")
+    if isinstance(roles, dict):  # raster file id -> role confirmed by the user (content check still applies)
+        clean = {}
+        for fid, role in list(roles.items())[:_MAX_RULES]:
+            fid = _clean_text(fid, 200)
+            if fid and re.fullmatch(r"[A-Za-z0-9_./-]{1,200}", fid) and role in OVERRIDE_ROLES:
+                clean[fid] = role
+        if clean:
+            out["terrain_roles"] = clean
     return out

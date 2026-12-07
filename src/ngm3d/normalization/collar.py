@@ -104,7 +104,7 @@ def normalize_collars(tables: list[RawTable], ov: Overrides) -> tuple[pd.DataFra
         return pd.DataFrame(columns=COLLAR_COLUMNS), issues
 
     df = pd.DataFrame(rows)
-    df["Elevation_Source"] = np.where(df["Elevation"].notna(), "COLLAR", None)
+    df["Elevation_Source"] = np.where(df["Elevation"].notna(), "SURVEY_MEASURED", None)
     # Resolve duplicates: identical -> keep one; conflicting -> most recent source wins, flagged.
     out = []
     key_cols = ["Easting", "Northing", "Elevation", "Azimuth", "Dip", "Total_Depth"]

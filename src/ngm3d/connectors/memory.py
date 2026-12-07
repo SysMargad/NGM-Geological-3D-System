@@ -22,6 +22,8 @@ _MIME_BY_EXT = {
     ".zip": "application/zip",
     ".pdf": "application/pdf",
     ".jpg": "image/jpeg",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
 }
 
 
@@ -39,6 +41,7 @@ class InMemoryConnector(SourceConnector):
         self.accessible = accessible
         self.modified_time = modified_time
         self.fetch_count = 0
+        self.range_bytes = 0  # bytes served by fetch_range (tests check that rasters are read in parts)
 
     def resolve(self, url: str) -> SourceRoot:
         ref = parse_drive_url(url)
@@ -69,3 +72,8 @@ class InMemoryConnector(SourceConnector):
         if source_file.mime_type == GOOGLE_SHEET_MIME:
             key += ".gsheet"
         return self.files[key]
+
+    def fetch_range(self, source_file: SourceFile, start: int, end: int) -> bytes:
+        data = self.files[source_file.full_path][start:end + 1]
+        self.range_bytes += len(data)
+        return data

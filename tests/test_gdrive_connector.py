@@ -198,3 +198,75 @@ def test_download_in_memory_and_sheet_export(monkeypatch):
     assert kind == "export_media" and kw["mimeType"] == XLSX
     csv = next(f for f in files if f.name == "target.csv")
     assert con.fetch(csv) == b"DATA" and svc.calls[-1][0] == "get_media"
+
+
+# ----------------------------------------------------------------------------- master-project tree listing
+class TreeService(FakeService):
+    """Answers batched "('a' in parents or 'b' in parents) and ..." queries, two items per page."""
+
+    def __init__(self):
+        super().__init__()
+        F = GOOGLE_FOLDER_MIME
+
+        def f(i, name, mime="text/csv", size="5"):
+            return {"id": i, "name": name, "mimeType": mime, "size": size, "md5Checksum": i}
+
+        def sc(i, name, target, tmime):
+            return {"id": i, "name": name, "mimeType": GOOGLE_SHORTCUT_MIME,
+                    "shortcutDetails": {"targetId": target, "targetMimeType": tmime}}
+
+        self.meta["f-outside"] = f("f-outside", "dem.tif", "image/tiff", "900")
+        self.tree = {
+            ROOT: [{"id": "A", "name": "1. Exploration", "mimeType": F}, {"id": "D", "name": "2. Drilling", "mimeType": F},
+                   {"id": "B", "name": "6. Budget", "mimeType": F}, sc("s1", "Exploration link", "A", F),
+                   sc("s2", "collar link", "fa", "text/csv"), sc("s3", "DEM link", "f-outside", "image/tiff"),
+                   f("fn", "notes.pdf", "application/pdf")],
+            "A": [f("fa", "collar.csv"), {"id": "C", "name": "XYDH2611", "mimeType": F}, sc("s4", "up", ROOT, F)],
+            "B": [f("fb", "budget.csv")],
+            "C": [f("fc", "pxrf.csv")],
+            "D": [f("fd", "survey.csv")],
+        }
+
+    def respond(self, kind, kw):
+        if kind != "list":
+            return super().respond(kind, kw)
+        import re
+
+        parents = re.findall(r"'([^']+)' in parents", kw["q"])
+        items = [{**m, "parents": [p]} for p in parents for m in self.tree.get(p, [])]
+        idx = int(kw.get("pageToken") or 0)
+        out = {"files": items[idx:idx + 2]}
+        if idx + 2 < len(items):
+            out["nextPageToken"] = str(idx + 2)
+        return out
+
+
+def test_tree_listing_batches_folders_skips_admin_and_resolves_shortcuts():
+    from ngm3d.terrain.classify import descend_folder, keep_file
+
+    svc = TreeService()
+    con = connector(svc)
+    stats, seen = {}, []
+    files = con.list_tree(con.resolve(URL), keep_file, descend_folder, stats, lambda folders, kept: seen.append(kept))
+    names = sorted(f.full_path for f in files)
+    assert names == ["1. Exploration/XYDH2611/pxrf.csv", "1. Exploration/collar.csv", "2. Drilling/survey.csv",
+                     "dem.tif"]  # file shortcut resolved once, folder shortcut loop and duplicate not re-listed
+    lists = [kw for kind, kw in svc.calls if kind == "list"]
+    assert any("('A' in parents or 'D' in parents)" in kw["q"] for kw in lists)  # siblings share one query
+    assert any(kw.get("pageToken") for kw in lists)  # paginated
+    assert all("not mimeType contains 'video/'" in kw["q"] and "image/jpeg" in kw["q"] for kw in lists)
+    assert not any("'B' in parents" in kw["q"] for kw in lists)  # budget folder never entered
+    assert stats["skipped_folders"] == 1 and stats["shortcuts"] == 4 and stats["kept"] == 4
+    assert "notes.pdf" in stats["paths"] and "1. Exploration/XYDH2611" in stats["paths"] and seen[-1] == 4
+    gets = [kw["fileId"] for kind, kw in svc.calls if kind == "get"]
+    assert gets.count("f-outside") == 1 and gets.count("fa") == 1  # each shortcut target fetched once
+
+
+def test_tree_listing_limits_kept_files():
+    from ngm3d.terrain.classify import descend_folder, keep_file
+
+    con = connector(TreeService())
+    con.max_files = 2
+    with pytest.raises(SourceAccessError) as exc:
+        con.list_tree(con.resolve(URL), keep_file, descend_folder)
+    assert exc.value.code == "TOO_MANY_FILES"

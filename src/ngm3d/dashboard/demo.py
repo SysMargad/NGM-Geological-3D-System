@@ -45,6 +45,9 @@ class MultiFolderConnector(SourceConnector):
     def fetch(self, source_file: SourceFile) -> bytes:
         return self._by_file[source_file.file_id].fetch(source_file)
 
+    def fetch_range(self, source_file: SourceFile, start: int, end: int) -> bytes:
+        return self._by_file[source_file.file_id].fetch_range(source_file, start, end)
+
 
 def _fixtures():
     try:

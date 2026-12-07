@@ -8,12 +8,14 @@ Dashboard service (dashboard/server.py, one process, in-memory SessionStore)
    │  sign-in: Google OAuth (user's own read-only token)  |  or service account behind IAP
    ▼
 engine.process(connector, request)            ── everything in memory ──
-   validate_url → verify_access → discover_files → read_tables → normalise → qaqc_xyz → build_model
+   validate_url → verify_access → discover_files → read_tables → normalise → terrain → qaqc_xyz → build_model
    ▼
-ModelResult (payload gzip, model_config, QA/QC report, manifest, schema items, report)
+ModelResult (payload gzip, model_config, QA/QC report, manifest, schema items, report,
+             audit, discovery steps, terrain report, terrain patches gzip)
    │  stored in THIS session only; replaces the previous model only if MODEL_READY
    ▼
-GET /api/model | model_config | qaqc | manifest | schema | report   (no-store)
+GET /api/model | model_config | qaqc | manifest | schema | report | audit | discovery
+    | terrain | terrain_report   (no-store)          POST /api/cancel stops a running job
 ```
 
 ## Principles
@@ -34,13 +36,48 @@ GET /api/model | model_config | qaqc | manifest | schema | report   (no-store)
 | `discovery/` | Files → tables (XLSX, XLS, CSV, Google Sheets, ZIP); header detection; table-kind classification (collar, survey, pXRF, assay, geology, geotech) |
 | `parsers/` | Values, units, LOD tokens, sample-ID → hole/depth, instrument adapters (Vanta, Bruker, generic) |
 | `normalization/` | Collars (XY checks), surveys, pXRF readings and values, intervals, areas, CRS, session mapping (`overrides.py`) |
-| `validation/` | QA/QC (depth, hole, QC samples, duplicates vs repeats, units, LOD), completeness, Markdown report |
+| `validation/` | QA/QC (depth, hole, QC samples, duplicates vs repeats, units, LOD), completeness, drillhole inclusion audit (`audit.py`), Markdown report |
+| `terrain/` | `classify.py` (raster/sidecar/vector/point-cloud recognition, name/folder roles, derived products such as FeOx/indices/magnetics, which folders the master listing enters); `drive_io.py` (GDAL reads through a read-only rasterio opener over ranged Drive requests: LRU chunk cache, read-ahead, byte budget, deadline, cancellation; nothing written); `build.py` (content classification, CRS alignment, collar sampling, vertical check, patches around collar clusters, windowed decimated reads using overviews, virtual mosaic, hillshade, DEM-derived collar elevations) |
 | `trajectory/` | Minimum curvature from surveys; `STRAIGHT_ASSUMED` from collar azimuth/dip; relative mode without elevation; optional confirmed DTM |
 | `visualization/` | Statistics, columnar payload, model config (P95 anomaly thresholds) |
 | `engine.py` | Orchestration, schema report, mapping sanitising, `ModelResult` |
 | `dashboard/` | `server.py` (HTTP API, headers, CSRF, jobs), `sessions.py`, `auth.py` (OAuth/IAP), `demo.py`, `static/` (page, i18n MN/EN, app, styles) |
 | `cloud_guard.py` | Approved-cloud detection; refuses real data locally |
 | `cli.py` | `serve`, `demo`, `check-source`, `process` (counts only), `scan-secrets`, `check-repo` |
+
+## Master project discovery
+One link to the project's top folder. `list_tree` lists many folders per Drive request
+(`'a' in parents or 'b' in parents …`), excludes photos/video/audio in the query itself, does not
+enter budget/finance/contract folders (`discovery.skip_folder_keywords`), follows folder shortcuts
+(once — no loops), resolves file shortcuts, de-duplicates, and keeps only tables, rasters and their
+sidecars, vectors and point clouds (`discovery.keep_extensions`). Names of everything else are
+kept in memory only to find hole IDs that appear in folder/file names (audit `MENTIONED_ONLY`).
+The *Discovery & Processing* tab lists each step with real counts and the files used.
+
+## Terrain
+Only real rasters found in the project are used; nothing is invented.
+1. Inventory: rasters + sidecars (`.prj .tfw .aux.xml .ovr …`); ECW/MrSID are reported
+   `DRIVER_UNAVAILABLE` (not in the open GDAL build) with a request for a GeoTIFF/COG export.
+2. Inspection (metadata + a small central sample): content class (rgb, multispectral, elevation,
+   spectral index, thematic, grayscale). The role comes from content + name/folder; a FeOx/index/
+   magnetics raster is never elevation, an RGB image never a DEM, an unnamed elevation raster is
+   `ELEVATION_UNCONFIRMED` until a role override.
+3. Alignment: the collar CRS must be stated or confirmed; rasters are reprojected to it
+   (`REPROJECTED`) or rejected (`RASTER_CRS_MISSING`, `NO_OVERLAP`). An unknown collar CRS gives
+   a hint only (`COLLAR_CRS_UNKNOWN`).
+4. Vertical check: DEM values at collars with measured elevations. Only
+   `CONSISTENT_WITH_MEASURED_COLLARS` (or a stated compatible vertical datum) allows DEM-derived
+   collar elevations; a constant offset or inconsistency is reported and nothing is filled.
+5. Patches: one per collar cluster (default 3 km), AOI = collars + margin, grid ≤ 320 cells a side;
+   windowed decimated reads (overview level chosen from the cell size), a byte budget that stops
+   before an oversized window (striped rasters count full rows) and asks for overviews/COG.
+6. Output: elevation grid, RGB texture or hillshade, coverage; DEM + ortho → textured terrain;
+   DEM only → shaded relief; ortho only → flat, labelled preview; neither → drillholes only.
+
+The page renders terrain with Plotly `mesh3d` and per-vertex colours in a local origin
+(true coordinates on the axis ticks). Texture detail is therefore limited to the grid
+(≤ 320 × 320 vertices per patch); this was preferred to adding Three.js/vtk.js, which would need a
+second rendering stack for the same view.
 
 ## Session lifecycle
 1. First request → random session (OAuth mode: only after sign-in starts).

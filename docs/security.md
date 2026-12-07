@@ -11,7 +11,8 @@ code only.
 | Place | What | Lifetime |
 |---|---|---|
 | Google Drive | Source files (owner-controlled) | Permanent (not ours) |
-| Server memory, one session | Processed model, QA/QC report, source summary, schema confirmations, the user's Drive token | Until **Clear Session**, sign-out, a successful replacement, 30 min idle, 8 h absolute, or instance stop |
+| Server memory, one session | Processed model, QA/QC report, source summary, drillhole audit, terrain patches (decimated grids), schema confirmations, raster role overrides, the user's Drive token |
+| Server memory, one run | Raster byte ranges in a bounded LRU chunk cache (`terrain.cache_mb`) and GDAL's block cache — dropped when the run ends | Seconds–minutes | Until **Clear Session**, sign-out, a successful replacement, 30 min idle, 8 h absolute, or instance stop |
 | Browser memory, one tab | The model being viewed | Until the tab is closed, **Clear Session** or a new model |
 | Browser `localStorage` | Display preferences only (language, colour scale, point size) | — |
 | Browser `sessionStorage` | The page address to return to after sign-in (removed on return) | Tab |
@@ -67,6 +68,14 @@ Persistent geological data files created by the system: **0** (enforced by tests
 - Read-only scope; the connector uses only `files.get`, `files.list`, `export_media`, `get_media`
   (tested). Access errors explain that the folder must be shared; the system never asks to make
   a folder public.
+- The master-project listing reads metadata only; it does not enter budget/finance/contract
+  folders and excludes photos, video and audio in the Drive query, so unrelated content is not
+  downloaded.
+- Rasters (DEM, orthophoto) are read with HTTP `Range` requests (`get_media`) through a
+  read-only rasterio opener: no `/vsicurl` URL with a token, no file on disk. A write-mode open
+  (e.g. GDAL trying to save a `.aux.xml`) is refused by the opener. Each run has a byte budget,
+  a deadline and cancellation. Rasters are clipped to the drillhole areas and decimated; only
+  the small grids reach the browser.
 
 ## Limits (stated honestly)
 

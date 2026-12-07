@@ -3,13 +3,14 @@
 Nothing below is written to disk. A processing run builds these tables as pandas DataFrames,
 derives the browser payload from them, and then drops the tables (`ModelResult.release_tables`);
 the session keeps only the gzip payload, the model config, the QA/QC report, the manifest, the
-schema items and the Markdown report.
+schema items, the Markdown report, the drillhole audit, the discovery steps, the terrain report
+and the terrain patches (gzip).
 
 ## Tables of one run (`ModelResult.table(name)`, available until released)
 
 | Name | Content |
 |---|---|
-| `collar` | Hole_ID, Easting, Northing, Elevation, Azimuth, Dip, Total_Depth, Area, XY_Check, provenance (file, sheet, row) |
+| `collar` | Hole_ID, Easting, Northing, Elevation, `Elevation_Source` (`SURVEY_MEASURED` / `DEM_DERIVED` / empty), Azimuth, Dip, Total_Depth, Area, XY_Check, provenance (file, sheet, row) |
 | `survey` | Hole_ID, Depth_m, Azimuth, Dip, provenance |
 | `pxrf_3d_coordinates` | One row per reading: hole, sample, depth/interval, instrument, method, beam, QC flag, status, exclusion reason, repeat flag, E/N/Z, relative Z, trajectory method, coordinate mode, provenance |
 | `pxrf_values` | One row per reading × analyte: original value and unit, normalised ppm, error, LOD, status |
@@ -30,6 +31,39 @@ and `lod` per analyte, `holes` (id, area, collar, mode, method, counts), `traces
 `statuses`, `reasons`, `completeness`, `dataset` (project name, source name, processed at, CRS,
 dip convention, hole filter, `synthetic`). `GET /api/model_config` adds the default element and
 P95 anomaly thresholds (not cut-off grades).
+
+## Drillhole inclusion audit (`GET /api/audit`)
+One row per discovered hole — from collar tables (drilled and planned), surveys, pXRF readings and
+hole IDs in folder/file names. Nothing is dropped silently.
+
+| Field | Meaning |
+|---|---|
+| `Hole_ID`, `Area`, `Discovered_From` | ID, area, where it was found (`collar`, `collar_planned`, `survey`, `pxrf`, `geology`, `geotech`, `assay`, `file_name`) |
+| `Hole_Status` | `DRILLED_WITH_PXRF`, `DRILLED_NO_PXRF`, `PXRF_ONLY_NO_COLLAR`, `PLANNED_NOT_DRILLED`, `MENTIONED_ONLY` |
+| `Possible_Typo_Of` | Only for an ID with no collar row that is not planned and is one edit from a collar ID — a hint, never merged |
+| `Easting`, `Northing`, `Elevation`, `Elevation_Source` | Collar position; elevation used and its source |
+| `pXRF_File_Found`, `Collar_Easting_Found`, `Collar_Northing_Found`, `Collar_Elevation_Found`, `Azimuth_Found`, `Dip_Found`, `EOH_Found`, `Downhole_Survey_Found`, `pXRF_Readings`, `Valid_Readings` | What was found for the hole |
+| `Trajectory_Method`, `Coordinate_Mode` | As for readings (below) |
+| `Measured_Elevation`, `DEM_Elevation`, `DEM_Discrepancy_m`, `DEM_File`, `DEM_Vertical_Status` | Measured value, DEM value at the collar, measured − DEM, DEM used, result of the vertical check |
+| `Included_Absolute_3D`, `Relative_Preview_Only` | Where the hole is drawn |
+| `Exclusion_Reason` | `filtered_out_by_ui`, `planned_hole_only`, `missing_collar_coordinates`, `missing_elevation`, `missing_azimuth`, `missing_dip`, `missing_eoh`, `invalid_depths_only`, `no_valid_pxrf_measurements` (`;`-separated) |
+| `Notes` | `eoh_unknown_trace_to_deepest_reading`, `straight_trajectory_assumed`, `elevation_dem_derived`, `dem_vertical_not_verified`, `id_not_in_collar_table` |
+
+The summary counts `holes_discovered = holes_absolute_3d + holes_relative_only + holes_excluded`
+and `holes_filtered_out`.
+
+## Terrain (`GET /api/terrain_report`, `GET /api/terrain`)
+- Report (no grids): `status` (`READY`, `PARTIAL`, `FLAT_ONLY`, `NO_TERRAIN`, `NOT_ALIGNED`,
+  `FAILED`, `DISABLED`), message, collar CRS, every raster (name, path, Drive ID, size, driver,
+  bands, data type, resolution, bounds, CRS and its source, vertical datum, content class, role
+  and its basis, alignment, collars inside / valid, status, note, used for), other geospatial
+  files (vectors, point clouds), vertical checks (reference collars, median and max |ΔZ|,
+  status), hints, MB read, requests, seconds.
+- Patches (gzip JSON, only when a patch exists): `id`, `label`, `holes`, grid (`x0`/`y0` = west /
+  north cell centres, `cell`, `nx`, `ny`), `flat` / `flat_z` (orthophoto without DEM, a labelled
+  flat preview at the median measured collar elevation), `z` (row-major north→south, `null` =
+  no data), `rgb` / `a` / `hs` (base64 RGB texture, alpha, hillshade), `dem`, `dem_role`, `ortho`,
+  `texture`, coverage, notes, `z_min`, `z_max`.
 
 ## Values and units
 - `Original_Value` / `Original_Unit` are always kept. `Normalized_Value_ppm` is filled only for
@@ -56,7 +90,13 @@ Value-level statuses: `VALID`, `BELOW_LOD`, `MISSING`, `NEGATIVE_VALUE`, `NON_NU
 - Straight: `E = E0 + d·cos(dip)·sin(az)`, `N = N0 + d·cos(dip)·cos(az)`, `Z = Z0 − d·sin(dip)`.
 - Survey: minimum curvature; readings between stations lie exactly on the circular arc.
 - CRS: an EPSG code only when stated in the source or confirmed by the user; otherwise
-  `UNKNOWN` and coordinates are shown in source units without reprojection.
+  `UNKNOWN` and coordinates are shown in source units without reprojection (and no raster is
+  overlaid).
+- Collar elevation: `SURVEY_MEASURED` values are never changed. A missing value becomes
+  `DEM_DERIVED` only when the collar CRS is stated/confirmed, the DEM transform is valid, the
+  collar lies in valid (non-NoData) DEM coverage, and the DEM agrees with the measured collars
+  (median |ΔZ| within `terrain.collar_dz_tolerance_m`, at least `min_reference_collars`) or states a
+  compatible vertical datum. Never Z = 0, never a neighbour's elevation.
 
 ## Measurement identity
 `Measurement_Key` = hash of hole, sample ID, measurement number/time, instrument serial, method,

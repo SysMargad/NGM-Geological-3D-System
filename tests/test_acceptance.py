@@ -43,7 +43,8 @@ def test_A_initial_dataset(isolated_tempdir, tmp_path, monkeypatch):
     assert res.project_name == syn.ALPHA_NAME
 
     s = res.summary
-    assert s["source_files"] == 13 and s["holes_collar"] == 6 and s["holes_in_3d"] == 5
+    # the PDF log is listed (its name still counts for hole discovery) but not kept as a data file
+    assert s["source_files"] == 12 and s["holes_collar"] == 6 and s["holes_in_3d"] == 5
     assert s["readings_total"] == 220
     assert (s["readings_valid"], s["readings_relative_only"], s["readings_qc"], s["readings_excluded"]) == (179, 34, 3, 4)
     assert s["export_duplicates_removed"] == 82 and s["repeat_readings"] == 22
@@ -51,10 +52,10 @@ def test_A_initial_dataset(isolated_tempdir, tmp_path, monkeypatch):
     assert s["areas"] == ["Alpha North", "Alpha South", "FXDH"]
 
     m = res.manifest
-    assert m["source"]["id"] == syn.ALPHA_FOLDER_ID and len(m["files"]) == 13
+    assert m["source"]["id"] == syn.ALPHA_FOLDER_ID and len(m["files"]) == 12
     assert all(f["file_id"] and f["checksum"] for f in m["files"])
 
-    for n in range(1, 8):
+    for n in range(1, 10):
         assert f"## {n}." in res.report_md
     assert "STRAIGHT_ASSUMED" in res.report_md and "not stored" in res.report_md
 

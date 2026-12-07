@@ -46,6 +46,7 @@ class Overrides:
     exclude_files: list[str] = field(default_factory=list)
     depth_from_sample_id: bool = True
     dtm: dict[str, Any] | None = None
+    terrain_roles: dict[str, str] = field(default_factory=dict)  # raster file_id -> dem | dsm | ortho | ignore
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -62,6 +63,7 @@ class Overrides:
             exclude_files=list(data.get("exclude_files") or []),
             depth_from_sample_id=bool(data.get("depth_from_sample_id", True)),
             dtm=data.get("dtm"),
+            terrain_roles={str(k): str(v) for k, v in (data.get("terrain_roles") or {}).items()},
             raw=data,
         )
 

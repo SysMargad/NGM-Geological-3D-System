@@ -12,7 +12,7 @@
 <header class="topbar">
   <div class="brand"><span class="brand-mark">NGM</span><span class="brand-sep">|</span><span data-i18n="app_title">Geological 3D Dashboard</span></div>
   <form id="srcForm" class="src" autocomplete="off">
-    <label for="fUrl" class="sr" data-i18n="drive_url">Google Drive Folder URL</label>
+    <label for="fUrl" class="sr" data-i18n="drive_url">Master Project Google Drive URL</label>
     <input id="fUrl" type="url" spellcheck="false" data-i18n-ph="drive_url_ph" placeholder="Google Drive Folder URL">
     <button id="btnGenerate" class="primary" type="submit" data-i18n="generate">Generate 3D Model</button>
   </form>
@@ -28,10 +28,12 @@
   <button id="btnNew" type="button" data-i18n="load_new">Load New Link</button>
   <button id="btnRefresh" type="button" data-i18n="refresh">Refresh Current Data</button>
   <button id="btnClear" type="button" data-i18n="clear">Clear Session</button>
+  <button id="btnCancel" type="button" class="warn" hidden data-i18n="cancel_run">Cancel</button>
   <details class="opts"><summary data-i18n="options">Options</summary>
     <div class="opts-pop">
       <div class="optrow"><label for="fHoles" data-i18n="holes_filter">Hole filter</label><input id="fHoles" type="text" spellcheck="false" data-i18n-ph="holes_ph"></div>
       <div class="optrow"><label for="fProject" data-i18n="project_label">Project label</label><input id="fProject" type="text" data-i18n-ph="auto_detect"></div>
+      <div class="muted small" data-i18n="advanced_note"></div>
     </div>
   </details>
   <button id="btnMapping" type="button" class="warn" hidden></button>
@@ -42,6 +44,16 @@
 <main class="layout">
   <aside class="sidebar">
     <section class="grp ds" id="dsInfo"></section>
+    <section class="grp" id="holeSummary"></section>
+    <div class="grp"><label data-i18n="frame">Coordinate mode</label>
+      <div class="seg" id="cFrame">
+        <button type="button" data-frame="abs" data-i18n="frame_abs">Absolute 3D</button>
+        <button type="button" data-frame="rel" data-i18n="frame_rel">Relative preview</button>
+      </div>
+      <div class="checks">
+        <label><input id="cShowAll" type="checkbox"><span data-i18n="show_all">Show all discovered drillholes</span></label>
+        <label><input id="cLabels" type="checkbox" checked><span data-i18n="labels">Drillhole labels</span></label>
+      </div></div>
     <div class="grp"><label for="cArea" data-i18n="area">Area</label><select id="cArea"></select></div>
     <div class="grp"><label data-i18n="drillhole">Drillhole</label>
       <div class="pair" style="margin-bottom:4px"><button id="hAll" type="button" data-i18n="all">All</button><button id="hNone" type="button" data-i18n="none">None</button></div>
@@ -63,7 +75,6 @@
         <label><input id="sLod" type="checkbox"><span data-i18n="st_lod">Below LOD</span></label>
         <label><input id="sQc" type="checkbox"><span data-i18n="st_qc">QC samples</span></label>
         <label><input id="sExcl" type="checkbox"><span data-i18n="st_excl">Excluded</span></label>
-        <label><input id="cRel" type="checkbox"><span data-i18n="relative">Relative-depth preview</span></label>
       </div></div>
     <div class="grp"><label data-i18n="display">Display mode</label>
       <div class="modes" id="cModes">
@@ -78,7 +89,31 @@
       <div><label for="cSecAz" data-i18n="sec_az">Section azimuth</label><input id="cSecAz" type="number" min="0" max="360" value="0"></div>
       <div><label for="cSecHalf" data-i18n="sec_half">Half-width</label><input id="cSecHalf" type="number" min="1" value="50"></div></div></div>
     <div class="grp"><label for="cSize"><span data-i18n="point_size">Point size</span> <span id="vSize" class="num"></span></label><input id="cSize" type="range" min="2" max="14" step="1"></div>
-    <div class="grp"><label for="cVe"><span data-i18n="vexag">Vertical exaggeration</span> <span id="vVe" class="num"></span></label><input id="cVe" type="range" min="0.5" max="5" step="0.5"></div>
+    <div class="grp"><label for="cVe"><span data-i18n="vexag">Vertical exaggeration</span> <span id="vVe" class="num"></span></label>
+      <select id="cVe"><option value="1">1×</option><option value="2">2×</option><option value="3">3×</option><option value="5">5×</option></select></div>
+    <div class="grp terrain" id="terrainGrp"><label data-i18n="terrain">Terrain</label>
+      <dl class="kv small" id="terrainStatus"></dl>
+      <div class="modes" id="cView">
+        <button type="button" data-view="real" data-i18n="v_real">Realistic terrain</button>
+        <button type="button" data-view="transparent" data-i18n="v_transparent">Transparent terrain</button>
+        <button type="button" data-view="holes" data-i18n="v_holes">Drillholes only</button>
+        <button type="button" data-view="cut" data-i18n="v_cut">Cutaway</button>
+        <button type="button" data-view="top" data-i18n="v_top">Top view</button>
+        <button type="button" id="tReset" data-i18n="reset_camera">Reset camera</button>
+      </div>
+      <div class="checks">
+        <label><input id="tOn" type="checkbox" checked><span data-i18n="t_on">Terrain on</span></label>
+        <label><input id="tOrtho" type="checkbox" checked><span data-i18n="t_ortho">Orthophoto on</span></label>
+        <label><input id="tHs" type="checkbox"><span data-i18n="t_hs">Hillshade on</span></label>
+      </div>
+      <label for="tOpacity"><span data-i18n="t_opacity">Terrain opacity</span> <span id="vOpacity" class="num"></span></label>
+      <input id="tOpacity" type="range" min="0" max="100" step="5" value="100">
+      <label for="tRes" data-i18n="t_res">Terrain resolution</label>
+      <select id="tRes"><option value="1" data-i18n="res_full">Full (as loaded)</option><option value="2" data-i18n="res_half">1/2</option><option value="4" data-i18n="res_quarter">1/4</option></select>
+      <div id="cutCtl"><label for="tCutAxis" data-i18n="cut_axis">Cutaway plane</label>
+        <select id="tCutAxis"><option value="n" data-i18n="cut_n">North–south (cut by northing)</option><option value="e" data-i18n="cut_e">East–west (cut by easting)</option></select>
+        <input id="tCut" type="range" min="0" max="100" step="1" value="50"></div>
+    </div>
   </aside>
 
   <section class="viewport-wrap" id="vpWrap">
@@ -98,7 +133,7 @@
       <h2 data-i18n="empty_title">Load a Google Drive folder</h2>
       <ol>
         <li id="stepSignIn" data-i18n="empty_step1">Sign in with your Google account.</li>
-        <li data-i18n="empty_step2">Paste the Drive folder link of the drilling data.</li>
+        <li data-i18n="empty_step2">Paste the Google Drive link of the master project folder.</li>
         <li data-i18n="empty_step3">Press Generate 3D Model.</li>
       </ol>
       <p class="muted" data-i18n="empty_access">A link alone grants no access.</p>
@@ -119,6 +154,8 @@
       <button type="button" data-tab="source" data-i18n="t_source">Source Data Summary</button>
       <button type="button" data-tab="corr" data-i18n="t_corr">Correlation</button>
       <button type="button" data-tab="plan" data-i18n="t_plan">Plan View</button>
+      <button type="button" data-tab="discovery" data-i18n="t_discovery">Discovery &amp; Processing</button>
+      <button type="button" data-tab="audit" data-i18n="t_audit">Data Completeness</button>
     </div>
     <div class="bpanel" id="p-stats"><div class="split"><div id="statTable"></div><div class="split"><div id="chHist" class="chart"></div><div id="chBox" class="chart"></div></div></div></div>
     <div class="bpanel" id="p-profile"><div id="chProfile" class="chart"></div></div>
@@ -126,6 +163,8 @@
     <div class="bpanel" id="p-source"><div id="sourceBody"></div></div>
     <div class="bpanel" id="p-corr"><div id="chCorr" class="chart"></div></div>
     <div class="bpanel" id="p-plan"><div id="chPlan" class="chart"></div></div>
+    <div class="bpanel" id="p-discovery"><div id="discoveryBody"></div></div>
+    <div class="bpanel" id="p-audit"><div id="auditBody"></div></div>
   </section>
 </main>
 

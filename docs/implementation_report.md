@@ -79,7 +79,20 @@ import → Continue → 15,300 / 15,300 readings → terrain READY → two more 
 **Container benchmark (CI job `memory`).** The deployment image runs with `--memory=512m
 --memory-swap=512m` through the same workflow in Chrome; the job fails on an OOM kill, a restart,
 a lost reading, terrain not READY or a working-set peak ≥ 480 MB, and prints per-step peaks,
-`memory.peak` and `memory.events`. Its figures are reported with the CI run, not here.
+`memory.peak` and `memory.events`. CI run 48061565700 (commit 82f9d6a), synthetic workload, 1.3 GB
+striped DEM read row-sampled:
+
+| Step (in Chrome) | Start, MB | Peak, MB (process RSS) | Peak, MB (container working set) |
+|---|---|---|---|
+| Server idle (with the benchmark's own fixture files) | — | 128 | 104 |
+| Import - ends PARTIAL at the 8 s read budget (8,976 readings); EPSG confirmed during it | 129 | 282 | 227 |
+| Continue processing → 15,300 / 15,300 readings, terrain READY (12 collars DEM-derived) | 285 | 352 | 299 |
+| Terrain of area 1 / 2 / 3 (rebuilt from session memory) | 301–313 | 335–352 | 293–303 |
+
+Container `memory.peak` over the whole workflow **332.8 MB** of 512 MB (below the 350 MB target);
+`oom_kill` 0, OOMKilled false, 0 restarts, boot ID unchanged, every job admitted by its estimate.
+(The first CI run, without a partial import, peaked at 375 MB.) The production instance after the
+deploy: idle container working set 63 MB, `oom_kills` 0.
 
 **Hosting options (no change made - a plan change needs the owner's approval).**
 - *A - stay on Render Free (512 MB) with the v4.8 budgets.* No cost. The budget refuses or stops

@@ -138,7 +138,7 @@
     try { S.session = await getJSON("api/session"); }
     catch (e) { S.session = null; setStatus("error", t("server_unreachable")); }
     renderAuth();
-    if (S.session) { setTiming(S.session.timing); startKeepAlive(); }
+    if (S.session) { setTiming(S.session.timing); renderServer(S.session.server); startKeepAlive(); }
     return S.session;
   }
 
@@ -182,10 +182,25 @@
     S.keepAlive = setInterval(heartbeat, Math.max(60, ((S.session && S.session.timing && S.session.timing.heartbeat_s) || 240)) * 1000);
     S.tick = setInterval(renderTiming, 30000);
   }
+  // v4.8: this server process (boot ID) and its memory state - numbers only. A restart shows a new boot
+  // ID; a refused / stopped job because of memory is reported separately (the server keeps running).
+  function renderServer(server) {
+    const box = $("serverInfo");
+    if (!server || !server.boot_id) { box.hidden = true; return; }
+    const m = server.memory || {};
+    const st = m.state || "NOT_MEASURED";
+    box.hidden = false;
+    box.textContent = `${t("srv_boot")} ${server.boot_id}` + (m.used_mb != null
+      ? ` · ${t("srv_memory")} ${Math.round(m.used_mb)}/${m.container_limit_mb ? Math.round(m.container_limit_mb) : "?"} MB (${tr("srv_mem_state_" + st.toLowerCase(), st)})` : "");
+    box.classList.toggle("warn-text", st === "SOFT_LIMIT" || st === "HARD_LIMIT");
+    if (S.bootId && S.bootId !== server.boot_id) S.restartSeen = true;
+    S.bootId = server.boot_id;
+  }
   async function heartbeat() {
     if (!(S.session && S.session.authenticated)) return; // nothing to keep: the instance may sleep
     let h;
     try { h = await getJSON("api/heartbeat"); } catch (e) { return; }
+    renderServer(h.server);
     if (h.alive) { setTiming(h.timing); return; }
     S.session.authenticated = false;
     showSessionLost(h.session_lost, h.server);
@@ -197,6 +212,7 @@
     const r = String(lost.reason || "");
     let msg = tr("lost_" + r.toLowerCase(), t("lost_unknown_to_this_server"));
     if (r === "UNKNOWN_TO_THIS_SERVER" && server && server.started_at) msg += ` ${t("lost_server_started")} ${new Date(server.started_at).toLocaleString()}.`;
+    if (r === "UNKNOWN_TO_THIS_SERVER" && server && server.boot_id) msg += ` ${t("lost_boot")} ${server.boot_id}.`;
     if (S.P) resetView();
     setStatus("warn", `${msg} ${t("lost_no_persistence")}`, S.session && S.session.auth_mode === "oauth" ? linkButton(t("sign_in"), signIn) : null);
   }
@@ -370,6 +386,9 @@
       S.candidate = d;
       setStatus("warn", `${d.message}${kept}`, linkButton(t("open_mapping"), () => openMapping(d.schema, d.candidate.request, d.discovery)));
       openMapping(d.schema, d.candidate.request, d.discovery);
+    } else if (code === "MEMORY_BUDGET") { // v4.8: not started / stopped to keep the server alive (no restart)
+      if (d.memory && S.session && S.session.server) renderServer(Object.assign({}, S.session.server, { memory: d.memory }));
+      setStatus("warn", `${t("memory_budget_title")} ${d.message || ""}${kept}`, null);
     } else if (code === "READ_INCOMPLETE" && d.files_waiting > 0) { // read stage stopped before a model existed
       S.lastFailure = d;
       setStatus("warn", `${d.message}${kept}`, linkButton(t("btn_continue"), continueRun));
@@ -393,7 +412,7 @@
       ["diag_exception", dg.exception_type || dg.code || "—"], ["diag_item", dg.item || "—"],
       ["diag_files", `${dg.files_read ?? "—"} / ${dg.files_listed ?? "—"}`],
       ["diag_time", dg.seconds != null ? `${dg.seconds} s` : "—"],
-      ["diag_memory", dg.rss_mb != null ? `${dg.rss_mb} MB (${t("diag_peak")} ${dg.peak_rss_mb ?? "—"} MB)` : "—"],
+      ["diag_memory", dg.rss_mb != null || dg.container_mb != null ? `${dg.rss_mb ?? "—"} MB (${t("diag_peak")} ${dg.peak_rss_mb ?? "—"} MB)` + (dg.container_mb != null ? ` · container ${dg.container_mb} MB (${t("diag_peak")} ${dg.container_peak_mb ?? "—"} / ${dg.container_limit_mb ?? "—"} MB)` : "") : "—"],
       ["diag_message", dg.message || "—"],
       ["diag_resolution", tr("dres_" + (dg.category || ""), dg.resolution || "—")]];
     if (dg.drive_request) rows.push(["diag_drive_request", `${reqText(dg.drive_request)} — ${errText(dg.drive_request)}`]);

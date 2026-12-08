@@ -47,11 +47,11 @@ class ReadBudget:
 
 
 class ChunkCache:
-    """LRU of (file_id, chunk index) -> bytes, bounded in bytes."""
+    """LRU of (file_id, chunk size, chunk index) -> bytes, bounded in bytes."""
 
     def __init__(self, max_bytes: int):
         self.max_bytes = int(max_bytes)
-        self.data: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+        self.data: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
         self.size = 0
 
     def get(self, key):
@@ -100,7 +100,22 @@ class RangeReader:
         for k in range(count):
             piece = data[k * self.chunk:(k + 1) * self.chunk]
             if piece:
-                self.cache.put((self.sf.file_id, first + k), piece)
+                self.cache.put((self.sf.file_id, self.chunk, first + k), piece)
+
+    def small_chunks(self, size: int = 64 * 1024):
+        """v4.8: context in which this file is read in small ranges (row-sampled strips: one strip per
+        request instead of a 1 MB chunk around it); chunks of each size are cached apart."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _ctx():
+            saved = (self.chunk, self.readahead, self.streak, self.last_chunk)
+            self.chunk, self.readahead, self.streak, self.last_chunk = max(4096, int(size)), 1, 1, -2
+            try:
+                yield self
+            finally:
+                self.chunk, self.readahead, self.streak, self.last_chunk = saved
+        return _ctx()
 
     def read(self, offset: int, n: int) -> bytes:
         if offset >= self.size or n <= 0:
@@ -111,17 +126,17 @@ class RangeReader:
         parts = []
         c = c0
         while c <= c1:
-            got = self.cache.get((self.sf.file_id, c))
+            got = self.cache.get((self.sf.file_id, self.chunk, c))
             if got is None:
                 # sequential access (strips, overview levels, consecutive tiles) reads ahead
                 self.streak = min(self.streak * 2, self.readahead) if c == self.last_chunk + 1 else 1
                 run = 1
-                while c + run <= c1 and self.cache.get((self.sf.file_id, c + run)) is None:
+                while c + run <= c1 and self.cache.get((self.sf.file_id, self.chunk, c + run)) is None:
                     run += 1
                 run = min(max(run, self.streak), last_index - c + 1)
                 self._fetch(c, run)
                 self.last_chunk = c + run - 1
-                got = self.cache.get((self.sf.file_id, c))
+                got = self.cache.get((self.sf.file_id, self.chunk, c))
                 if got is None:
                     raise ReadLimit("READ_BUDGET_EXCEEDED")  # cache smaller than one run
             parts.append(got)

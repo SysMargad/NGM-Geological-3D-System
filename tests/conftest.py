@@ -14,6 +14,10 @@ import pytest
 # tested with explicit limits (tests/test_memory_bounds.py).
 os.environ.setdefault("NGM_RSS_SOFT_LIMIT_MB", "0")
 os.environ.setdefault("NGM_TERRAIN_MEMORY_LIMIT_MB", "0")  # same for the terrain memory plan
+# v4.8 job admission (ngm3d/memory.py): the test process is not a 512 MB instance. The budget itself is
+# tested with a replaced probe and these variables removed (tests/test_memory_budget.py).
+for _k in ("TARGET", "SOFT", "HARD"):
+    os.environ.setdefault(f"NGM_MEMORY_{_k}_MB", "100000")
 
 from ngm3d.connectors import InMemoryConnector
 from ngm3d.engine import ModelResult, ProcessRequest, process

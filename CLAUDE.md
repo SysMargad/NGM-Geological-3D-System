@@ -21,7 +21,11 @@
   commit raster files.
 - Memory (512 MB instance): read tables through `discovery.tables.iter_grids` / `TableLimits`
   (one sheet at a time, limits reported — never truncate valid measurements); never hold all
-  workbooks or rasters at once. Run tests in small groups (one or two files per command).
+  workbooks or rasters at once. v4.8: a large allocation starts only through `ngm3d.memory.admit`
+  with an ESTIMATE of its need (container cgroup budget 350/380/420 MB), never merely because
+  current use is below the limit; keep value labels categorical and never hold two full sets of
+  value tables (raw + normalised, restored + merged, model + repacked). Run tests in small groups
+  (one or two files per command).
 - Run `python -m pytest -q` before reporting anything as done; report failures honestly. Never
   report real-data tests as passed when only synthetic data ran.
 
@@ -64,6 +68,16 @@
   another; `/api/heartbeat` (never renews), `/api/activity`, `/api/crs`, `/api/resume`; engine
   `on_early` / `crs_provider` (collar tables + repository before pXRF); `terrain.build.dem_diagnosis`.
   Tests: `tests/test_session_recovery.py`.
+- v4.8: `memory.py` (container memory from cgroup v2/v1, budget target/soft/hard scaled to the limit,
+  `admit`/`require`, `Watch` thread: `memory state=` log lines, per-job peak, hard-limit stop →
+  `MEMORY_BUDGET` 503 with the session kept); compact value tables (`normalization/pxrf.py`
+  `_ValueBuilder`, `compact_labels`, `concat_compact`; QA/QC and statistics on codes; streamed payload
+  gzip); packed session tables with categorical / mixed-numeric columns, packed before a rebuild and
+  reused by a terrain retry; terrain row-sampled reads of striped DEMs (`_sampled_rows`). Benchmark:
+  `tests/fixtures/workload.py` (synthetic, 15,300 readings × 56 elements), `tests/bench/` (served in the
+  deployment image under `--memory=512m` by the CI job `memory`, driven in Chrome by
+  `browser_workflow.py`; the 1.3 GB DEM is written to the runner's temp dir, never committed).
+  Tests: `tests/test_memory_budget.py`, `tests/test_compact_tables.py`.
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

@@ -7,7 +7,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONPATH=/app/src \
-    NGM_CONFIG_DIR=/app/config
+    NGM_CONFIG_DIR=/app/config \
+    MALLOC_ARENA_MAX=2
+# MALLOC_ARENA_MAX=2 (v4.8): glibc otherwise keeps one malloc arena per thread (job worker, memory
+# watch, HTTP threads, GDAL); freed memory stays in each arena and the container working set grows
+# towards the 512 MB limit although Python has released the objects.
 
 WORKDIR /app
 # libexpat1: the GDAL bundled in the rasterio wheel links the system Expat library (libexpat.so.1),

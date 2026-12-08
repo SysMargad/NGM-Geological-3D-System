@@ -343,6 +343,34 @@ gap that is a whole multiple of the regular spacing with regular steps on both s
 `Irregular_Gaps` for any other unusual step (e.g. a spacing change) - not confirmed missing data.
 `Data_Gap` separates "no pXRF" from "pXRF measured; hole not placed / relative only".
 
+## Memory budget and instance restarts (v4.8)
+
+| Setting (env) | Default (512 MB instance) | Meaning |
+|---|---|---|
+| `NGM_MEMORY_TARGET_MB` | 350 | Normal operation stays below it (reported only) |
+| `NGM_MEMORY_SOFT_MB` | 380 | Above it no new job, table file or terrain read starts |
+| `NGM_MEMORY_HARD_MB` | 420 | No allocation starts if its estimate would end above it; a running job stops at its next step when the container reaches it |
+
+The figures are the container's (cgroup working set), scaled automatically on a larger instance.
+`GET /healthz` → `memory` (state, used, container peak, limit, OOM kills). The page header shows the
+server boot ID and the memory state.
+
+- **"Memory budget" (HTTP 503 `MEMORY_BUDGET`)** - the step was not started (or was stopped) to
+  keep the server alive; the loaded model is unchanged. Wait a minute and retry, or use a hole
+  filter / fewer files; unread files are read later with *Continue processing*.
+- **"The server restarted"** (boot ID changed) - every session's model is lost (memory only).
+  Check Render → the service → *Events* at that time: "Out of memory" = the budget did not hold
+  (report the `memory state=` lines before it); "health check failed", a deploy, or the free
+  instance's sleep are the other causes. The `server start … oom_kills=` line after a restart
+  shows the container's OOM-kill count.
+- Render log lines: `memory state=OK|ABOVE_TARGET|SOFT_LIMIT|HARD_LIMIT used_mb=… container_mb=…
+  jobs=… stages=…`, `job refused code=MEMORY_BUDGET`, `job stopped code=MEMORY_BUDGET`,
+  `table file skipped: memory budget`, `run diag=… container_mb=… container_peak_mb=…`.
+- **Large DEMs.** Tiled GeoTIFF / COG with overviews: windows and overviews only. A striped DEM
+  without overviews: read row-sampled (only the strips the coarse terrain grid needs). If even that
+  does not fit, the terrain report gives `WINDOW_TOO_LARGE` with the exact `gdal_translate -of COG`
+  command - convert the DEM and place the COG next to it.
+
 ## Sessions, sign-in renewal and recovery (v4.7)
 
 | Setting (env) | Default | Meaning |

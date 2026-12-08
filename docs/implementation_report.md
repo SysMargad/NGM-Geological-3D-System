@@ -1,5 +1,99 @@
 # Implementation report
 
+## v4.8 — Instance restart diagnosis, container memory budget, memory-safe terrain (2026-12-08, engine 4.8.0)
+
+**Reported in production (v4.7, diagnostic 07079448).** A signed-in run: sign-in, early check
+(collar CRS unknown, 2 DEM candidates), drillhole model, `PARTIAL_SUCCESS` (stage B stopped at
+its time budget) - then, three minutes later, Render restarted the instance and the server started
+with a new boot ID; the session and model were gone. The run's diagnostic reported RSS 389.5 MB,
+peak 495.9 MB on the 512 MB instance. Stage B: 678.6 s (165 downloads; sheet rows 144.7 s,
+download 204.2 s, normalisation 71.1 s, QA/QC + dedup 65.4 s, header 51.8 s, open workbook 38.3 s,
+serialisation 27.0 s).
+
+**Restart cause - what is and is not established.** An out-of-memory kill is the leading
+hypothesis, **not confirmed**: Render's *Events* / *Metrics* (which state "Out of memory" for an
+OOM restart) were not available to this work, and v4.7 logged no memory between runs. What the
+code shows: a production-scale synthetic workload (`tests/fixtures/workload.py`: 75 holes, ~160
+table files, 15,300 readings × 56 elements = 857k values) made **v4.7's** drillhole pipeline peak at
+about **400 MB of Python allocations** (tracemalloc), on top of the interpreter and libraries - so a
+489 MB-class peak is reproducible from the pipeline alone. The main consumers were an all-object
+long value table (a Python float per cell, a `DataFrame(dtype=object)` copy and filter copies),
+QA/QC merging the whole value table and building a signature for every reading, statistics merging
+the whole table, and a terrain / CRS / Continue step that unpacked the session tables and built the
+model twice. The restart came three minutes after the run, i.e. while the user was looking at the
+model or confirming the CRS / loading terrain - exactly the rebuild path. A sleeping free instance
+does not fit (it sleeps after ~15 min without requests). A failed health check is less likely but not
+excluded: `/healthz` is answered on its own request thread and never waits for a job, but a CPU-bound
+job slows every thread of the process. **To confirm**: Render dashboard →
+the service → *Events* at the restart time ("Out of memory (used over 512Mi)" or a health-check
+failure) and *Metrics → Memory*; from v4.8 the log also has `memory state=…` lines before a restart
+and `server start … oom_kills=…` after it.
+
+**Changes.**
+- *Container memory budget* (`ngm3d/memory.py`, config `memory`, env `NGM_MEMORY_{TARGET,SOFT,HARD}_MB`):
+  the container's own cgroup (v2, else v1: working set = usage − inactive file cache, the figure an
+  OOM kill is decided on; limit, `memory.peak`, `oom_kill` events) - not only Python allocations or
+  RSS. Target 350 / soft 380 / hard 420 MB for 512 MB, scaled to a larger instance. A job, a table
+  file and a terrain read start only when the **estimate** of what they need fits under the hard
+  limit and the container is below soft - never merely because current use is below the limit
+  (`admit`). A refused job answers `503 MEMORY_BUDGET`; the session and model stay. A background
+  *memory watch* samples every 2 s, logs `memory state=…` on every change and every 30 s during a
+  job, and stops a running job at its next step when the hard limit is reached (the drillhole model
+  already shown is kept). `/healthz` → `memory`; the page header shows the boot ID and memory state.
+- *Compact tables*: value labels (element, unit, flags, status) are categoricals (1–2 bytes per
+  value), numbers float64, the original cell kept as its own object; values are built from integer
+  codes per sheet; the raw table cells of normalised files are released; QA/QC builds signatures only
+  for candidate duplicates and computes statuses as codes; statistics work on codes and positions;
+  the JSON payload is streamed into gzip (same text). Session-packed tables keep categoricals as
+  codes and mostly-numeric object columns as float arrays (8.6 MB instead of 13.3 MB for the workload).
+- *Rebuilds*: a terrain retry builds the model once (v4.7: twice) and reuses the session's packed
+  tables; Continue releases the restored tables after merging; packing happens before the model is
+  built, never on top of it.
+- *Memory-safe terrain*: GDAL block cache 32 MB, range cache 24 MB, terrain memory limit = the hard
+  budget. A striped DEM without overviews whose window does not fit the read budget is now read
+  **row-sampled** - only the strips the coarse grid needs, in 64 KB ranges, admitted only when that
+  estimate fits (the 1.3 GB benchmark DEM: 195 of 9,612 window rows). Otherwise `WINDOW_TOO_LARGE`
+  with the exact COG command. The whole DEM is never downloaded; collar elevations are sampled
+  first; nothing is fabricated.
+- *Container*: `MALLOC_ARENA_MAX=2` (glibc otherwise keeps one arena per thread and freed memory
+  stays charged to the container).
+- *Restart reporting*: the page distinguishes server restart (boot ID changed; RAM-only data
+  cannot survive it), session expiry, Google re-authentication and memory budget refusals. The
+  session timeout was not increased.
+
+**Measured (synthetic workload, local, Python allocations by tracemalloc).**
+
+| | v4.7 | v4.8 |
+|---|---|---|
+| Full import, peak | ~402 MB | ~150–165 MB |
+| Continue after a partial import, peak above the loaded model | — | ~150 MB |
+| Terrain retry, peak above the loaded model | — (model built twice) | ~125 MB |
+| QA/QC / serialisation time | 3.4 s / 3.8 s | 1.5 s / 2.6 s |
+| Packed session tables | 13.3 MB | 8.6 MB |
+
+The model, statistics, QA/QC and audit output are identical to v4.7 for the synthetic fixtures
+(compared field by field; timings differ). The browser workflow (`tests/bench/browser_workflow.py`)
+passed locally in Edge on the 1.3 GB striped DEM: partial import → EPSG confirmed during the
+import → Continue → 15,300 / 15,300 readings → terrain READY → two more area loads → same boot ID.
+
+**Container benchmark (CI job `memory`).** The deployment image runs with `--memory=512m
+--memory-swap=512m` through the same workflow in Chrome; the job fails on an OOM kill, a restart,
+a lost reading, terrain not READY or a working-set peak ≥ 480 MB, and prints per-step peaks,
+`memory.peak` and `memory.events`. Its figures are reported with the CI run, not here.
+
+**Hosting options (no change made - a plan change needs the owner's approval).**
+- *A - stay on Render Free (512 MB) with the v4.8 budgets.* No cost. The budget refuses or stops
+  work before the instance is killed, so the worst case is a "memory budget" message instead of a
+  restart. Limits: the instance still sleeps after ~15 min without requests (the model is lost);
+  very large seasons may need more *Continue* steps or a hole filter; one job at a time.
+- *B - a larger paid instance (e.g. Render Standard, 2 GB).* The budgets scale with the container
+  limit automatically (no code change); larger imports and terrain grids fit in one run and the
+  instance does not sleep. Limits: monthly cost; sessions still live only in memory, so a deploy or
+  restart still loses them (zero persistence by design).
+
+**Not verified.** The restart cause in production (Render Events), and a signed-in production run
+of v4.8 on the real data - the real-data issue is not resolved until that run succeeds.
+
 ## v4.7 — Session stability, sign-in recovery, DEM-first CRS (2026-12-08, engine 4.7.0)
 
 **Reported in production (v4.6).** After an import and *Continue processing*, confirming EPSG

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .. import config
+from ..memory import budget as memory_budget, table_need_mb
 from ..models import RawTable, SourceFile
 from .classify import classify_table
 from .schema import SchemaMatcher, default_matcher
@@ -167,12 +168,18 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
             report["limit"] = _limit_text({"limit": "SESSION_BUDGET", "cells": cells_kept,
                                            "max_total_cells": lim.max_total_cells}, None)
             continue
+        # v4.8: a file is read only when its estimated parsing memory fits under the hard limit and the
+        # container is below the soft limit - never merely because current use is below the limit
+        need = table_need_mb(sf.size, ext)
         rss = memory_over(lim.rss_soft_limit_mb)
+        if rss is None and lim.rss_soft_limit_mb:
+            rss = memory_over(max(lim.rss_soft_limit_mb, memory_budget().hard_mb), need)
         if rss is not None:
             report["status"] = "SKIPPED_MEMORY_BUDGET"
-            report["limit"] = (f"Not read: the server's memory is at {rss} MB (limit {lim.rss_soft_limit_mb:.0f} "
-                               "MB). Process fewer files at a time (hole filter) or a narrower folder link.")
-            log.warning("table file skipped: memory budget (rss_mb=%s)", rss)  # no names in logs
+            report["limit"] = (f"Not read yet: the server's memory is at {rss} MB (soft limit "
+                               f"{lim.rss_soft_limit_mb:.0f} MB; this file needs about {need:.0f} MB more). Use "
+                               "Continue processing to read it - files already read are not read again.")
+            log.warning("table file skipped: memory budget (used_mb=%s need_mb=%.0f)", rss, need)  # no names
             continue
         try:
             with timed(timer, "download"):

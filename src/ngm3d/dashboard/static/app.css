@@ -45,6 +45,7 @@ input[type=checkbox], input[type=radio] { accent-color: var(--accent); }
 label { color: var(--ink-2); font-size: 12px; }
 .num { font-variant-numeric: tabular-nums; }
 .muted { color: var(--ink-2); }
+.warn-text { color: var(--warning); }
 .small { font-size: 11px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 [hidden] { display: none !important; }

@@ -22,7 +22,7 @@ import pandas as pd
 from .. import config
 from ..models import RawTable, SourceFile
 from ..parsers.values import parse_number, unit_key
-from ..util import memory_mb, release_memory
+from ..util import release_memory
 from .schema import SchemaMatcher, default_matcher
 
 
@@ -39,13 +39,18 @@ class TableLimits:
     max_file_mb: float = 100.0  # downloaded table / workbook size
     max_sheet_cells: int = 3_000_000  # stored cells of one sheet / CSV
     max_total_cells: int = 8_000_000  # cells of all tables kept in one run
-    rss_soft_limit_mb: float | None = 400.0  # stop reading before the instance runs out of memory
+    rss_soft_limit_mb: float | None = 380.0  # stop reading before the instance runs out of memory (v4.8:
+    # the container memory budget's soft limit, ngm3d/memory.py)
 
     @classmethod
     def from_config(cls) -> "TableLimits":
         c = (config.system().get("discovery", {}) or {}).get("limits", {}) or {}
         d = cls()
-        rss = c.get("rss_soft_limit_mb", d.rss_soft_limit_mb)
+        rss = c.get("rss_soft_limit_mb")
+        if rss is None:
+            from ..memory import budget
+
+            rss = budget().soft_mb
         env = os.environ.get("NGM_RSS_SOFT_LIMIT_MB", "").strip()  # host-specific tuning; "0" = off
         if env:
             try:
@@ -58,16 +63,19 @@ class TableLimits:
                    rss_soft_limit_mb=float(rss) if rss else None)
 
 
-def memory_over(limit_mb: float | None) -> float | None:
-    """Current RSS in MB if it is above the soft limit (after releasing freed memory), else None."""
+def memory_over(limit_mb: float | None, need_mb: float = 0.0) -> float | None:
+    """Memory in use in MB (v4.8: the container's, ngm3d/memory.py) if it - plus `need_mb` still to be
+    allocated - is above the limit (after releasing freed memory), else None."""
     if not limit_mb:
         return None
-    rss, _ = memory_mb()
-    if rss is None or rss <= limit_mb:
+    from ..memory import used_mb
+
+    used = used_mb()
+    if used is None or used + need_mb <= limit_mb:
         return None
     release_memory()
-    rss, _ = memory_mb()
-    return rss if rss is not None and rss > limit_mb else None
+    used = used_mb()
+    return used if used is not None and used + need_mb > limit_mb else None
 
 
 # --------------------------------------------------------------------- grids

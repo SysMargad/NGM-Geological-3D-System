@@ -53,6 +53,7 @@ from .normalization import (Overrides, detect_crs, normalize_collars, normalize_
                             normalize_surveys, unit_hints)
 from .normalization.areas import areas_from_paths, assign_areas, clean_folder_name
 from .normalization.overrides import TABLE_KINDS
+from .normalization.pxrf import concat_compact
 from .parsers.sample_id import _GENERIC_HOLE_RE, SampleIdParser, canon_hole_id
 from .terrain import TerrainResult, build_terrain
 from .terrain.build import category_outcome, dem_diagnosis, raster_outcome, raster_role
@@ -64,6 +65,7 @@ from .discovery.classify import KW as _CLASSIFY_KW
 from .discovery.provenance import DATASETS, is_integrated, select_sources
 
 PXRF_KW = _CLASSIFY_KW["pxrf"]
+from .memory import current as memory_now
 from .util import fingerprint, memory_mb, release_memory, scrub_secrets, utcnow
 from .validation.audit import audit_summary, hole_audit, holes_in_paths
 from .validation.completeness import completeness
@@ -579,8 +581,11 @@ class _RunState:
 def _diagnostic(diag_id: str, category: str, step: _Progress, st: _RunState, exc: BaseException | None,
                 t0: float, resolution: str | None = None) -> dict[str, Any]:
     rss, peak = memory_mb()
+    cm = memory_now()  # v4.8: the container's memory (cgroup) next to this process's RSS
     health = st.listing
     d: dict[str, Any] = {
+        "container_mb": cm.get("container_mb"), "container_peak_mb": cm.get("container_peak_mb"),
+        "container_limit_mb": cm.get("container_limit_mb"),
         "id": diag_id, "category": category, "stage": step.stage or step.failed_stage, "last_ok": step.last_ok,
         "exception_type": type(exc).__name__ if exc is not None else None, "code": getattr(exc, "code", None),
         "location": code_location(exc) if exc is not None and category in ("internal", "memory") else [],
@@ -647,11 +652,13 @@ def _log_run(result: "ModelResult", d: dict[str, Any]) -> None:
     s = result.summary or {}
     rq = d.get("drive_request") or {}
     line = ("run diag=%s status=%s code=%s run_status=%s category=%s stage=%s last_ok=%s exception=%s "
-            "seconds=%s rss_mb=%s peak_mb=%s files_listed=%s files_read=%s drive_issues=%s drive_requests=%s "
+            "seconds=%s rss_mb=%s peak_mb=%s container_mb=%s container_peak_mb=%s container_limit_mb=%s "
+            "files_listed=%s files_read=%s drive_issues=%s drive_requests=%s "
             "drive_backend_errors=%s drive_strategy=%s drive_circuit_open=%s drive_failed=%s location=%s")
     args = (d.get("id"), result.status, result.error_code, s.get("run_status") or ("FAILED" if not result.ok else None),
             d.get("category"), d.get("stage"), d.get("last_ok"), d.get("exception_type"), d.get("seconds"),
-            d.get("rss_mb"), d.get("peak_rss_mb"), d.get("files_listed"), d.get("files_read"),
+            d.get("rss_mb"), d.get("peak_rss_mb"), d.get("container_mb"), d.get("container_peak_mb"),
+            d.get("container_limit_mb"), d.get("files_listed"), d.get("files_read"),
             s.get("access_issues_by_category") or d.get("drive_category") or {}, d.get("drive_requests"),
             d.get("drive_backend_errors"), d.get("drive_strategy"), d.get("drive_circuit_open"),
             f"{rq.get('method')}/{rq.get('strategy') or '-'}/http{rq.get('http_status')}/{rq.get('reason') or '-'}"
@@ -888,7 +895,7 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
         ov = Overrides.from_dict(req.mapping)
     step("normalise")
     with timed(st.read_timer, "normalisation"):
-        tables = _normalise_tables(disc, files, ov, filt, connector, file_classes=sel.classes)
+        tables = _normalise_tables(disc, files, ov, filt, connector, file_classes=sel.classes, release=True)
     disc = _light_disc(disc)  # raw table grids are not needed after normalisation: release them now
     st.disc = disc
     release_memory()
@@ -946,10 +953,10 @@ def _terrain_roots(plan: Plan, listing: dict) -> list[dict]:
     return out
 
 
-def _area_holes(built: dict, area: str | None) -> set[str] | None:
+def _area_holes(areas: dict | None, area: str | None) -> set[str] | None:
     if not area:
         return None
-    holes = {h for h, (a, _) in (built.get("areas") or {}).items() if a == area}
+    holes = {h for h, (a, _) in (areas or {}).items() if a == area}
     return holes or None
 
 
@@ -965,6 +972,11 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
             ctx["ov"] = Overrides.from_dict(ctx["req"].mapping)
             tables["crs"] = detect_crs([], ctx["req"].mapping["crs"])
             ctx["crs_late"] = True
+    frames = ctx.pop("packed_frames", None)
+    if retain and frames is None and built is None:
+        # v4.8: a rebuild (Continue / terrain): packed before the model is built - not on top of it
+        frames = _pack_frames(tables) or False
+        release_memory()
     try:
         if not clock.can_start_terrain():
             incomplete += ["D", "E", "F", "G"]
@@ -997,7 +1009,8 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
                 _scan_dem_repositories(connector, ctx, step, clock)
             terrain = build_terrain(connector, ctx["terrain_files"], tables["collars"], tables["crs"],
                                     ctx["ov"].terrain_roles, progress=lambda d: step(step.stage or "terrain_inspect", d),
-                                    cancelled=step.cancelled, area_holes=_area_holes(built, area),
+                                    cancelled=step.cancelled, area_holes=_area_holes(built["areas"] if built is not None
+                                                                           else ctx.get("hole_areas"), area),
                                     phase=lambda name: step(name), deadline=clock.deadline_for,
                                     repository=ctx.get("repository"), dem_choice=ctx.get("dem_choice"))
             terrain.repository = ctx.get("repository_report") or {}
@@ -1030,9 +1043,14 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
         # G: DEM samples / derived elevations change collars and audit reasons: recompute; otherwise
         # only the terrain state changes
         step("terrain_model")
-        final = _assemble(ctx, _finish(tables, terrain, ctx) if (terrain.filled or terrain.samples
-                                                                   or ctx.get("crs_late"))
-                          else {**built, "terrain": terrain})
+        if built is None or terrain.filled or terrain.samples or ctx.get("crs_late"):
+            # v4.8: the pre-terrain tables go before the model is rebuilt (never two full sets in memory);
+            # a failure from here falls back to the published model or rebuilds without terrain
+            built = None
+            release_memory()
+            final = _assemble(ctx, _finish(tables, terrain, ctx))
+        else:
+            final = _assemble(ctx, {**built, "terrain": terrain})
     except (ProcessingError, ReadLimit) as exc:  # cancellation / time limit
         if st.delivered is None and result is None:
             raise
@@ -1049,15 +1067,18 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
         log.error("terrain stage failed diag=%s exception=%s location=%s", diag_id, type(exc).__name__,
                   " <- ".join(reversed(d["location"])) or "-")
         st.terrain_status = "FAILED"
-        base = result if result is not None else _assemble(ctx, built)
+        built = None
+        release_memory()
+        base = result if result is not None else _assemble(ctx, _finish(tables, TerrainResult(
+            status="FAILED", message="Terrain could not be applied."), ctx))
         out = _terrain_stopped(base, "FAILED", f"Terrain could not be applied ({type(exc).__name__}, diagnostic "
                                                f"ID {diag_id}); the drillhole model is shown without it.", d)
         if retain and out.ok:
-            out.retained = _retain(connector, tables, ctx, out, previous)
+            out.retained = _retain(connector, tables, ctx, out, previous, frames)
         return out
     final.phase = "complete"
     if retain and _retainable(final):
-        final.retained = _retain(connector, tables, ctx, final, terrain)
+        final.retained = _retain(connector, tables, ctx, final, terrain, frames)
     return final
 
 
@@ -1142,7 +1163,25 @@ def _pack_frame(df: pd.DataFrame) -> dict[str, Any]:
         if isinstance(dt, np.dtype) and dt.kind in "biufcmM":
             arr = np.ascontiguousarray(col.to_numpy())
             cols.append((name, "n", str(dt), zlib.compress(arr.tobytes(), 6), None))
+        elif isinstance(dt, pd.CategoricalDtype):  # v4.8: codes + categories, no per-row object copy
+            codes = np.ascontiguousarray(col.cat.codes.to_numpy())
+            cols.append((name, "c", (str(codes.dtype), bool(dt.ordered)), zlib.compress(codes.tobytes(), 6),
+                         list(dt.categories)))
         else:
+            arr = col.to_numpy(dtype=object)
+            isf = np.fromiter((type(x) is float for x in arr), dtype=bool, count=len(arr))
+            if len(arr) >= 1000 and isf.sum() > len(arr) // 2:
+                # v4.8: mostly numbers (Original_Value: the source's own cells) - a float array plus the
+                # few other objects (text, integers, None) by code, instead of hashing every number
+                rest = arr[~isf]
+                codes, uniques = pd.factorize(rest)  # NaN is a float: the only missing value here is None (-1)
+                cols.append((name, "m", dt, (zlib.compress(np.packbits(isf).tobytes(), 6),
+                                             zlib.compress(arr[isf].astype("float64").tobytes(), 6),
+                                             zlib.compress(np.ascontiguousarray(codes.astype(np.int32)).tobytes(), 6)),
+                             list(uniques)))
+                del rest, codes
+                continue
+            del isf
             codes, uniques = pd.factorize(col, use_na_sentinel=False)
             codes = np.ascontiguousarray(codes.astype(np.int32))
             cols.append((name, "o", dt, zlib.compress(codes.tobytes(), 6), list(uniques)))
@@ -1155,16 +1194,30 @@ def _unpack_frame(p: dict[str, Any]) -> pd.DataFrame:
     for name, kind, dt, blob, uniques in p["cols"]:
         if kind == "n":
             data[name] = np.frombuffer(zlib.decompress(blob), dtype=np.dtype(dt)).copy()
+        elif kind == "c":
+            codes = np.frombuffer(zlib.decompress(blob), dtype=np.dtype(dt[0])).copy()
+            data[name] = pd.Categorical.from_codes(codes, categories=uniques, ordered=dt[1])
+        elif kind == "m":
+            n = int(p["n"])
+            isf = np.unpackbits(np.frombuffer(zlib.decompress(blob[0]), dtype=np.uint8), count=n).astype(bool)
+            vals = np.empty(n, dtype=object)
+            vals[isf] = np.frombuffer(zlib.decompress(blob[1]), dtype=np.float64).tolist()
+            u = np.empty(len(uniques) + 1, dtype=object)  # the last slot (code -1) is None
+            u[:-1] = uniques
+            codes = np.frombuffer(zlib.decompress(blob[2]), dtype=np.int32)
+            if len(codes):
+                vals[~isf] = u[codes]
+            del u, isf, codes
+            data[name] = vals
         else:
             codes = np.frombuffer(zlib.decompress(blob), dtype=np.int32)
-            vals = np.empty(len(codes), dtype=object)
-            if len(codes):
-                u = np.empty(len(uniques), dtype=object)
-                u[:] = uniques
-                vals[:] = u[codes]
-            ser = pd.Series(vals, dtype=object)
-            data[name] = ser if dt == np.dtype(object) else ser.astype(dt)
-    df = pd.DataFrame(data, columns=[c[0] for c in p["cols"]])
+            u = np.empty(len(uniques), dtype=object)
+            u[:] = uniques
+            vals = u[codes] if len(codes) else np.empty(0, dtype=object)
+            del u
+            data[name] = vals if dt == np.dtype(object) else pd.Series(vals, dtype=object).astype(dt)
+    # v4.8: no consolidating copy of the columns just unpacked
+    df = pd.DataFrame({c[0]: data.pop(c[0]) for c in p["cols"]}, copy=False)
     if len(df.columns) == 0:
         df = pd.DataFrame(index=range(p["n"]))
     if p["index"] is not None:
@@ -1174,7 +1227,8 @@ def _unpack_frame(p: dict[str, Any]) -> pd.DataFrame:
 
 
 def _packed_size(p: dict[str, Any]) -> int:
-    return sum(len(c[3]) + 16 * len(c[4] or ()) for c in p["cols"])
+    return sum((sum(map(len, c[3])) if isinstance(c[3], tuple) else len(c[3])) + 16 * len(c[4] or ())
+               for c in p["cols"])
 
 
 def _retainable(res: ModelResult) -> bool:
@@ -1191,10 +1245,9 @@ def _light_disc(disc: DiscoveryResult) -> DiscoveryResult:
     return out
 
 
-def _retain(connector, tables: dict, ctx: dict, result: ModelResult,
-            terrain: TerrainResult | None = None) -> dict[str, Any] | None:
-    """Context for terrain_update: packed normalised tables (no raw grids), the listing and the
-    terrain state. Session memory only; None when larger than server.terrain_context_max_mb."""
+def _pack_frames(tables: dict) -> tuple[dict[str, Any], int] | None:
+    """The normalised tables' DataFrames packed for the session; None when larger than
+    server.terrain_context_max_mb or not packable."""
     limit = int(float(config.system().get("server", {}).get("terrain_context_max_mb", 48)) * 1048576)
     try:
         packed: dict[str, Any] = {}
@@ -1206,17 +1259,52 @@ def _retain(connector, tables: dict, ctx: dict, result: ModelResult,
                 if size > limit:
                     log.warning("terrain context not kept: over %s MB", limit // 1048576)
                     return None
-            else:
-                packed[k] = ("value", v)
     except Exception as exc:  # a context that cannot be kept only disables the retry
         log.warning("terrain context not kept exception=%s", type(exc).__name__)
         return None
+    return packed, size
+
+
+def _retain(connector, tables: dict, ctx: dict, result: ModelResult,
+            terrain: TerrainResult | None = None, frames: Any = None) -> dict[str, Any] | None:
+    """Context for terrain_update: packed normalised tables (no raw grids), the listing and the
+    terrain state. Session memory only; None when larger than server.terrain_context_max_mb.
+    v4.8: `frames` = the frames packed earlier in this run (before the model was built, so packing
+    never adds to the model's peak) or reused unchanged from the session (terrain retry); False = they
+    could not be kept."""
+    if frames is False:
+        return None
+    got = frames if frames is not None else _pack_frames(tables)
+    if got is None:
+        return None
+    pf, size = got
+    packed: dict[str, Any] = {}
+    for k, v in tables.items():
+        if isinstance(v, pd.DataFrame):
+            if k not in pf:  # a frame not packed earlier (never expected): pack it now
+                pf = {**pf, k: ("frame", _pack_frame(v))}
+                size += _packed_size(pf[k][1])
+            packed[k] = pf[k]
+        else:
+            packed[k] = ("value", v)
     keep = {k: v for k, v in ctx.items() if k not in ("filt", "ov", "disc", "crs_provider")}
     keep["disc"] = _light_disc(ctx["disc"])
     keep["terrain"] = terrain
     keep["rkeys"] = dict(getattr(connector, "_rkeys", {}) or {})
     size += 200 * (len(keep.get("other_paths") or []) + len(keep.get("files") or []))
     return {"tables": packed, "ctx": keep, "size": size, "areas": list(result.summary.get("areas") or [])}
+
+
+def context_rows(retained: dict[str, Any] | None) -> int:
+    """Value rows (pXRF + assay) of a session's packed tables: the size of a terrain / Continue rebuild."""
+    if not retained:
+        return 0
+    n = 0
+    for k in ("values", "assay_v"):
+        kind, v = (retained.get("tables") or {}).get(k, (None, None))
+        if kind == "frame" and isinstance(v, dict):
+            n += int(v.get("n") or 0)
+    return n
 
 
 def _restore(retained: dict[str, Any]) -> tuple[dict, dict]:
@@ -1272,7 +1360,7 @@ def _merge_tables(old: dict[str, Any], new: dict[str, Any], filt) -> dict[str, A
         out["collars"] = pd.concat([old["collars"], add_f], ignore_index=True)
     for k in ("surveys_all", "surveys", "readings", "values", "assay_r", "assay_v", "geology", "geotech"):
         if isinstance(new.get(k), pd.DataFrame) and len(new[k]):
-            out[k] = pd.concat([old[k], new[k]], ignore_index=True) if len(old[k]) else new[k]
+            out[k] = concat_compact([old[k], new[k]]) if len(old[k]) else new[k]
     for k in ("surveys_all", "surveys"):
         if len(out[k]) and {"Hole_ID", "Depth_m"} <= set(out[k].columns):
             out[k] = out[k].drop_duplicates(["Hole_ID", "Depth_m"], keep="first").reset_index(drop=True)
@@ -1327,8 +1415,10 @@ def _continue(connector, retained: dict[str, Any], step: _Progress, st: _RunStat
     step("normalise")
     known = set(tables["collars_all"]["Hole_ID"]) if len(tables["collars_all"]) else set()
     with timed(st.read_timer, "normalisation"):
-        new = _normalise_tables(new_disc, ctx["files"], ov, filt, connector, file_classes=classes, known_extra=known)
+        new = _normalise_tables(new_disc, ctx["files"], ov, filt, connector, file_classes=classes, known_extra=known,
+                                release=True)
         merged = _merge_tables(tables, new, filt)
+    del tables  # v4.8: the restored value tables are replaced by the merged ones - not kept alongside
     done = {r["file_id"] for r in new_disc.file_reports}
     light = _light_disc(new_disc)
     reports = [r for r in old.file_reports if r["file_id"] not in done] + light.file_reports
@@ -1348,13 +1438,14 @@ def _continue(connector, retained: dict[str, Any], step: _Progress, st: _RunStat
     if previous is not None and previous.status not in ("PENDING", "NOT_STARTED") and not new_collars:
         # no new collar: the terrain already read for this model stays valid - not read again
         ctx["incomplete"] += [x for x in was if x in "DEFG"]
+        frames = _pack_frames(merged) or False  # v4.8: before the model is built, not on top of it
         final = _assemble(ctx, _finish(merged, previous, ctx))
         final.phase = "complete"
         if _retainable(final):
-            final.retained = _retain(connector, merged, ctx, final, previous)
+            final.retained = _retain(connector, merged, ctx, final, previous, frames)
         return final
-    built = _finish(merged, TerrainResult(status="PENDING"), ctx)
-    return _terrain_stages(connector, merged, ctx, built, None, step, st, clock, diag_id, t0, None, True,
+    # v4.8: built once, after terrain (no second full set of tables while terrain is read)
+    return _terrain_stages(connector, merged, ctx, None, None, step, st, clock, diag_id, t0, None, True,
                            previous=previous)
 
 
@@ -1363,6 +1454,10 @@ def _terrain_retry(connector, retained: dict[str, Any], area: str | None, step: 
                    dem: str | None = None) -> ModelResult:
     step("verify_access")
     tables, ctx = _restore(retained)
+    # v4.8: the frames are restored and never changed by a terrain retry: the session's packed copy is
+    # kept as it is (repacking would hold a second copy while the model is built)
+    pf = {k: v for k, v in retained["tables"].items() if v[0] == "frame"}
+    ctx["packed_frames"] = (pf, sum(_packed_size(v[1]) for v in pf.values()))
     req: ProcessRequest = ctx["req"]
     if crs and crs.get("epsg"):
         # the user confirmed the collar CRS: recorded in this session's request (never in Drive)
@@ -1381,7 +1476,9 @@ def _terrain_retry(connector, retained: dict[str, Any], area: str | None, step: 
     st.root, st.files, st.listing = ctx["root"], ctx["files"], ctx["listing"]
     st.terrain_roots = ctx.get("terrain_roots") or []
     step("qaqc_xyz")
-    built = _finish(tables, TerrainResult(status="PENDING"), ctx)
+    # v4.8: the model is built once, after terrain (v4.7 also built it before terrain: two full sets of
+    # tables in memory); only an area request without the stored area of each hole builds it first
+    built = _finish(tables, TerrainResult(status="PENDING"), ctx) if area and not ctx.get("hole_areas") else None
     return _terrain_stages(connector, tables, ctx, built, None, step, st, clock, diag_id, t0, area, True,
                            previous=previous)
 
@@ -1492,6 +1589,7 @@ def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
     source = {"type": root.source_type, "id": root.id, "name": root.name, "kind": root.kind, "url": req.source_url}
     terrain: TerrainResult = built["terrain"]
     _label_patches(terrain, built["areas"])
+    ctx["hole_areas"] = dict(built["areas"])  # v4.8: area of each hole (a later terrain retry for one area)
     summary = _summary(built, disc, files)
     summary.update(_terrain_summary(terrain, built))
     summary["folders_listed"] = listing.get("folders")
@@ -1595,6 +1693,7 @@ def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
     manifest = {"source": source, "listed_at": processed_at, "fingerprint": ctx["source_fp"],
                 "files": ctx["manifest_files"], "discovery": disc.file_reports}
     summary["peak_rss_mb"] = peak_rss_mb()
+    summary["container_peak_mb"] = memory_now().get("container_peak_mb")  # v4.8 (None outside a container)
     try:
         report_md = render_report(meta, built, summary, disc)
     except Exception as exc:  # the written report is optional: never lose the model for it
@@ -1855,6 +1954,15 @@ def _per_table(fn: Callable, tables: list, failures: list[dict], issues: list[Is
     return fn(good, *args, **kw)
 
 
+def _release_frames(tables: list) -> None:
+    """v4.8: the raw cells of tables already normalised are not kept for the rest of the run (header and
+    row count stay for the schema report); collar and survey tables keep theirs (CRS evidence)."""
+    for t in tables:
+        if t.n_rows is None:
+            t.n_rows = len(t.frame)
+        t.frame = t.frame.iloc[:0].copy()
+
+
 def _tag_collar_sources(tables: list) -> None:
     """Collar source priority (v4.5): an authoritative collar REGISTER (one table for several holes,
     not inside a hole folder) before measured collar SURVEY files (per hole / collar-survey folder),
@@ -1875,9 +1983,10 @@ def _tag_collar_sources(tables: list) -> None:
 
 def _normalise_tables(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, filt,
                       connector: SourceConnector, file_classes: dict[str, str] | None = None,
-                      known_extra: set[str] | None = None) -> dict[str, Any]:
+                      known_extra: set[str] | None = None, release: bool = False) -> dict[str, Any]:
     """Collar, survey, pXRF, assay and interval tables -> normalised frames (no terrain yet).
-    `known_extra`: hole IDs already known from the session (Continue processing)."""
+    `known_extra`: hole IDs already known from the session (Continue processing). `release`: drop the
+    raw cells of the normalised pXRF / assay / interval tables (the final normalisation of a run)."""
     issues: list[Issue] = []
     failures: list[dict] = []
     _tag_collar_sources(disc.by_kind("collar"))
@@ -1916,6 +2025,8 @@ def _normalise_tables(disc: DiscoveryResult, files: list[SourceFile], ov: Overri
 
     readings, values, pi = _per_table(normalize_pxrf_tables, disc.by_kind("pxrf"), failures, issues, parser, ov)
     issues += pi
+    if release:
+        _release_frames(disc.by_kind("pxrf"))
     pxrf_holes_all = _reading_holes(readings)
     if filt and len(readings):
         keep = readings["Hole_ID"].map(lambda h: filt(h) if h else False) | readings["Hole_Candidate"].map(
@@ -1926,6 +2037,8 @@ def _normalise_tables(disc: DiscoveryResult, files: list[SourceFile], ov: Overri
                                      data_kind="LAB_ASSAY")
     geology = _per_table(normalize_intervals, disc.by_kind("geology"), failures, issues, parser, "geology")
     geotech = _per_table(normalize_intervals, disc.by_kind("geotech"), failures, issues, parser, "geotech")
+    if release:
+        _release_frames(disc.by_kind("assay") + disc.by_kind("geology") + disc.by_kind("geotech"))
 
     collars = _fill_dtm(collars, files, ov, issues, connector)
 

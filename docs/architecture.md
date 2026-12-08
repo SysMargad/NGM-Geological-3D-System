@@ -167,6 +167,11 @@ second rendering stack for the same view.
    mapping when confirmation is needed).
 5. Refresh → the same request re-read from Drive (`source_unchanged` reported).
 6. Clear / sign-out / 120 min idle (user activity only) / 8 h after the last sign-in / eviction / restart → session data dropped; tokens revoked (v4.7). The same account signing in again keeps its session; another account never does.
+7. Memory (v4.8, `ngm3d/memory.py`): every job is admitted by its estimated need against the
+   container's memory budget (cgroup working set; 350 / 380 / 420 MB on 512 MB, scaled on larger
+   instances) - refused → `503 MEMORY_BUDGET`, session and model unchanged. A watch thread samples
+   the container every 2 s (log `memory state=`), and a job is stopped at its next step when the hard
+   limit is reached. A process restart (new boot ID) loses every session: RAM only, by design.
 
 ## Statuses
 `MODEL_READY` (placeable readings and valid values exist) · `NEEDS_MAPPING` (blocking schema

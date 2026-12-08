@@ -236,8 +236,14 @@ def test_trace_without_eoh_and_without_reading_depths_is_skipped_not_a_crash():
 
 
 def test_memory_guard_limit_comes_from_config_or_environment(monkeypatch):
+    from ngm3d import memory
+
     monkeypatch.delenv("NGM_RSS_SOFT_LIMIT_MB", raising=False)
-    assert TableLimits.from_config().rss_soft_limit_mb == 400
+    for k in ("TARGET", "SOFT", "HARD"):
+        monkeypatch.delenv(f"NGM_MEMORY_{k}_MB", raising=False)
+    monkeypatch.setattr(memory, "_probe", lambda: {"used_mb": 100.0, "container_limit_mb": None})
+    # v4.8: the container memory budget's soft limit (config memory.soft_mb), was a fixed 400 MB
+    assert TableLimits.from_config().rss_soft_limit_mb == 380
     monkeypatch.setenv("NGM_RSS_SOFT_LIMIT_MB", "450")
     assert TableLimits.from_config().rss_soft_limit_mb == 450
     monkeypatch.setenv("NGM_RSS_SOFT_LIMIT_MB", "0")

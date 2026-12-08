@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 4.7.0
+engine_version: 4.8.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -74,6 +74,26 @@ google_drive:
     max_file_mb: 50
   google_sheet_export_mime: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
 
+# v4.8 memory budget of the instance (ngm3d/memory.py), measured on the CONTAINER (cgroup working set:
+# Python, NumPy, GDAL, HTTP buffers, allocator) - production v4.7 peaked at 495.9 MB of 512 MB and the
+# instance restarted. Values are for a 512 MB instance and scale with a different container limit.
+# Env overrides: NGM_MEMORY_TARGET_MB, NGM_MEMORY_SOFT_MB, NGM_MEMORY_HARD_MB.
+memory:
+  target_mb: 350        # normal operation stays below this (reported)
+  soft_mb: 380          # no new table file, job or terrain read starts above this
+  hard_mb: 420          # nothing expensive starts that would end above this; a running job stops here
+  reference_limit_mb: 512
+  scale_with_limit: true
+  sample_seconds: 2     # background sampling (peak per job; stops a job at the hard limit)
+  log_seconds: 30       # one `memory state=` log line this often while a job runs (numbers only)
+  # Job admission estimates (MB): a job starts only when current use is below soft_mb and use plus the
+  # estimate stays below hard_mb. Terrain / Continue rebuild the model from the session's packed tables:
+  # measured +127 MB Python peak for 856,800 values (synthetic production-size workload,
+  # tests/fixtures/workload.py) - about 0.15 MB per 1000 values.
+  import_job_mb: 60
+  rebuild_mb_per_1000_values: 0.15
+  rebuild_base_mb: 30
+
 server:
   # Sessions live in server memory only and are destroyed on logout, clear, expiry or restart.
   # v4.7: idle timeout renewed by the user's own actions (not by the page's keep-alive heartbeat);
@@ -117,7 +137,8 @@ discovery:
     max_file_mb: 100           # workbook / CSV size read into memory
     max_sheet_cells: 3000000   # stored cells of one sheet or CSV
     max_total_cells: 8000000   # table cells kept by one run
-    rss_soft_limit_mb: 400     # stop reading tables above this process memory (Linux hosts)
+    # v4.8: no further table file is read above the memory budget's soft limit (section `memory`);
+    # env NGM_RSS_SOFT_LIMIT_MB still overrides it ("0" = off)
   csv_encodings: ["utf-8-sig", "utf-16", "cp1251", "latin-1"]
   # Worksheets never read (by their name, whole words): charts, pivots, lookups, instructions. Reported
   # per file as skipped sheets. A sheet whose header names no drillhole columns is not read further.
@@ -261,6 +282,10 @@ terrain:
   repository_spatial_candidates: 6   # name-unmatched DEMs tried by footprint (header read only), similar names first
   project_name_parent_levels: 3      # parent folders of the linked folder used as project names
   cog_hint_mb: 200                   # larger rasters that are not tiled + overviews get a COG conversion hint
+  # v4.8: a striped raster without overviews whose window exceeds the read budget is read row-sampled
+  # (only the strips the coarse grid needs, in small ranges); otherwise WINDOW_TOO_LARGE + COG hint
+  row_sampling: true
+  row_sample_chunk_kb: 64
   target_cell_m: 3                   # selected-area terrain cell (never finer than the DEM itself)
   overview_enabled: true             # one coarse surface around all patches (masked under them)
   overview_cell_m: 20
@@ -269,16 +294,16 @@ terrain:
   max_rasters_inspected: 16      # headers read per run (a few small range requests each)
   max_read_mb: 350               # Drive bytes read for terrain per run, all rasters together
   max_seconds: 240
-  cache_mb: 48                   # in-memory range cache (released after the run)
+  cache_mb: 24                   # in-memory range cache (released after the run); v4.8: 48 -> 24
   chunk_kb: 512
   readahead_chunks: 4             # sequential reads fetch up to chunk x readahead per request
   grid_max_cells: 320            # longest side of one terrain patch grid (vertices)
-  # v4.5 memory budget (terrain/build.memory_plan): before terrain grids are allocated the process
-  # memory is measured; the grid is reduced to fit, or terrain is not read (RESOURCE_LIMIT, exact
-  # numbers reported) - never an out-of-memory kill of the 512 MB instance. Env override:
+  # v4.5 memory budget (terrain/build.memory_plan): before terrain grids are allocated the container
+  # memory is measured (v4.8: cgroup, not only this process); the grid is reduced to fit, or terrain is
+  # not read (RESOURCE_LIMIT, exact numbers reported) - never an out-of-memory kill of the 512 MB
+  # instance. The limit is the memory budget's hard limit (section `memory`); env override:
   # NGM_TERRAIN_MEMORY_LIMIT_MB ("0" = off).
-  memory_limit_mb: 470
-  gdal_cache_mb: 64              # GDAL block cache (terrain/drive_io.gdal_env)
+  gdal_cache_mb: 32              # GDAL block cache (terrain/drive_io.gdal_env); v4.8: 64 -> 32
   memory_reserve_mb: 24          # serialisation of the terrain payload
   memory_min_headroom_mb: 16
   margin_m: 250                  # around the collars of a patch

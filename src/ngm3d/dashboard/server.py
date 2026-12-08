@@ -44,13 +44,14 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .. import TEMPLATE_ID, config
+from .. import memory as memwatch
 from ..cloud_guard import require_cloud
 from ..connectors.base import SourceAccessError, SourceConnector
 from ..connectors.urls import InvalidSourceURL, parse_drive_url
 from ..discovery.provenance import DATASETS
-from ..engine import (RESOLUTIONS, STAGES, ModelResult, ProcessRequest, code_location, continue_update, files_waiting,
-                      process, public_diagnostic, sanitize_mapping, terrain_update)
-from ..util import scrub_secrets
+from ..engine import (RESOLUTIONS, STAGES, ModelResult, ProcessRequest, code_location, context_rows, continue_update,
+                      files_waiting, process, public_diagnostic, sanitize_mapping, terrain_update)
+from ..util import release_memory, scrub_secrets
 from .auth import DRIVE_READONLY, WRITE_SCOPES, AuthError, AuthSettings, ConfigError, GoogleOAuth, iap_identity
 from .sessions import Session, SessionLimitError, SessionStore
 
@@ -83,7 +84,8 @@ ERROR_HTTP = {"INVALID_URL": 400, "NOT_A_FOLDER": 400, "NOT_SIGNED_IN": 401, "AU
               "APP_NOT_AUTHORIZED": 403, "DOMAIN_POLICY": 403, "DOWNLOAD_RESTRICTED": 403,
               "DOWNLOAD_QUOTA_EXCEEDED": 429, "SHORTCUT_BROKEN": 422, "RANGE_UNSUPPORTED": 422,
               # this server's own limits (memory of the instance, processing time)
-              "OUT_OF_MEMORY": 503, "TIME_LIMIT": 503, "NO_TERRAIN_CONTEXT": 409}
+              "OUT_OF_MEMORY": 503, "TIME_LIMIT": 503, "NO_TERRAIN_CONTEXT": 409,
+              "MEMORY_BUDGET": 503}  # v4.8: a job not started / stopped to keep the instance alive
 AUDIT_KEYS = ("holes_discovered", "holes_absolute_3d", "holes_relative_only", "holes_excluded", "holes_filtered_out",
               "holes_by_exclusion_reason", "collars_dem_derived", "collars_measured_elevation")
 _HOLE_TOKEN = re.compile(r"^[A-Za-z0-9*?_.\-]{1,40}$")
@@ -193,8 +195,15 @@ class App:
         self.boot_id = secrets.token_hex(6)
         self.started_at = time.time()
         self.store.on_end = self.session_ended
-        log.info("server start boot=%s idle_min=%d max_hours=%.1f", self.boot_id, cfg.idle_seconds // 60,
-                 cfg.max_age_seconds / 3600)
+        # v4.8: container memory (cgroup) sampled in the background - budget, peak per job, stop at the
+        # hard limit; the `memory state=` log lines before a restart show whether memory was the cause
+        self.memory = memwatch.Watch()
+        m = memwatch.current()
+        b = memwatch.budget(m.get("container_limit_mb"))
+        log.info("server start boot=%s idle_min=%d max_hours=%.1f memory_source=%s container_limit_mb=%s "
+                 "used_mb=%s target_mb=%s soft_mb=%s hard_mb=%s oom_kills=%s", self.boot_id, cfg.idle_seconds // 60,
+                 cfg.max_age_seconds / 3600, m.get("source"), m.get("container_limit_mb"), m.get("used_mb"),
+                 b.target_mb, b.soft_mb, b.hard_mb, m.get("oom_kills"))
 
     def session_ended(self, s: Session, reason: str) -> None:
         """A session ends (sign-out, idle timeout, maximum lifetime, eviction): its terrain context
@@ -318,6 +327,7 @@ class DashboardServer(ThreadingHTTPServer):
     def server_close(self) -> None:
         super().server_close()
         self.app.store.stop()
+        self.app.memory.stop()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -457,7 +467,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "sessions": {"idle_minutes": round(cfg.idle_seconds / 60),
                                                      "max_hours": round(cfg.max_age_seconds / 3600, 2),
                                                      "persistent": False},
-                                        "dem_repositories_configured": len(repository_urls())})
+                                        "dem_repositories_configured": len(repository_urls()),
+                                        "memory": self._memory_health()})
             if path == "/auth/login":
                 return self._login()
             if path == "/auth/callback":
@@ -567,8 +578,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def _server_info(self) -> dict[str, Any]:
         app = self.app
+        m = app.memory.snapshot()
         return {"boot_id": app.boot_id, "uptime_s": int(time.time() - app.started_at),
-                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(app.started_at))}
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(app.started_at)),
+                # v4.8: memory state of the instance (numbers only) - the page tells "memory budget" apart
+                # from a restart, an expired session and a Google sign-in
+                "memory": {k: m.get(k) for k in ("state", "used_mb", "soft_mb", "hard_mb", "container_limit_mb")}}
+
+    def _memory_health(self) -> dict[str, Any]:
+        m = self.app.memory.snapshot()
+        keys = ("state", "used_mb", "process_rss_mb", "process_peak_mb", "container_mb", "container_usage_mb",
+                "container_peak_mb", "container_limit_mb", "anon_mb", "file_cache_mb", "oom_kills", "source",
+                "target_mb", "soft_mb", "hard_mb", "peak_since_start_mb", "running_jobs")
+        return {k: m.get(k) for k in keys}
 
     @staticmethod
     def _model_info(s: Session | None) -> dict[str, Any] | None:
@@ -872,6 +894,19 @@ class Handler(BaseHTTPRequestHandler):
             if not app.jobs.acquire(blocking=False):
                 return self._json(429, {"ok": False, "error_code": "SERVER_BUSY",
                                         "message": "The server is processing other datasets. Retry in a minute."})
+            # v4.8: a job starts only with its estimated memory under the budget (never merely because
+            # current use is below the limit); the session and its model are unchanged when refused
+            ctx = (s.pending_ctx if kind == "continue" and s.pending_ctx else getattr(s, "terrain_ctx", None))
+            need = memwatch.job_need_mb(kind, context_rows(ctx) if kind != "import" else 0)
+            decision = memwatch.admit(need, f"{kind}_job")
+            if not decision["ok"]:
+                app.jobs.release()
+                log.warning("job refused code=MEMORY_BUDGET kind=%s need_mb=%s used_mb=%s soft_mb=%s hard_mb=%s",
+                            kind, decision["need_mb"], decision["used_mb"], decision["soft_mb"], decision["hard_mb"])
+                if kind in ("terrain", "continue"):
+                    s.resume = {"kind": kind, "area": area, "crs": crs, "dem": dem}
+                return self._json(503, {"ok": False, "error_code": "MEMORY_BUDGET", "memory": decision,
+                                        "message": memwatch.describe(decision), "model": Handler._model_info(s)})
             job = Job(app, s, req, refresh, connector, background, kind=kind, area=area, crs=crs, dem=dem)
             if background:
                 threading.Thread(target=job.run_detached, name="ngm3d-job", daemon=True).start()
@@ -931,6 +966,8 @@ class Job:
         if kind == "import":
             s.early = None  # the precheck of this import replaces the previous one
         self.applied_crs: dict[str, Any] | None = None  # v4.7: CRS confirmed during this run and applied
+        self.memory_stopped = False  # v4.8: stopped at the memory budget's hard limit
+        app.memory.job_started(self.id)
         self.previous_fp = s.model.manifest.get("fingerprint") if s.model else None
         s.cancel_requested = False
         s.job = {"id": self.id, "state": "running", "phase": None, "http_status": None, "result": None,
@@ -942,6 +979,7 @@ class Job:
         return self.s.generation == self.gen and self.app.store.alive(self.s)
 
     def progress(self, stage: str, detail: str | None) -> None:
+        self.app.memory.job_stage(self.id, stage)
         if self.s.generation == self.gen:
             self.s.progress = {"running": True, "stage": stage, "detail": detail, "stages": list(STAGES),
                                "started": self.started, "job_id": self.id, "phase": self.phase,
@@ -955,6 +993,9 @@ class Job:
         # for a single step that overruns it (e.g. one very slow download)
         if time.time() > self.deadline + self.app.cfg.hard_stop_grace_s:
             self.timed_out = True
+            return True
+        if self.app.memory.hard_reached(self.id):  # v4.8: stop before the instance is killed
+            self.memory_stopped = True
             return True
         return self.s.cancel_requested or self.s.generation != self.gen
 
@@ -1008,6 +1049,8 @@ class Job:
                                  on_early=self.on_early, crs_provider=self.crs_provider)
         finally:
             self.app.jobs.release()
+            self.memory_peak = self.app.memory.job_finished(self.id)
+            release_memory()  # freed run memory back to the OS before the next request
         return self.finish(result)
 
     def run_detached(self) -> None:
@@ -1046,6 +1089,20 @@ class Job:
                                   f"(diagnostic ID {diag.get('id')}). Nothing was stored; the previous model (if "
                                   "any) is unchanged. Use the hole filter or a narrower folder link.")
                 diag.update(category="timeout", resolution=RESOLUTIONS["timeout"])
+        if self.memory_stopped:
+            snap = self.app.memory.snapshot()
+            why = (f"the server's memory reached its limit ({snap.get('used_mb')} MB, hard limit "
+                   f"{snap.get('hard_mb')} MB of a {snap.get('container_limit_mb') or 'unknown'} MB instance) and "
+                   "this step was stopped to keep the server running")
+            if result.ok:
+                result.message += f" Note: {why}; retry the incomplete part later."
+            elif result.error_code in ("CANCELLED", None):
+                result.error_code = "MEMORY_BUDGET"
+                result.message = (f"Stopped: {why}. Nothing was stored; the loaded model (if any) is unchanged. "
+                                  "Retry in a minute, or process fewer holes at a time.")
+                diag.update(category="memory", resolution=RESOLUTIONS["memory"])
+            log.warning("job stopped code=MEMORY_BUDGET job=%s kind=%s used_mb=%s hard_mb=%s", self.id, self.kind,
+                        snap.get("used_mb"), snap.get("hard_mb"))
         if result.error_code == "AUTH_EXPIRED":
             s.auth = None
             if self.kind in ("terrain", "continue"):
@@ -1103,12 +1160,15 @@ class Job:
                 "message": scrub_secrets(result.message), "replaced": replaced,
                 "source_unchanged": (self.previous_fp == result.manifest.get("fingerprint"))
                 if self.refresh and replaced else None, "model": Handler._model_info(s),
-                "diagnostic": public_diagnostic(diag), **failure_extra}
+                "diagnostic": public_diagnostic(diag), **failure_extra,
+                "memory": {"job_peak_mb": getattr(self, "memory_peak", None),
+                           **{k: v for k, v in self.app.memory.snapshot().items()
+                              if k in ("state", "used_mb", "soft_mb", "hard_mb", "container_limit_mb")}}}
         code = 200 if result.ok else ERROR_HTTP.get(result.error_code or "", 422)
         log.info("process status=%s code=%s http=%s diag=%s job=%s kind=%s phase=%s seconds=%.1f background=%s "
-                 "incomplete=%s", result.status, result.error_code, code, diag.get("id"), self.id, self.kind,
-                 self.phase or "-", seconds, self.background,
-                 ",".join((result.summary or {}).get("incomplete_stages") or []) or "-")
+                 "incomplete=%s memory_peak_mb=%s", result.status, result.error_code, code, diag.get("id"), self.id,
+                 self.kind, self.phase or "-", seconds, self.background,
+                 ",".join((result.summary or {}).get("incomplete_stages") or []) or "-", getattr(self, "memory_peak", None))
         return code, body
 
 
@@ -1167,6 +1227,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str
         holder.append(app)
     srv = DashboardServer((host, port), app)
     app.store.start_sweeper()
+    app.memory.start()
     return srv
 
 

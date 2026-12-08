@@ -12,6 +12,7 @@ True repeats (same hole + depth, different reading) are all kept with Repeat_Fla
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -76,12 +77,17 @@ def flag_qc_samples(readings: pd.DataFrame) -> pd.Series:
 
 
 # ------------------------------------------------------------------ duplicates
-def _signatures(values: pd.DataFrame) -> dict[str, dict[str, float]]:
-    num = values[values["Value_Flag"] == "OK"]
+def _signatures(values: pd.DataFrame, uids: set | None = None) -> dict[str, dict[str, float]]:
+    """element|unit -> value (4 significant digits) of the numeric values of each reading; v4.8: only
+    for the readings in `uids` (the candidates that share hole, sample and depth with another reading)."""
+    mask = values["Value_Flag"] == "OK"
+    if uids is not None:
+        mask &= values["Reading_UID"].isin(uids)
+    num = values.loc[mask, ["Reading_UID", "Element", "Original_Value", "Original_Unit"]]
     sig: dict[str, dict[str, float]] = {}
     raw = num["Original_Value"].map(parse_number)
     for uid, el, v, unit in zip(num["Reading_UID"], num["Element"], raw, num["Original_Unit"]):
-        if v is None:
+        if v is None or v != v:
             continue
         sig.setdefault(uid, {})[f"{el}|{unit}"] = sig_round(float(v), 4)
     return sig
@@ -97,12 +103,20 @@ def _compatible(a: pd.Series, b: pd.Series) -> bool:
 
 def find_export_duplicates(readings: pd.DataFrame, values: pd.DataFrame) -> pd.Series:
     """Return Reading_UID -> primary Reading_UID for readings that are export duplicates."""
-    sig = _signatures(values)
-    r = readings.copy()
-    r["_n"] = r["Reading_UID"].map(lambda u: len(sig.get(u, {})))
+    r = readings[["Reading_UID", "Hole_ID", "Hole_Candidate", "Sample_ID", "Depth_m", "Source_File_Name",
+                  "Source_Row", "Measurement_ID", "Measurement_Time", "Instrument_Serial"]].copy()
     r["_key"] = list(zip(r["Hole_ID"].fillna(r["Hole_Candidate"]).fillna(""),
-                         r["Sample_ID"].fillna("").str.strip().str.lower(),
+                         r["Sample_ID"].fillna("").astype(str).str.strip().str.lower(),
                          r["Depth_m"].round(2).fillna(-1e9)))
+    # only readings that share their key with another reading can be export duplicates: their
+    # signatures alone are built (v4.8 - v4.7 built one for every reading, ~100 MB for 850,000 values)
+    count = Counter(r["_key"])
+    multi = np.fromiter((count[k] > 1 for k in r["_key"]), dtype=bool, count=len(r))
+    if not multi.any():
+        return pd.Series(dtype=object)
+    sig = _signatures(values, set(r.loc[multi, "Reading_UID"]))
+    r = r[multi].copy()
+    r["_n"] = r["Reading_UID"].map(lambda u: len(sig.get(u, {})))
     dup_of: dict[str, str] = {}
     for _, g in r.groupby("_key", sort=False):
         if len(g) < 2:
@@ -130,6 +144,48 @@ def find_export_duplicates(readings: pd.DataFrame, values: pd.DataFrame) -> pd.S
     return pd.Series(dup_of, dtype=object)
 
 
+def _value_status(r: pd.DataFrame, v: pd.DataFrame) -> pd.Categorical:
+    """Validation status of every value: the reading's exclusion (QC / excluded), else the value's own
+    flag, unknown unit, relative-only or VALID - as v4.7, computed on integer codes (v4.8: no merged
+    copy of the value table and no text array per value)."""
+    from ..normalization.pxrf import categorical_from_codes
+
+    labels: list[str] = ["VALID", "RELATIVE_ONLY", "UNIT_UNKNOWN"]
+    index: dict[str, int] = {x: i for i, x in enumerate(labels)}
+
+    def code(x: str) -> int:
+        if x not in index:
+            index[x] = len(labels)
+            labels.append(x)
+        return index[x]
+
+    # per reading (small): the code of its exclusion reason, or -1; relative-only
+    rcode = np.array([code(str(reason)) if st in ("EXCLUDED", "QC") else -1
+                      for st, reason in zip(r["Validation_Status"], r["Exclusion_Reason"])], dtype=np.int32)
+    rel = (r["Validation_Status"] == "RELATIVE_ONLY").to_numpy(dtype=bool)
+    uids = pd.Index(r["Reading_UID"])
+    if not uids.is_unique:  # not expected (a reading's UID is unique): the first reading of a UID
+        first = ~uids.duplicated()
+        uids, rcode, rel = pd.Index(r["Reading_UID"][first]), rcode[first], rel[first]
+    pos = uids.get_indexer(v["Reading_UID"])
+    has = pos >= 0
+    take = np.where(has, pos, 0)
+    r_c = np.where(has, rcode[take] if len(rcode) else -1, -1)
+    r_rel = np.where(has, rel[take] if len(rel) else False, False)
+    # per value: its own flag (when not OK) and an unknown unit
+    flag = v["Value_Flag"]
+    if isinstance(flag.dtype, pd.CategoricalDtype):
+        cats = [str(x) for x in flag.cat.categories]
+        fmap = np.array([code(x) if x != "OK" else -1 for x in cats] + [-1], dtype=np.int32)
+        fcodes = flag.cat.codes.to_numpy()
+        f_c = fmap[np.where(fcodes >= 0, fcodes, len(cats))]
+    else:
+        f_c = np.array([code(str(x)) if x != "OK" and x == x and x is not None else -1 for x in flag], dtype=np.int32)
+    unknown = (v["Original_Unit"] == "UNKNOWN").to_numpy(dtype=bool)
+    out = np.where(r_c >= 0, r_c, np.where(f_c >= 0, f_c, np.where(unknown, 2, np.where(r_rel, 1, 0))))
+    return categorical_from_codes(out.astype(np.int32), labels)
+
+
 # ------------------------------------------------------------------ main
 def apply_qaqc(readings: pd.DataFrame, values: pd.DataFrame, collars: pd.DataFrame,
                trajectories: dict) -> QAQCResult:
@@ -147,7 +203,8 @@ def apply_qaqc(readings: pd.DataFrame, values: pd.DataFrame, collars: pd.DataFra
                             "Identical readings found in more than one export (e.g. .xlsx/.csv/Google Sheet "
                             "copies or integrated files); kept once.", count=len(duplicates)))
     r = r[~r["Reading_UID"].isin(dup.index)].reset_index(drop=True)
-    v = values[~values["Reading_UID"].isin(dup.index)].reset_index(drop=True)
+    # the value table is filtered only when duplicates were found (no copy of ~850,000 rows otherwise)
+    v = values[~values["Reading_UID"].isin(dup.index)].reset_index(drop=True) if len(dup) else values.copy(deep=False)
 
     collar_idx = collars.set_index("Hole_ID") if len(collars) else pd.DataFrame()
     reasons = []
@@ -205,17 +262,8 @@ def apply_qaqc(readings: pd.DataFrame, values: pd.DataFrame, collars: pd.DataFra
         r.loc[live.index, "Repeat_Flag"] = np.where(
             counts > 1, np.where(multi_instr > 1, "REPEAT_MULTI_INSTRUMENT", "REPEAT"), "")
 
-    # Value-level status
-    rs = r.set_index("Reading_UID")
-    v = v.merge(rs[["Validation_Status", "Exclusion_Reason"]].rename(
-        columns={"Validation_Status": "_rs", "Exclusion_Reason": "_rr"}), left_on="Reading_UID",
-        right_index=True, how="left")
-    vs = np.where(v["_rs"].isin(["EXCLUDED", "QC"]), v["_rr"],
-                  np.where(v["Value_Flag"] != "OK", v["Value_Flag"],
-                           np.where(v["Original_Unit"] == "UNKNOWN", "UNIT_UNKNOWN",
-                                    np.where(v["_rs"] == "RELATIVE_ONLY", "RELATIVE_ONLY", "VALID"))))
-    v["Validation_Status"] = vs
-    v = v.drop(columns=["_rs", "_rr"])
+    # Value-level status (v4.8: looked up by position - no merged copy of the value table)
+    v["Validation_Status"] = _value_status(r, v)
 
     for reason, g in r[r["Exclusion_Reason"] != ""].groupby("Exclusion_Reason"):
         sev = "INFO" if reason.startswith("QC_") else "WARNING"

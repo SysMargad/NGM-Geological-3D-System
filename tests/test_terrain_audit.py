@@ -311,6 +311,10 @@ def test_runtime_i18n_keys_exist():
              | {f"tstat_{s}" for s in ("pending", "cancelled")}
              | {f"ds_{k}" for k in ("read_tables", "failed_stage", "limits", "table_failures", "files_read")}
              | {"drillholes_ready", "job_lost", "diag_btn", "diag_title", "diag_note", "diag_terrain"})
+    # v4.8: the memory state of the instance (ngm3d/memory.py STATES) shown next to the server boot ID
+    from ngm3d.memory import STATES
+
+    need |= {f"srv_mem_state_{x.lower()}" for x in STATES} | {"memory_budget_title", "lost_boot", "srv_boot", "srv_memory"}
     assert need - mn == set() and need - en == set()
 
 
@@ -331,6 +335,36 @@ def test_striped_raster_window_estimate_counts_full_rows(monkeypatch):
     row = next(x for x in r.rasters if x["name"] == "dem.tif")
     assert "WINDOW_TOO_LARGE" in row["note"] and "COG" in row["note"] and not r.patches
     assert con.range_bytes < 0.8 * 1048576  # stopped before the window read
+
+
+def test_striped_raster_without_overviews_is_row_sampled_within_the_budget(monkeypatch):
+    """v4.8: a plain striped DEM export too large to read as a window gives a coarse terrain from the
+    rows its grid needs (real heights, read in small ranges) instead of no terrain; the heights agree
+    with an averaged read of the same surface and far less than the window is downloaded."""
+    small = {**config.system()["terrain"], "max_read_mb": 6.0, "sample_mb": 0.05, "chunk_kb": 64,
+             "readahead_chunks": 1, "row_sample_chunk_kb": 8, "grid_max_cells": 64,
+             "overview_enabled": False}
+    monkeypatch.setattr("ngm3d.terrain.build.tcfg", lambda: small)
+    fine = np.kron(surface(), np.ones((5, 5), dtype="float32"))  # 1 m cells, 2500 x 2000 = 20 MB float32
+    with MemoryFile() as mf:
+        with mf.open(driver="GTiff", width=fine.shape[1], height=fine.shape[0], count=1, dtype="float32",
+                     crs="EPSG:32648", transform=from_origin(X0, Y1, 1.0, 1.0)) as ds:  # striped, no overviews
+            ds.write(fine[None])
+        striped = mf.read()
+    con, files = _con({"dem.tif": striped})
+    r = build_terrain(con, files, _collars(), {"status": "STATED_IN_SOURCE", "epsg": 32648})
+    row = next(x for x in r.rasters if x["name"] == "dem.tif")
+    assert row["layout"]["kind"] == "STRIPED" and row["read_mode"]["mode"] == "ROW_SAMPLED", row
+    assert r.status == "READY" and r.patches and not r.patches[0]["flat"]
+    assert con.range_bytes < 0.4 * len(striped)  # only the sampled strips
+    monkeypatch.setattr("ngm3d.terrain.build.tcfg", lambda: {**small, "max_read_mb": 200.0})
+    con2, files2 = _con({"dem.tif": striped})
+    ref = build_terrain(con2, files2, _collars(), {"status": "STATED_IN_SOURCE", "epsg": 32648})
+    assert "read_mode" not in next(x for x in ref.rasters if x["name"] == "dem.tif")  # averaged window
+    a = np.array([np.nan if v is None else v for v in r.patches[0]["z"]], dtype=float)
+    b = np.array([np.nan if v is None else v for v in ref.patches[0]["z"]], dtype=float)
+    both = np.isfinite(a) & np.isfinite(b)
+    assert both.mean() > 0.9 and np.nanmax(np.abs(a[both] - b[both])) < 2.0
 
 
 def test_demo_router_reads_rasters_in_ranges():

@@ -71,3 +71,52 @@ jobs:
           docker stats --no-stream --format "container memory: {{.MemUsage}}" ngm
           python3 -c "import json,sys; d=json.load(open('health.json'))['terrain']; print(d); sys.exit(0 if d['terrain_enabled'] and d['GTiff_driver'] and d['COG_read_support'] else 1)"
           docker rm -f ngm
+
+  memory:
+    # v4.8: the deployment image under the Render free instance's 512 MB limit (no swap), driven through
+    # the full workflow in a real browser (Chrome): import of a SYNTHETIC production-scale workload
+    # (75 holes, ~160 table files, 15,300 pXRF readings x 56 elements) that ends partial -> collar EPSG
+    # confirmed during the import -> Continue processing -> terrain from a 1.3 GB striped DEM read in
+    # ranges -> terrain of two more areas -> model fetch. Fails on an out-of-memory kill, a restart
+    # (boot ID), a lost reading, terrain not READY or a working-set peak >= 480 MB. Every value is
+    # synthetic; the DEM is written to the runner's temp directory and never committed or uploaded.
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Build the deployment image
+        run: docker build -t ngm3d:ci .
+      - name: Benchmark DEM (synthetic, 18000 x 18000 float32, striped, ~1.3 GB, runner temp only)
+        run: |
+          mkdir -p "$RUNNER_TEMP/ngm-bench" && chmod 777 "$RUNNER_TEMP/ngm-bench"
+          docker run --rm -v "$PWD/tests:/app/tests:ro" -v "$RUNNER_TEMP/ngm-bench:/bench" \
+            -e PYTHONPATH=/app/src:/app ngm3d:ci python -m tests.bench.make_dem /bench/dem.tif
+          ls -la "$RUNNER_TEMP/ngm-bench"
+      - name: Start the image with --memory=512m (production server, demo mode, synthetic workload)
+        run: |
+          docker run -d --name ngm --memory=512m --memory-swap=512m -p 8080:8080 \
+            -v "$PWD/tests:/app/tests:ro" -v "$RUNNER_TEMP/ngm-bench:/bench:ro" -e PYTHONPATH=/app/src:/app \
+            ngm3d:ci python -m tests.bench.serve_workload --port 8080 --dem /bench/dem.tif --read-budget 20
+          for i in $(seq 1 90); do curl -fsS http://127.0.0.1:8080/healthz > /dev/null 2>&1 && break; sleep 2; done
+          curl -fsS http://127.0.0.1:8080/healthz | python3 -c "import json,sys; print(json.load(sys.stdin)['memory'])"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Browser driver (Playwright with the runner's Chrome)
+        run: |
+          pip install -r requirements.txt playwright
+          pip install --no-deps -e .
+      - name: Full workflow in Chrome, container memory sampled throughout
+        run: |
+          python -m tests.bench.browser_workflow http://127.0.0.1:8080 --channel chrome --container ngm \
+            --report "$RUNNER_TEMP/memory-report.json" --max-peak-mb 480
+      - name: Server log (memory state lines, stage and run diagnostics; synthetic data)
+        if: always()
+        run: |
+          docker logs ngm 2>&1 | grep -E "memory|server start|stage diag|run diag|job |terrain|bench" | tail -n 150
+          docker inspect ngm --format "running={{.State.Running}} oom_killed={{.State.OOMKilled}} restarts={{.RestartCount}}"
+          docker stats --no-stream --format "container memory now: {{.MemUsage}}" ngm || true
+          docker rm -f ngm || true

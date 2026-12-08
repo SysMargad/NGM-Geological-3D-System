@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 
 from ..models import SourceFile
-from ..util import memory_mb, release_memory
+from ..util import release_memory
 from .classify import (is_pointcloud, is_raster, is_vector, name_role, siblings, tcfg, unsupported_format)
 from .repository import name_claims
 from .drive_io import DriveRasterIO, ReadBudget, ReadLimit, gdal_env
@@ -535,17 +535,28 @@ class _Builder:
             striped = ds.block_shapes[0][1] >= ds.width  # untiled: every row read is a full-width strip
             cols = ds.width if striped else win.width
             est = (f.size or 0) * (cols * win.height) / max(1, ds.width * ds.height) / (level ** 2)
+            rows = None
             if est > self.budget.remaining:
-                raise ReadLimit("WINDOW_TOO_LARGE")
+                # v4.8: a striped raster without overviews (a plain DEM export) need not be read whole for
+                # a coarse grid - only the strips holding the grid's rows, in small ranges. Admitted only
+                # when that estimate fits the read budget; otherwise the COG conversion is required.
+                rows = self._sampled_rows(ds, f, win, out_h, factor, striped, level)
+                if rows is None:
+                    raise ReadLimit("WINDOW_TOO_LARGE")
             src_t = ds.window_transform(win) @ Affine.scale(win.width / out_w, win.height / out_h)
-            if kind == "z":
-                a = ds.read(1, window=win, out_shape=(out_h, out_w), masked=True, resampling=Resampling.average)
-                src = a.astype("float32").filled(np.nan) * float(ds.scales[0] or 1.0) + float(ds.offsets[0] or 0.0)
-                dst = np.full(shape, np.nan, dtype="float32")
+            if rows is not None:
+                a, mask = self._read_rows(ds, f, fid, win, rows, out_w, kind)
+            elif kind == "z":
+                a, mask = ds.read(1, window=win, out_shape=(out_h, out_w), masked=True,
+                                  resampling=Resampling.average), None
             else:
                 bands = [1, 2, 3] if ds.count >= 3 else [1, 1, 1]
                 a = ds.read(bands, window=win, out_shape=(3, out_h, out_w), resampling=Resampling.average)
                 mask = ds.read_masks(1, window=win, out_shape=(out_h, out_w))
+            if kind == "z":
+                src = a.astype("float32").filled(np.nan) * float(ds.scales[0] or 1.0) + float(ds.offsets[0] or 0.0)
+                dst = np.full(shape, np.nan, dtype="float32")
+            else:
                 a = a.astype("float32")
                 if ds.dtypes[0] != "uint8":  # 16-bit imagery: 2-98 % stretch to 8 bit
                     valid = mask > 0
@@ -564,6 +575,49 @@ class _Builder:
             raise err
         cov = float(np.isfinite(dst if kind == "z" else dst[0]).mean())
         return dst, cov
+
+    def _sampled_rows(self, ds, f, win, out_h: int, factor: float, striped: bool, level: int) -> list[int] | None:
+        """Source rows (one per output row, at the cell centres) for a row-sampled read of a striped
+        raster without overviews, or None when it would not save reading (dense rows, tall strips) or
+        its ranges would not fit the read budget."""
+        if not striped or level > 1 or factor < 2 or not self.cfg.get("row_sampling", True):
+            return None
+        rows = sorted({int(win.row_off + min(win.height - 1, math.floor((i + 0.5) * win.height / out_h)))
+                       for i in range(out_h)})
+        if len(rows) != out_h:
+            return None
+        bh = max(1, int(ds.block_shapes[0][0]))
+        strips = len({r // bh for r in rows})
+        strip_bytes = (f.size or 0) * bh / max(1, ds.height)
+        chunk = self.cfg.get("row_sample_chunk_kb", 64) * 1024
+        need = strips * (strip_bytes + 2 * chunk)
+        whole = (f.size or 0) * win.height / max(1, ds.height)
+        if need > self.budget.remaining or need > 0.5 * whole:
+            return None
+        return rows
+
+    def _read_rows(self, ds, f, fid: str, win, rows: list[int], out_w: int, kind: str):
+        """Row-sampled read: each output row is one source row of the window, averaged along the row;
+        the strips are fetched in small ranges. Returns (array, validity mask or None)."""
+        import rasterio.windows as rw
+        from rasterio.enums import Resampling
+
+        z = kind == "z"
+        bands = 1 if z else ([1, 2, 3] if ds.count >= 3 else [1, 1, 1])
+        with self.rio.reader(f).small_chunks(int(self.cfg.get("row_sample_chunk_kb", 64)) * 1024):
+            parts = [ds.read(bands, window=rw.Window(win.col_off, r, win.width, 1),
+                             out_shape=(1, out_w) if z else (3, 1, out_w), masked=True,
+                             resampling=Resampling.average) for r in rows]
+        a = np.ma.concatenate(parts, axis=0 if z else 1)
+        del parts
+        self.meta[fid]["row"]["read_mode"] = {
+            "mode": "ROW_SAMPLED", "rows_read": len(rows), "window_rows": int(win.height),
+            "note": "striped raster without overviews: one source row per terrain cell row (averaged along "
+                    "the row), read in small ranges; a COG would allow fully averaged windows"}
+        if z:
+            return a, None
+        mask = (~np.ma.getmaskarray(a[0])).astype("uint8") * 255
+        return np.ma.getdata(a), mask
 
     def mosaic(self, layers: list[str], aoi, transform, shape, collar_crs, kind: str, used: list[str],
                notes: list[str]):
@@ -1027,10 +1081,23 @@ GRID_BYTES_PER_CELL = 160  # z + RGB float32 grids, reprojection sources, mask, 
 MIN_GRID = 64
 
 
+def memory_mb() -> tuple[float | None, float | None]:
+    """(memory in use, same) - v4.8: the container's (ngm3d/memory.py), not only this process's RSS."""
+    from ..memory import used_mb
+
+    u = used_mb()
+    return u, u
+
+
 def memory_limit_mb(cfg: dict[str, Any] | None = None) -> float | None:
-    """The process memory the terrain stage may grow to (None: not enforced)."""
+    """The memory the terrain stage may grow to (None: not enforced): v4.8 the memory budget's hard
+    limit (config `memory.hard_mb`) unless `terrain.memory_limit_mb` or the env variable sets one."""
     cfg = cfg if cfg is not None else tcfg()
-    v: Any = cfg.get("memory_limit_mb", 470)
+    v: Any = cfg.get("memory_limit_mb")
+    if v is None:
+        from ..memory import budget
+
+        v = budget().hard_mb
     env = os.environ.get("NGM_TERRAIN_MEMORY_LIMIT_MB", "").strip()  # host tuning; "0" = off
     if env:
         try:

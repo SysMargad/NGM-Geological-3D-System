@@ -351,8 +351,11 @@ def test_security_and_cache_headers(start):
     code, health = b.json("/healthz")
     assert code == 200 and health["ok"] is True and health["template"] == "NGM-3D-v1"
     assert set(health) == {"ok", "template", "engine_version", "terrain", "terrain_in_process", "server", "sessions",
-                           "dem_repositories_configured"}  # nothing else (v4.7: process start, policy, link count)
-    assert set(health["server"]) == {"boot_id", "uptime_s", "started_at"} and health["sessions"]["persistent"] is False
+                           "dem_repositories_configured", "memory"}  # nothing else (v4.7: process start, policy,
+    # link count; v4.8: memory budget and use - numbers and state codes only)
+    assert all(v is None or isinstance(v, (int, float)) or k in ("state", "source")
+               for k, v in health["memory"].items())
+    assert set(health["server"]) == {"boot_id", "uptime_s", "started_at", "memory"} and health["sessions"]["persistent"] is False
     assert isinstance(health["dem_repositories_configured"], int)  # a count - never the links
 
 

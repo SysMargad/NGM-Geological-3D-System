@@ -44,6 +44,11 @@ stays the single source of truth; this repository holds source code only.
   separately — never mixed in silently. Stage B can be resumed with *Continue processing* (files
   already read are not read again). Raster support on the server is checked at start-up
   (`/healthz`) and terrain is never reported "not found" when it could not be searched or read.
+- **Memory budget (v4.8).** The server measures its container's memory (not only Python) and
+  starts an import, file, Continue or terrain step only when its estimated need fits a budget below
+  the 512 MB instance limit (350 / 380 / 420 MB); otherwise it answers *memory budget* and keeps the
+  model, instead of being restarted. Tables are compact; a striped DEM without overviews is read
+  row-sampled. `/healthz` and the page header show the memory state and the server boot ID.
 - **Session stability (v4.7).** Sessions last 120 min idle / 8 h, Google tokens are renewed
   automatically, and signing in again with the same account keeps the model (another account
   never gets it). A server restart still loses the model — memory only, by design — and the page

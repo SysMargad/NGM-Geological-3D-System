@@ -7,6 +7,7 @@ served only to the session that produced it. It is never written to disk.
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import math
 from typing import Any
@@ -197,10 +198,30 @@ def model_config(payload: dict[str, Any], payload_sha256: str) -> dict[str, Any]
     }
 
 
+def _dumps(obj: Any) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _write_json(out, obj: Any, depth: int) -> None:
+    """The JSON of `obj` written piece by piece (top-level and second-level members separately), so the
+    whole document never exists as one string: the same text as json.dumps(obj) with these settings."""
+    if depth < 2 and isinstance(obj, dict) and obj and all(isinstance(k, str) for k in obj):
+        out.write(b"{")
+        for i, (k, v) in enumerate(obj.items()):
+            out.write((b"," if i else b"") + _dumps(k) + b":")
+            _write_json(out, v, depth + 1)
+        out.write(b"}")
+    else:
+        out.write(_dumps(obj))
+
+
 def encode_payload(payload: dict[str, Any]) -> bytes:
-    """Compact gzip JSON (in memory) as sent to the browser."""
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    return gzip.compress(raw, compresslevel=6, mtime=0)
+    """Compact gzip JSON (in memory) as sent to the browser. v4.8: streamed into the compressor member
+    by member - the v4.7 full JSON string and its byte copy (~2 x the text size) are never made."""
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=6, mtime=0) as gz:
+        _write_json(gz, payload, 0)
+    return buf.getvalue()
 
 
 def decode_payload(data: bytes) -> dict[str, Any]:

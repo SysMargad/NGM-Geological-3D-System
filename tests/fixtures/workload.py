@@ -1,0 +1,230 @@
+"""SYNTHETIC production-scale workload for the v4.8 memory benchmark. NOT real exploration data.
+
+Comparable in size to a real field season (counts only): about 75 drillholes, 150 pXRF workbooks
+plus CSV copies (~160 table files), 15,300 pXRF readings of 56 elements with 3-sigma columns, a
+collar table WITHOUT a stated coordinate system (the user confirms the EPSG, as in production) and
+a central DEM repository holding one large DEM that covers the collars.
+
+Every value is generated deterministically; hole IDs (WLDH...), folder and file names are fictitious.
+The workbooks are generated in memory. The DEM is either generated in memory (`dem_bytes`, small, for
+local runs) or written by the benchmark to a temporary file OUTSIDE the repository (`write_dem`, up to
+the size of a real 0.5 m LiDAR DEM) and served in byte ranges like Google Drive serves it - a raster
+file is never committed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+
+import numpy as np
+
+from ngm3d.connectors.memory import InMemoryConnector
+from ngm3d.models import SourceFile
+
+from .synthetic import csv_bytes, xlsx
+
+FOLDER_ID = "1FixtureWorkloadFolder00000000"
+REPO_ID = "1FixtureWorkloadDemRepo0000000"
+URL = f"https://drive.google.com/drive/folders/{FOLDER_ID}"
+REPO_URL = f"https://drive.google.com/drive/folders/{REPO_ID}"
+NAME = "Fixture Workload 2026"
+EPSG = 32649
+DEM_NAME = "Fixture_Workload_LiDAR_DEM_0p5m_EPSG32649.tif"
+
+# 56 analytes (a typical 3-beam geochemistry method reports about this many)
+ELEMENTS = ["Mg", "Al", "Si", "P", "S", "Cl", "K", "Ca", "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu",
+            "Zn", "Ga", "Ge", "As", "Se", "Br", "Rb", "Sr", "Y", "Zr", "Nb", "Mo", "Ru", "Rh", "Pd", "Ag", "Cd",
+            "In", "Sn", "Sb", "Te", "I", "Cs", "Ba", "La", "Ce", "Pr", "Nd", "Hf", "Ta", "W", "Re", "Pt", "Au",
+            "Hg", "Tl", "Pb", "Bi", "Th"]
+assert len(ELEMENTS) == 56
+
+# DEM extent (zone 49N): the collars lie inside, with margin
+X0, Y1 = 600000.0, 5106000.0
+EXTENT_M = 9000.0
+
+
+def surface_z(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Smooth synthetic terrain; measured collar elevations are taken from it (vertical check passes)."""
+    return (1250.0 + 40.0 * np.sin((x - X0) / 900.0) + 25.0 * np.cos((y - Y1) / 650.0)
+            + 0.004 * (x - X0)).astype("float32")
+
+
+def holes(n: int = 75) -> dict[str, tuple[float, float, float | None, float, float, float]]:
+    """hole -> (E, N, RL or None, azimuth, dip, EOH); every 6th hole has no RL (DEM-derived later)."""
+    rng = np.random.RandomState(4808)
+    out = {}
+    for i in range(n):
+        cluster = i % 3  # three collar groups (areas)
+        cx, cy = X0 + 2000 + 2500 * cluster, Y1 - 2500 - 1800 * (cluster % 2)
+        e, nn = cx + float(rng.uniform(-600, 600)), cy + float(rng.uniform(-600, 600))
+        z = float(surface_z(np.array([e]), np.array([nn]))[0])
+        out[f"WLDH26{i + 1:02d}"] = (round(e, 2), round(nn, 2), None if i % 6 == 5 else round(z, 2),
+                                     float((i * 37) % 360), -60.0 - (i % 3) * 5, 210.0)
+    return out
+
+
+AREAS = ("1. North Zone", "2. Central Zone", "3. South Zone")
+
+
+def _rows(hole: str, depths, rng, start_index: int) -> list[list]:
+    header = ["Instrument Serial Num", "Test Index", "Date", "Time", "Method Name", "Test Label", "Units"]
+    for el in ELEMENTS:
+        header += [f"{el} Concentration", f"{el} +/- 3 Sigma"]
+    base = {el: 10 ** (1 + (k % 5)) for k, el in enumerate(ELEMENTS)}
+    rows = [header]
+    for j, d in enumerate(depths):
+        idx = start_index + j
+        row = ["840999", idx, "2026-09-20", f"{8 + (idx // 60) % 10:02d}:{idx % 60:02d}:00", "GeoChem (3 beam)",
+               f"{hole}_{d:g}", "ppm"]
+        vals = rng.lognormal(0.0, 0.4, len(ELEMENTS))
+        lod = rng.rand(len(ELEMENTS)) < 0.12
+        for k, el in enumerate(ELEMENTS):
+            if lod[k]:
+                row += ["<LOD", None]
+            else:
+                v = round(float(base[el] * vals[k]), 2)
+                row += [v, round(v * 0.04, 3)]
+        rows.append(row)
+    return rows
+
+
+def project_files(n_holes: int = 75, files_per_hole: int = 2, rows_per_file: int = 102,
+                  csv_copies: int = 10) -> dict[str, bytes]:
+    """~160 table files: collar, survey, two pXRF workbooks per hole and some CSV copies of workbooks
+    (equivalent exports, read once). 75 x 2 x 102 = 15,300 readings x 56 elements."""
+    rng = np.random.RandomState(26)
+    hs = holes(n_holes)
+    files: dict[str, bytes] = {}
+    collar = [["SYNTHETIC FIXTURE - not real data"], [],
+              ["Hole ID", "Easting", "Northing", "RL", "Azimuth", "Dip", "EOH"]]
+    collar += [[h, e, n, z, az, dp, eoh] for h, (e, n, z, az, dp, eoh) in hs.items()]
+    files["01. Collar/Workload_Collar_2026.xlsx"] = xlsx({"Collar": collar})
+    survey = [["HoleID", "Depth", "Azimuth", "Dip"]]
+    for h, (_e, _n, _z, az, dp, eoh) in hs.items():
+        survey += [[h, d, az + d / 100.0, dp + d / 200.0] for d in range(0, int(eoh) + 1, 30)]
+    files["02. Survey/Workload_Downhole_Survey_2026.xlsx"] = xlsx({"Survey": survey})
+    idx = 1
+    copies = 0
+    for i, h in enumerate(hs):
+        area = AREAS[i % 3]
+        for k in range(files_per_hole):
+            d0 = k * rows_per_file + 1
+            rows = _rows(h, range(d0, d0 + rows_per_file), rng, idx)
+            idx += rows_per_file
+            name = f"{h}_pXRF_Vanta_({d0 - 1}-{d0 + rows_per_file - 1}m)"
+            files[f"{area}/{h}/10. pXRF/{name}.xlsx"] = xlsx({"Results": rows})
+            if copies < csv_copies and k == 0 and i % 7 == 0:
+                files[f"{area}/{h}/10. pXRF/{name}.csv"] = csv_bytes(rows)
+                copies += 1
+    return files
+
+
+# ----------------------------------------------------------------------------- DEM
+def _profile(side: int, res: float, tiled: bool) -> dict:
+    from rasterio.transform import from_origin
+
+    prof = dict(driver="GTiff", width=side, height=side, count=1, dtype="float32", nodata=-9999.0,
+                crs=f"EPSG:{EPSG}", transform=from_origin(X0, Y1, res, res))
+    if tiled:
+        prof.update(tiled=True, blockxsize=256, blockysize=256, compress="deflate", predictor=3)
+    else:  # a plain export: strips, no compression, no overviews (the hard case)
+        prof.update(tiled=False, blockysize=1)
+    return prof
+
+
+def _fill(ds, side: int, res: float, rows_per_chunk: int = 512) -> None:
+    from rasterio.windows import Window
+
+    xs = X0 + (np.arange(side) + 0.5) * res
+    for r0 in range(0, side, rows_per_chunk):
+        n = min(rows_per_chunk, side - r0)
+        ys = Y1 - (np.arange(r0, r0 + n) + 0.5) * res
+        xx, yy = np.meshgrid(xs, ys)
+        ds.write(surface_z(xx, yy)[None], window=Window(0, r0, side, n))
+
+
+def dem_bytes(side: int = 3000, tiled: bool = True, overviews: bool = True) -> bytes:
+    """A small DEM in memory (local runs): EXTENT_M wide, cell EXTENT_M / side."""
+    from rasterio.io import MemoryFile
+
+    res = EXTENT_M / side
+    with MemoryFile() as mf:
+        with mf.open(**_profile(side, res, tiled)) as ds:
+            _fill(ds, side, res)
+            if overviews:
+                ds.build_overviews([4, 16, 64])
+        return mf.read()
+
+
+def write_dem(path: str | os.PathLike, side: int = 18000, tiled: bool = False, overviews: bool = False) -> Path:
+    """The benchmark DEM written to a TEMPORARY file outside the repository: default 18000 x 18000
+    float32 at 0.5 m = 1.3 GB, striped and without overviews (the hard case of a real LiDAR export)."""
+    import rasterio
+
+    res = EXTENT_M / side
+    p = Path(path)
+    with rasterio.open(p, "w", **_profile(side, res, tiled)) as ds:
+        _fill(ds, side, res)
+        if overviews:
+            ds.build_overviews([4, 16, 64])
+    return p
+
+
+class FileBackedConnector(InMemoryConnector):
+    """InMemoryConnector whose values may also be file paths: such a file is served in byte ranges
+    (like Google Drive range requests) and never read whole into memory."""
+
+    def list_files(self, root):
+        saved = self.files  # the base class hashes the bytes: give it the path text for a file
+        self.files = {k: (str(v).encode() if isinstance(v, Path) else v) for k, v in saved.items()}
+        try:
+            listed = InMemoryConnector.list_files(self, root)
+        finally:
+            self.files = saved
+        out = []
+        for f in listed:
+            data = saved.get(f.full_path)
+            if isinstance(data, Path):
+                st = data.stat()
+                f = SourceFile(f.file_id, f.name, f.path, f.mime_type, st.st_size, f.modified_time,
+                               hashlib.md5(f"{data.name}:{st.st_size}".encode()).hexdigest(), "md5")
+            out.append(f)
+        return out
+
+    def fetch(self, source_file):
+        if isinstance(self.files.get(source_file.full_path), Path):
+            raise MemoryError("benchmark: a file-backed raster must be read in ranges, never whole")
+        return super().fetch(source_file)
+
+    def fetch_range(self, source_file, start: int, end: int) -> bytes:
+        data = self.files.get(source_file.full_path)
+        if isinstance(data, Path):
+            with open(data, "rb") as fh:
+                fh.seek(start)
+                out = fh.read(end - start + 1)
+                if hasattr(os, "posix_fadvise"):  # a Drive download leaves no file cache in the container
+                    os.posix_fadvise(fh.fileno(), start, len(out), os.POSIX_FADV_DONTNEED)
+            self.range_bytes += len(out)
+            self.counters["requests"] += 1
+            self.counters["bytes"] += len(out)
+            return out
+        return super().fetch_range(source_file, start, end)
+
+
+def connector(dem: bytes | Path | None = None, n_holes: int = 75):
+    """Project folder + central DEM repository (MultiFolderConnector, like the demo)."""
+    from ngm3d.dashboard.demo import MultiFolderConnector
+
+    proj = InMemoryConnector(FOLDER_ID, NAME, project_files(n_holes))
+    repo_files: dict = {}
+    if dem is not None:
+        repo_files[f"Fixture Workload/{DEM_NAME}"] = dem
+    repo = FileBackedConnector(REPO_ID, "Central DEM Repository (synthetic)", repo_files)
+    return MultiFolderConnector({FOLDER_ID: proj, REPO_ID: repo})
+
+
+def expected_counts(n_holes: int = 75, files_per_hole: int = 2, rows_per_file: int = 102) -> dict[str, int]:
+    return {"holes": n_holes, "readings": n_holes * files_per_hole * rows_per_file, "elements": len(ELEMENTS),
+            "values_max": n_holes * files_per_hole * rows_per_file * len(ELEMENTS)}

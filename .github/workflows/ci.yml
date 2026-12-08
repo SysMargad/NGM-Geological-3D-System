@@ -47,9 +47,11 @@ jobs:
       - name: Build the deployment image
         run: docker build -t ngm3d:ci .
       - name: Raster runtime self-test inside the image (GeoTIFF, COG, windows, RGB, NoData, overviews, DEM sampling)
+        shell: bash  # -eo pipefail: a failing self-test fails the job even through tee
         run: |
           docker run --rm --memory=512m ngm3d:ci python -m ngm3d.cli terrain-check | tee terrain-check.json
       - name: Server in the image reports terrain capability at /healthz
+        shell: bash
         run: |
           docker run -d --name ngm --memory=512m -p 8080:8080 -e NGM_AUTH_MODE=demo ngm3d:ci \
             python -m ngm3d.cli demo --host 0.0.0.0 --port 8080

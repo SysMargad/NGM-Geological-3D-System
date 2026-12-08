@@ -10,8 +10,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     NGM_CONFIG_DIR=/app/config
 
 WORKDIR /app
+# libexpat1: the GDAL bundled in the rasterio wheel links the system Expat library (libexpat.so.1),
+# which python:3.12-slim no longer ships - without it `import rasterio` fails and terrain is disabled
+# (v4.4 production: "ImportError: libexpat.so.1: cannot open shared object file").
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libexpat1 \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -c "import rasterio; print('rasterio', rasterio.__version__, 'GDAL', rasterio.__gdal_version__)"
 COPY src ./src
 COPY config ./config
 

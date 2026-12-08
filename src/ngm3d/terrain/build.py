@@ -781,11 +781,13 @@ def _found_not_read(files: list[SourceFile], roles: dict[str, str], why: str) ->
     for f in files:
         if is_raster(f):
             nrole, basis = name_role(f)
+            derived = nrole == "derived" and roles.get(f.file_id) not in ("dem", "dsm", "ortho")
             res.rasters.append({"file_id": f.file_id, "name": f.name, "path": f.path,
                                 "size_mb": round((f.size or 0) / 1048576, 1), "name_role": nrole or "",
                                 "name_basis": basis, "user_role": roles.get(f.file_id, ""),
-                                "status": "RUNTIME_UNSUPPORTED", "role": "", "content": "", "alignment": "",
-                                "used_for": [], "sidecars": [], "note": why})
+                                "status": "DERIVED_PRODUCT" if derived else "RUNTIME_UNSUPPORTED", "role": "",
+                                "content": "", "alignment": "", "used_for": [], "sidecars": [],
+                                "note": "thematic or derived product by its name - not terrain" if derived else why})
         elif is_vector(f) or is_pointcloud(f):
             res.other_files.append({"file_id": f.file_id, "name": f.name, "path": f.path,
                                     "kind": "point_cloud" if is_pointcloud(f) else "vector",

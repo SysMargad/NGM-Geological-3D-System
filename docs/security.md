@@ -12,7 +12,7 @@ code only.
 |---|---|---|
 | Google Drive | Source files (owner-controlled) | Permanent (not ours) |
 | Server memory, one session | Processed model, QA/QC report, source summary, drillhole audit, terrain patches (decimated grids), schema confirmations, raster role overrides, the user's Drive token |
-| Server memory, one run | Raster byte ranges in a bounded LRU chunk cache (`terrain.cache_mb`) and GDAL's block cache — dropped when the run ends | Seconds–minutes | Until **Clear Session**, sign-out, a successful replacement, 30 min idle, 8 h absolute, or instance stop |
+| Server memory, one run | Raster byte ranges in a bounded LRU chunk cache (`terrain.cache_mb`) and GDAL's block cache — dropped when the run ends | Seconds–minutes | Until **Clear Session**, sign-out, a successful replacement, 120 min idle, 8 h after the last sign-in, or instance stop |
 | Server memory, one session (v4.4) | Packed normalised drillhole tables of the loaded model, for *Retry terrain* / *Load terrain* (no file bytes) — at most `server.max_terrain_contexts` sessions per server, `terrain_context_max_mb` each | Dropped with the model, on Clear Session, sign-out, expiry, or when a newer session needs the slot |
 | Server memory, one session (v4.5) | The packed context of an import whose read stage stopped before a model existed (`READ_INCOMPLETE`), for *Continue processing* — same limits as above | Replaced by the next import; dropped on Clear Session, sign-out or expiry |
 | Browser memory, one tab | The model being viewed | Until the tab is closed, **Clear Session** or a new model |
@@ -25,6 +25,14 @@ Persistent geological data files created by the system: **0** (enforced by tests
 - v4.6: central DEM repository links are a deployment setting (`NGM_DEM_REPOSITORY_URLS`, Render
   env, `sync: false`), never in the repository; listed read-only with the signed-in user's token.
   A confirmed collar CRS is held in the session's mapping only (never written to Drive).
+
+- v4.7: the Google **refresh token** (drive.readonly) is held in the session's server memory only -
+  never sent to the browser or logged - and revoked when the session ends (sign-out, idle timeout,
+  maximum lifetime, eviction). Recovery after a new sign-in is granted only to the account Google
+  verified and the allowlist accepts, and only for that account's own session; the session ID is
+  rotated. After a session ends the server keeps, for one day, a hash of its ID and the end reason
+  (no user, no data) to tell the user why it ended. The keep-alive heartbeat never extends a
+  session.
 
 ## Controls
 

@@ -65,6 +65,7 @@ class TerrainResult:
     repository: dict[str, Any] = field(default_factory=dict)
     dem_choices: list[dict[str, Any]] = field(default_factory=list)
     crs_suggestions: list[dict[str, Any]] = field(default_factory=list)
+    dem_diagnosis: dict[str, Any] = field(default_factory=dict)  # v4.7: why a DEM is (not) used, step by step
 
     def report(self) -> dict[str, Any]:
         """Everything except the grids (for the terrain source report)."""
@@ -75,7 +76,8 @@ class TerrainResult:
                 "bytes_read_mb": round(self.bytes_read / 1048576, 1), "requests": self.requests,
                 "seconds": round(self.seconds, 1), "groups": self.groups, "phases": self.phases,
                 "incomplete": self.incomplete, "memory": self.memory, "repository": self.repository,
-                "dem_choices": self.dem_choices, "crs_suggestions": self.crs_suggestions}
+                "dem_choices": self.dem_choices, "crs_suggestions": self.crs_suggestions,
+                "dem_diagnosis": self.dem_diagnosis}
 
     def payload(self) -> dict[str, Any]:
         return {"status": self.status, "patches": self.patches}
@@ -420,8 +422,10 @@ class _Builder:
                             valid[hole] = float(v[0]) * sc + off
                     row["collars_valid"] = len(valid)
                     self.meta[f.file_id]["valid"] = valid
-                    if info and info["match"] == "spatial":
-                        row["note"] = (f"not named for this project; its verified footprint contains {len(valid)} "
+                    if info and info["match"] in ("spatial", "similar"):
+                        what = ("its name is similar to this project's name" if info["match"] == "similar"
+                                else "not named for this project")
+                        row["note"] = (f"{what}; its verified footprint contains {len(valid)} "
                                        "collar(s) with valid elevation in the confirmed collar CRS")
         except ReadLimit as exc:
             if exc.code == "CANCELLED":
@@ -653,7 +657,7 @@ class _Builder:
         self._resolve_repository(collar_crs)
         usable = [r for r in res.rasters if r["status"] == "OK" and r["role"] and r["alignment"] in ALIGNED
                   and r["collars_in_bounds"] > 0
-                  and not (r.get("repository_match") == "spatial" and not r.get("collars_valid"))]
+                  and not (r.get("repository_match") in ("spatial", "similar") and not r.get("collars_valid"))]
         if collar_crs is None:
             res.status = "NOT_ALIGNED"
             sug = "; ".join(f"EPSG:{x['epsg']} ({x['collars_inside']}/{x['collars_total']} collars inside "
@@ -939,6 +943,64 @@ class _Builder:
         self.res.seconds = time.monotonic() - t0
         self.rio.close()
         return self.res
+
+
+def dem_diagnosis(res: TerrainResult, configured: int, searched: bool) -> dict[str, Any]:
+    """v4.7: the DEM decision as an ordered checklist - repository configured, accessible, project
+    names, name match, raster metadata, collar CRS, coverage, partial (range) reads, used - with the
+    first failing check as the reason. Counts, statuses and raster names only."""
+    rep = res.repository or {}
+    reps = rep.get("repositories") or []
+    elev = [r for r in res.rasters if (r.get("role") in ("dem", "dsm") or r.get("name_role") in ("dem", "dsm"))]
+    from_repo = [r for r in elev if r.get("repository_match")]
+    used = [r for r in elev if "terrain geometry" in (r.get("used_for") or [])]
+    checks: list[dict[str, Any]] = []
+
+    def add(key: str, ok: bool | None, detail: str) -> None:
+        checks.append({"check": key, "status": "OK" if ok else "N/A" if ok is None else "FAILED", "detail": detail})
+    add("repository_configured", configured > 0,
+        f"{configured} repository link(s) set" if configured else "NGM_DEM_REPOSITORY_URLS is not set on the server "
+        "(Render → Environment); only the project folder was searched")
+    if configured:
+        bad = [r for r in reps if r.get("status") != "SEARCHED"]
+        add("repository_access", bool(reps) and not bad and searched,
+            "not searched in this run (terrain stage not reached)" if not searched else
+            "; ".join(f"repository {r.get('index')}: {r.get('status')}" + (f" ({r.get('code')})" if r.get("code") else "")
+                      for r in reps) or "no repository listed")
+        names = [p.get("name") for p in rep.get("projects") or []]
+        add("project_names", bool(names), ", ".join(map(str, names)) or "no project name could be derived from the "
+            "linked folder, its parents or the table names - enter the project name in Options")
+        matched = [n for r in reps for n in (r.get("matched") or [])]
+        cands = [n for r in reps for n in (r.get("spatial_candidates") or [])]
+        add("name_match", bool(matched) or (None if cands else False),
+            f"matched by name: {', '.join(matched)}" if matched else
+            f"no name match; checked by location instead: {', '.join(cands)}" if cands else
+            f"no raster name matches the project names ({sum(r.get('rasters') or 0 for r in reps)} raster(s) listed)")
+    pool = from_repo or elev
+    if pool:
+        opened = [r for r in pool if r.get("crs") or r.get("status") == "OK"]
+        add("raster_metadata", bool(opened), "; ".join(f"{r['name']}: {r.get('status')}" + (f" ({r.get('crs')})"
+                                                                                           if r.get("crs") else "")
+                                                        for r in pool[:6]))
+        cc = res.collar_crs or {}
+        add("collar_crs", bool(cc.get("epsg")), f"{cc.get('status') or 'UNKNOWN'}" + (
+            f" EPSG:{cc['epsg']}" if cc.get("epsg") else " - confirm the collar CRS (EPSG) to align the DEM"))
+        if cc.get("epsg"):
+            add("coverage", any(r.get("collars_in_bounds") for r in pool),
+                "; ".join(f"{r['name']}: {r.get('collars_in_bounds', 0)} collar(s) inside, "
+                          f"{r.get('collars_valid', 0)} with valid elevation" for r in pool[:6]))
+        lay = [(r["name"], r.get("layout") or {}) for r in pool if r.get("layout")]
+        if lay:
+            add("range_reads", not any(lo.get("cog_required") for _, lo in lay),
+                "; ".join(f"{n}: {lo.get('kind')}" + (" - COG conversion required (see the raster row)"
+                                                      if lo.get("cog_required") else "") for n, lo in lay[:6]))
+    elif not configured or searched:
+        add("dem_found", False, "no DEM/DTM/DSM raster in the project folder" + (
+            " or matching in the central repository" if configured else ""))
+    add("used_for_terrain", bool(used), ", ".join(r["name"] for r in used) or "no DEM used")
+    first = next((c for c in checks if c["status"] == "FAILED"), None)
+    return {"used": [r["name"] for r in used], "checks": checks,
+            "reason": None if used else (first["detail"] if first else "see the raster table")}
 
 
 def _hillshade(z: np.ndarray, cell: float, azimuth: float = 315.0, altitude: float = 45.0) -> np.ndarray:

@@ -19,6 +19,10 @@ Routes
   POST /api/drive-test        Google Drive connection test {source_url}: six minimal steps, signed-in user only
   POST /api/terrain           retry terrain / load another area's terrain {area?, async?} - drillhole files not re-read
   POST /api/logout            sign out (token revoked, session destroyed)
+  GET  /api/heartbeat         keep-alive while the page is open: session timing, server start (never renews the idle timeout)
+  POST /api/activity          the user is active in the page (renews the idle timeout)
+  POST /api/crs               confirm the collar CRS {crs_epsg} - also while an import runs (applied before terrain)
+  POST /api/resume            run the action interrupted by an expired Google sign-in (same account signed in again)
 """
 
 from __future__ import annotations
@@ -124,8 +128,10 @@ def parse_holes(value: Any) -> list[str] | None:
 @dataclass
 class ServerConfig:
     auth: AuthSettings
-    idle_seconds: float = 1800
+    idle_seconds: float = 7200
     max_age_seconds: float = 8 * 3600
+    warn_seconds: float = 600
+    heartbeat_seconds: float = 240
     max_sessions: int = 20
     max_jobs: int = 1
     max_body: int = 256 * 1024
@@ -145,8 +151,10 @@ class ServerConfig:
                 raise ConfigError(f"{name} must be a number") from None
 
         return cls(auth=AuthSettings.from_env(env),
-                   idle_seconds=num("NGM_SESSION_IDLE_MINUTES", srv.get("session_idle_minutes", 30)) * 60,
+                   idle_seconds=num("NGM_SESSION_IDLE_MINUTES", srv.get("session_idle_minutes", 120)) * 60,
                    max_age_seconds=num("NGM_SESSION_MAX_HOURS", srv.get("session_max_hours", 8)) * 3600,
+                   warn_seconds=num("NGM_SESSION_WARN_MINUTES", srv.get("session_warn_minutes", 10)) * 60,
+                   heartbeat_seconds=float(srv.get("heartbeat_seconds", 240)),
                    max_sessions=int(num("NGM_MAX_SESSIONS", srv.get("max_sessions", 20))),
                    max_jobs=int(num("NGM_MAX_CONCURRENT_JOBS", srv.get("max_concurrent_jobs", 1))),
                    max_body=int(srv.get("max_request_kb", 256)) * 1024,
@@ -181,6 +189,61 @@ class App:
         # sessions holding a terrain-retry context, oldest first (at most cfg.max_terrain_contexts)
         self.contexts: OrderedDict[str, Session] = OrderedDict()
         self.contexts_lock = threading.Lock()
+        # v4.7: this server process (sessions are in its memory only - a restart loses them all)
+        self.boot_id = secrets.token_hex(6)
+        self.started_at = time.time()
+        self.store.on_end = self.session_ended
+        log.info("server start boot=%s idle_min=%d max_hours=%.1f", self.boot_id, cfg.idle_seconds // 60,
+                 cfg.max_age_seconds / 3600)
+
+    def session_ended(self, s: Session, reason: str) -> None:
+        """A session ends (sign-out, idle timeout, maximum lifetime, eviction): its terrain context
+        is released and its Google tokens are revoked - nothing of it stays in memory."""
+        self.keep_context(s, None)
+        auth = s.auth or {}
+        tokens = [t for t in (auth.get("refresh_token"), auth.get("access_token")) if t]
+        if tokens and self.oauth is not None:
+            oauth = self.oauth
+
+            def revoke() -> None:
+                for t in tokens:
+                    try:
+                        oauth.revoke(t)
+                    except Exception:  # noqa: BLE001 - revocation is best effort
+                        pass
+                    break  # revoking the refresh token (or the access token) ends the whole grant
+            if reason == "SIGNED_OUT":
+                revoke()
+            else:  # expiry found by the sweeper or another request: never block it on Google
+                threading.Thread(target=revoke, name="ngm3d-revoke", daemon=True).start()
+        log.info("session ended reason=%s had_model=%s", reason, s.model is not None)
+
+    def renew_token(self, s: Session, force: bool = False) -> tuple[str, float]:
+        """A valid access token for the session: renewed with the refresh token (server memory only)
+        when it expires within 5 minutes. Without a refresh token the user signs in again - the
+        session's model is kept for the same account."""
+        with s.refresh_lock:
+            auth = s.auth or {}
+            exp = float(auth.get("expires_at", 0))
+            if auth.get("access_token") and not force and exp - time.time() > 300:
+                return auth["access_token"], exp
+            rt = auth.get("refresh_token")
+            if not rt or self.oauth is None:
+                if auth.get("access_token") and exp - time.time() > 60:
+                    return auth["access_token"], exp
+                s.auth = None
+                raise AuthError("AUTH_EXPIRED", "Google sign-in has expired. Sign in again with the same account: "
+                                                "the loaded model is kept and the interrupted step continues.", 401)
+            try:
+                new = self.oauth.refresh(rt)
+            except AuthError:
+                s.auth = None
+                log.info("token renewal failed")
+                raise
+            s.auth = {**auth, "access_token": new["access_token"], "expires_at": new["expires_at"],
+                      "scope": new.get("scope") or auth.get("scope")}
+            log.info("token renewed")
+            return s.auth["access_token"], s.auth["expires_at"]
 
     def keep_context(self, s: Session, ctx: dict | None) -> None:
         """Store a session's terrain-retry context; the oldest other context is dropped when the
@@ -215,11 +278,11 @@ class App:
     def connector_for(self, s: Session) -> SourceConnector:
         if self.mode == "oauth":
             if not s.auth:
+                if s.user:
+                    raise AuthError("AUTH_EXPIRED", "Google sign-in has expired. Sign in again with the same account: "
+                                                    "the loaded model is kept and the interrupted step continues.", 401)
                 raise AuthError("NOT_SIGNED_IN", "Sign in with Google to read Drive folders.", 401)
-            if time.time() > float(s.auth.get("expires_at", 0)) - 60:
-                s.auth = None
-                raise AuthError("AUTH_EXPIRED", "Google sign-in has expired. Sign in again; the loaded model "
-                                                "stays visible until then.", 401)
+            self.renew_token(s)
         return self.connector_factory(s)
 
     def token_step(self, s: Session) -> dict[str, Any]:
@@ -332,9 +395,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, body, ctype, cache)
 
     # ------------------------------------------------------------------ sessions
-    def _session(self, create: bool = False) -> Session | None:
+    def _session(self, create: bool = False, touch: bool = True) -> Session | None:
         app = self.app
-        s = app.store.get(self._cookie_sid())
+        s = app.store.get(self._cookie_sid(), touch=touch)
         if app.mode == "service_account":
             ident = app.gate_identity(self.headers)
             if ident is None:
@@ -382,9 +445,19 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/healthz":  # liveness + terrain runtime capability (versions and drivers only)
                 from ..terrain import capability
 
+                from ..terrain.repository import repository_urls
+
+                cfg = self.app.cfg
                 return self._json(200, {"ok": True, "template": TEMPLATE_ID, "engine_version": config.engine_version(),
                                         "terrain": capability.startup(),
-                                        "terrain_in_process": capability.in_process()})
+                                        "terrain_in_process": capability.in_process(),
+                                        # v4.7: process start (a restart loses every session: memory only),
+                                        # session policy, and how many DEM repository links are set (count only)
+                                        "server": self._server_info(),
+                                        "sessions": {"idle_minutes": round(cfg.idle_seconds / 60),
+                                                     "max_hours": round(cfg.max_age_seconds / 3600, 2),
+                                                     "persistent": False},
+                                        "dem_repositories_configured": len(repository_urls())})
             if path == "/auth/login":
                 return self._login()
             if path == "/auth/callback":
@@ -401,7 +474,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_get(self, name: str) -> None:
         if name == "session":
-            return self._json(200, self._session_info(self._session(create=self.app.mode != "oauth")))
+            sid = self._cookie_sid()
+            s = self._session(create=self.app.mode != "oauth")
+            info = self._session_info(s)
+            if sid and (s is None or s.sid != sid):  # the browser's session is gone: say why (never guessed)
+                info["session_lost"] = self.app.store.end_reason(sid)
+            return self._json(200, info)
+        if name == "heartbeat":  # keep-alive: reads the session without renewing its idle timeout
+            sid = self._cookie_sid()
+            s = self._session(touch=False)
+            out = {"alive": bool(s and s.authenticated), "server": self._server_info(),
+                   "timing": self._timing(s) if s and s.authenticated else None,
+                   "busy": bool(s and s.busy.locked())}
+            if sid and s is None:
+                out["session_lost"] = self.app.store.end_reason(sid)
+            return self._json(200, out)
         s = self._require_session()
         if name == "progress":
             p = dict(s.progress or {"running": False})
@@ -460,7 +547,28 @@ class Handler(BaseHTTPRequestHandler):
                             if s and s.request else None),
                 "mapping": (s.request or {}).get("mapping") if s and s.request else None,
                 "idle_timeout_s": int(app.cfg.idle_seconds), "engine_version": config.engine_version(),
-                "template": TEMPLATE_ID}
+                "template": TEMPLATE_ID,
+                # v4.7 session lifetime, server process, interrupted action, early CRS / DEM check
+                "timing": self._timing(s) if s and s.authenticated else None, "server": self._server_info(),
+                "resume": ({k: s.resume.get(k) for k in ("kind", "area")} if s and s.resume else None),
+                "pending_crs": ({"epsg": s.pending_crs.get("epsg")} if s and s.pending_crs else None),
+                "early": s.early if s else None}
+
+    def _timing(self, s: Session) -> dict[str, Any]:
+        app = self.app
+        t = app.store.remaining(s)
+        auth = s.auth or {}
+        return {**t, "idle_timeout_s": int(app.cfg.idle_seconds), "max_lifetime_s": int(app.cfg.max_age_seconds),
+                "warn_before_s": int(app.cfg.warn_seconds), "heartbeat_s": int(app.cfg.heartbeat_seconds),
+                "warn": t["expires_in_s"] <= app.cfg.warn_seconds,
+                "google": None if app.mode != "oauth" else {
+                    "renewable": bool(auth.get("refresh_token")),
+                    "expires_in_s": max(0, int(float(auth.get("expires_at", 0)) - time.time())) if auth else 0}}
+
+    def _server_info(self) -> dict[str, Any]:
+        app = self.app
+        return {"boot_id": app.boot_id, "uptime_s": int(time.time() - app.started_at),
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(app.started_at))}
 
     @staticmethod
     def _model_info(s: Session | None) -> dict[str, Any] | None:
@@ -501,13 +609,31 @@ class Handler(BaseHTTPRequestHandler):
             log.info("sign-in refused code=%s", exc.code)
             return self._redirect(f"/#auth_error={exc.code}")
         s.oauth_pending = None
-        s.clear_data()  # never carry a previous user's data across a sign-in
-        s.user = info["email"]
-        s.auth = {"access_token": info["access_token"], "expires_at": info["expires_at"], "scope": info["scope"]}
+        email = info["email"]
+        auth = {k: info[k] for k in ("access_token", "expires_at", "scope", "refresh_token") if k in info}
+        recovered = "none"
+        if s.user and s.user == email:
+            recovered = "same_session" if (s.model is not None or s.pending_ctx is not None) else "none"
+        else:
+            # another account (or nobody) used this browser session before: nothing of it is carried over
+            s.clear_data()
+            if s.user is None:
+                # v4.7: the same account's session from before (browser closed, cookie lost) - found only
+                # after Google verified this account and the allowlist accepted it again
+                other = next((o for o in app.store.sessions_of(email)
+                              if o is not s and (o.model is not None or o.pending_ctx is not None)), None)
+                if other is not None:
+                    app.store.discard(s)
+                    s.wipe()
+                    s = other
+                    recovered = "earlier_session"
+        s.user = email
+        s.auth = auth
+        app.store.signed_in(s)  # the maximum lifetime counts from this sign-in
         app.store.rotate(s)
         self._set_cookie = s.sid
-        log.info("sign-in ok")
-        return self._redirect("/")
+        log.info("sign-in ok recovered=%s renewable=%s", recovered, bool(auth.get("refresh_token")))
+        return self._redirect("/#recovered" if recovered != "none" else "/")
 
     # ------------------------------------------------------------------ POST
     def _origin_ok(self) -> bool:
@@ -553,6 +679,27 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/logout":
                 return self._logout()
             s = self._require_session()
+            if path == "/api/activity":  # the user is working in the page (renews the idle timeout)
+                return self._json(200, {"ok": True, "timing": self._timing(s)})
+            if path == "/api/crs":
+                return self._confirm_crs(s, body)
+            if path == "/api/resume":
+                r = s.resume
+                if not r:
+                    return self._json(409, {"ok": False, "error_code": "NOTHING_TO_RESUME",
+                                            "message": "No interrupted step is waiting in this session."})
+                if r.get("kind") == "terrain" and getattr(s, "terrain_ctx", None):
+                    s.resume = None
+                    return self._run_job(s, dict(s.request or {}), refresh=False, background=body.get("async") is True,
+                                         kind="terrain", area=r.get("area"), crs=r.get("crs"), dem=r.get("dem"))
+                if r.get("kind") == "continue" and (getattr(s, "terrain_ctx", None) or s.pending_ctx):
+                    s.resume = None
+                    req = dict((s.pending_request if s.pending_ctx else s.request) or {})
+                    return self._run_job(s, req, refresh=False, background=body.get("async") is True, kind="continue")
+                s.resume = None
+                return self._json(409, {"ok": False, "error_code": "NO_SESSION_CONTEXT",
+                                        "message": "The interrupted step can no longer be resumed (its context is not "
+                                                   "held in server memory any more). Generate the model again."})
             if path == "/api/process":
                 try:
                     req = self._process_request(body, s)
@@ -591,6 +738,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json(400, {"ok": False, "error_code": "INVALID_INPUT",
                                                 "message": "invalid DEM file reference"})
                     extra["dem"] = dem
+                if extra.get("crs"):
+                    s.pending_crs = None  # applied by this terrain run
                 return self._run_job(s, dict(s.request or {}), refresh=False, background=body.get("async") is True,
                                      kind="terrain", area=area, **extra)
             if path == "/api/continue":  # v4.5: read the files the last run did not reach, nothing twice
@@ -634,12 +783,7 @@ class Handler(BaseHTTPRequestHandler):
         app = self.app
         s = app.store.get(self._cookie_sid())
         if s is not None:
-            if app.oauth and s.auth:
-                try:
-                    app.oauth.revoke(s.auth.get("access_token"))
-                except Exception:  # revocation is best effort; the token is dropped either way
-                    pass
-            app.store.destroy(s)
+            app.store.destroy(s, "SIGNED_OUT")  # tokens revoked, terrain context released, data dropped
         self._set_cookie = ""  # expire the cookie
         log.info("signed out")
         return self._json(200, {"ok": True})
@@ -656,6 +800,29 @@ class Handler(BaseHTTPRequestHandler):
                 "project_name": _clean(body.get("project_name"), 120) or None,
                 "mapping": sanitize_mapping(mapping, s.user or "") if mapping else None,
                 "datasets": sorted(set(["actual"] + extra)) if extra else None}
+
+    def _confirm_crs(self, s: Session, body: dict) -> None:
+        """v4.7: the collar CRS confirmed by the signed-in user (session only, never written to Drive).
+        While an import runs it is applied before the model is normalised or, at the latest, before
+        terrain; with a loaded model terrain is re-run from session memory (no drillhole file re-read)."""
+        try:
+            crs = sanitize_mapping({"crs": {"epsg": body.get("crs_epsg")}}, s.user or "")["crs"]
+        except (ValueError, KeyError, TypeError) as exc:
+            return self._json(400, {"ok": False, "error_code": "INVALID_INPUT", "message": str(exc) or "invalid EPSG"})
+        if not crs or not crs.get("epsg"):
+            return self._json(400, {"ok": False, "error_code": "INVALID_INPUT", "message": "an EPSG code is required"})
+        if s.busy.locked():
+            s.pending_crs = crs
+            log.info("crs confirmed during job")
+            return self._json(200, {"ok": True, "applied": "PENDING_IN_RUNNING_IMPORT",
+                                    "message": f"EPSG:{crs['epsg']} is applied to the import that is running."})
+        if s.model is not None and s.model.ok and getattr(s, "terrain_ctx", None):
+            s.pending_crs = None
+            return self._run_job(s, dict(s.request or {}), refresh=False, background=body.get("async") is True,
+                                 kind="terrain", area=_clean(body.get("area"), 200) or None, crs=crs)
+        s.pending_crs = crs
+        return self._json(200, {"ok": True, "applied": "PENDING_NEXT_IMPORT",
+                                "message": f"EPSG:{crs['epsg']} will be applied to the next import in this session."})
 
     def _drive_test(self, body: dict, s: Session) -> None:
         """Google Drive connection test for the signed-in user (connectors/drive_check.py). Bounded,
@@ -696,7 +863,12 @@ class Handler(BaseHTTPRequestHandler):
                                     "message": "A dataset is already being processed in this session."})
         handed_off = False
         try:
-            connector = app.connector_for(s)
+            try:
+                connector = app.connector_for(s)
+            except AuthError as exc:
+                if exc.code == "AUTH_EXPIRED" and kind in ("terrain", "continue"):
+                    s.resume = {"kind": kind, "area": area, "crs": crs, "dem": dem}
+                raise
             if not app.jobs.acquire(blocking=False):
                 return self._json(429, {"ok": False, "error_code": "SERVER_BUSY",
                                         "message": "The server is processing other datasets. Retry in a minute."})
@@ -756,6 +928,9 @@ class Job:
         self.timed_out = False
         self.phase: str | None = None
         self.from_pending = False  # a Continue of an import that had no model yet
+        if kind == "import":
+            s.early = None  # the precheck of this import replaces the previous one
+        self.applied_crs: dict[str, Any] | None = None  # v4.7: CRS confirmed during this run and applied
         self.previous_fp = s.model.manifest.get("fingerprint") if s.model else None
         s.cancel_requested = False
         s.job = {"id": self.id, "state": "running", "phase": None, "http_status": None, "result": None,
@@ -770,7 +945,10 @@ class Job:
         if self.s.generation == self.gen:
             self.s.progress = {"running": True, "stage": stage, "detail": detail, "stages": list(STAGES),
                                "started": self.started, "job_id": self.id, "phase": self.phase,
-                               "model_version": self.s.model_version, "kind": self.kind}
+                               "model_version": self.s.model_version, "kind": self.kind,
+                               "early": self.s.early if self.kind == "import" else None,
+                               "pending_crs": ({"epsg": self.s.pending_crs.get("epsg")} if self.s.pending_crs
+                                               else None)}
 
     def cancelled(self) -> bool:
         # the stages end inside the deadline on their own (engine.StageClock); this is the hard stop
@@ -779,6 +957,24 @@ class Job:
             self.timed_out = True
             return True
         return self.s.cancel_requested or self.s.generation != self.gen
+
+    def on_early(self, info: dict[str, Any]) -> None:
+        """v4.7 DEM-first precheck: collar CRS evidence and repository DEM candidates, shown (with the
+        EPSG input when needed) while pXRF is still being read."""
+        if self.current():
+            self.s.early = info
+            self.s.progress = {**self.s.progress, "early": info}
+            log.info("precheck crs=%s dem_candidates=%d", (info.get("crs") or {}).get("status"),
+                     len(info.get("dem_candidates") or []))
+
+    def crs_provider(self) -> dict[str, Any] | None:
+        """The collar CRS the user confirmed while this import runs (None if not / not yet)."""
+        if not self.current():
+            return None
+        crs = self.s.pending_crs
+        if crs:
+            self.applied_crs = crs
+        return crs
 
     def on_model(self, res: ModelResult) -> None:
         """The drillhole + pXRF model, before terrain: shown at once (replaces the previous model)."""
@@ -808,7 +1004,8 @@ class Job:
             else:
                 result = process(self.connector, ProcessRequest(**self.req), self.progress, cancelled=self.cancelled,
                                  on_model=self.on_model if self.background else None, deadline=self.deadline,
-                                 area=self.area, retain=self.app.cfg.max_terrain_contexts > 0)
+                                 area=self.area, retain=self.app.cfg.max_terrain_contexts > 0,
+                                 on_early=self.on_early, crs_provider=self.crs_provider)
         finally:
             self.app.jobs.release()
         return self.finish(result)
@@ -851,6 +1048,9 @@ class Job:
                 diag.update(category="timeout", resolution=RESOLUTIONS["timeout"])
         if result.error_code == "AUTH_EXPIRED":
             s.auth = None
+            if self.kind in ("terrain", "continue"):
+                s.resume = {"kind": self.kind, "area": self.area, "crs": self.crs, "dem": self.dem}
+        self.app.store.touch(s)  # the end of a job counts as activity (a long run never ends the session)
         seconds = time.time() - self.started
         if not self.current():
             log.info("process status=%s code=SESSION_CLEARED http=409 diag=%s job=%s seconds=%.1f", result.status,
@@ -864,6 +1064,13 @@ class Job:
             ctx, result.retained = result.retained, None
             if self.kind == "terrain" and self.crs:  # a later Refresh keeps the confirmed collar CRS
                 req = {**req, "mapping": {**(req.get("mapping") or {}), "crs": self.crs}}
+            gc_crs = result.geo_context.get("crs") or {}
+            applied = self.applied_crs if (self.applied_crs and gc_crs.get("status") == "CONFIRMED_BY_USER"
+                                           and gc_crs.get("epsg") == self.applied_crs.get("epsg")) else None
+            if applied:  # confirmed while this import ran and applied to it
+                req = {**req, "mapping": {**(req.get("mapping") or {}), "crs": applied}}
+                if s.pending_crs is applied:
+                    s.pending_crs = None
             s.model, s.request, replaced = result, req, True  # previous model dropped only now
             s.model_version += 1
             if ctx is not None or self.kind == "import":
@@ -938,8 +1145,14 @@ def make_server(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str
         else:
             from ..connectors.gdrive import GoogleDriveConnector
 
-            connector_factory = lambda s: GoogleDriveConnector.from_access_token(  # noqa: E731
-                s.auth["access_token"], s.user)
+            holder: list[App] = []
+
+            def connector_factory(s: Session) -> SourceConnector:
+                # the token is renewed (refresh token, session memory) before it expires - also in the
+                # middle of a long import - so the run does not stop after the 1-hour token lifetime
+                renew = (lambda: holder[0].renew_token(s, force=True)) if (s.auth or {}).get("refresh_token") else None
+                return GoogleDriveConnector.from_access_token(s.auth["access_token"], s.user,
+                                                              expires_at=s.auth.get("expires_at"), renew=renew)
     elif mode == "demo":
         try:
             from .demo import demo_sources
@@ -950,6 +1163,8 @@ def make_server(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str
     oauth = GoogleOAuth(cfg.auth, http=oauth_http) if mode == "oauth" else None
     app = App(cfg, connector_factory, cloud_env=cloud, oauth=oauth, iap_verifier=iap_verifier,
               demo_sources=sources, store=store, probe_factory=probe_factory)
+    if mode == "oauth" and "holder" in locals():
+        holder.append(app)
     srv = DashboardServer((host, port), app)
     app.store.start_sweeper()
     return srv

@@ -111,6 +111,7 @@
     if (!on) { $("progressBar").style.width = "0%"; $("vpLoadingText").textContent = t("loading"); }
   }
   function renderProgress(p) {
+    if (p && p.early) { S.lastEarly = p.early; renderEarly(p.early, p.pending_crs); }
     if (!p || !p.running) return;
     const stages = p.stages || [];
     const k = Math.max(0, stages.indexOf(p.stage));
@@ -137,7 +138,67 @@
     try { S.session = await getJSON("api/session"); }
     catch (e) { S.session = null; setStatus("error", t("server_unreachable")); }
     renderAuth();
+    if (S.session) { setTiming(S.session.timing); startKeepAlive(); }
     return S.session;
+  }
+
+  // v4.7 session lifetime: remaining time, a warning before the end, a keep-alive heartbeat that
+  // never renews the idle timeout, and activity pings (the user working in the page renews it).
+  // Nothing about the model is kept in the browser.
+  function setTiming(tm) {
+    S.timing = tm ? Object.assign({}, tm, { at: Date.now() }) : null;
+    renderTiming();
+  }
+  function timeLeft() {
+    const tm = S.timing;
+    return tm ? Math.max(0, tm.expires_in_s - Math.round((Date.now() - tm.at) / 1000)) : null;
+  }
+  const mins = (sec) => (sec >= 3600 ? `${Math.floor(sec / 3600)} ${t("u_h")} ${Math.floor((sec % 3600) / 60)} ${t("u_min")}` : `${Math.max(0, Math.ceil(sec / 60))} ${t("u_min")}`);
+  function renderTiming() {
+    const box = $("sessionTimer"), warn = $("sessionWarn");
+    const left = timeLeft(), tm = S.timing;
+    const on = left != null && S.session && S.session.authenticated && !S.session.demo;
+    box.hidden = !on;
+    warn.hidden = true;
+    if (!on) return;
+    box.textContent = `${t("session_left")}: ${mins(left)}`;
+    if (left <= (tm.warn_before_s || 600) && !(S.busy)) {
+      warn.hidden = false;
+      warn.textContent = `${t(tm.ends_by === "MAX_LIFETIME" ? "session_warn_max" : "session_warn_idle")} ${mins(left)}. `;
+      warn.appendChild(tm.ends_by === "MAX_LIFETIME" ? linkButton(t("session_resign"), signIn) : linkButton(t("session_stay"), () => activity(true)));
+    }
+  }
+  let lastActivity = 0, activeSince = 0;
+  async function activity(force) {
+    if (!(S.session && S.session.authenticated)) return;
+    const now = Date.now();
+    if (!force && (now - lastActivity < 60000 || activeSince <= lastActivity)) return;
+    lastActivity = now;
+    try { const r = await apiPost("api/activity", {}); if (r.status === 200 && r.data.timing) setTiming(r.data.timing); } catch (e) { /* next heartbeat */ }
+  }
+  function startKeepAlive() {
+    if (S.keepAlive) return;
+    ["pointerdown", "keydown", "wheel"].forEach((ev) => document.addEventListener(ev, () => { activeSince = Date.now(); activity(false); }, { passive: true }));
+    S.keepAlive = setInterval(heartbeat, Math.max(60, ((S.session && S.session.timing && S.session.timing.heartbeat_s) || 240)) * 1000);
+    S.tick = setInterval(renderTiming, 30000);
+  }
+  async function heartbeat() {
+    if (!(S.session && S.session.authenticated)) return; // nothing to keep: the instance may sleep
+    let h;
+    try { h = await getJSON("api/heartbeat"); } catch (e) { return; }
+    if (h.alive) { setTiming(h.timing); return; }
+    S.session.authenticated = false;
+    showSessionLost(h.session_lost, h.server);
+    await loadSession();
+  }
+  // why the session behind this browser's cookie no longer exists - exactly as the server knows it
+  function showSessionLost(lost, server) {
+    if (!lost) return;
+    const r = String(lost.reason || "");
+    let msg = tr("lost_" + r.toLowerCase(), t("lost_unknown_to_this_server"));
+    if (r === "UNKNOWN_TO_THIS_SERVER" && server && server.started_at) msg += ` ${t("lost_server_started")} ${new Date(server.started_at).toLocaleString()}.`;
+    if (S.P) resetView();
+    setStatus("warn", `${msg} ${t("lost_no_persistence")}`, S.session && S.session.auth_mode === "oauth" ? linkButton(t("sign_in"), signIn) : null);
   }
   function canProcess() { return !!(S.session && S.session.authenticated); }
   function renderAuth() {
@@ -277,6 +338,10 @@
       setStatus(partial ? "warn" : "ok", `${note} ${d.message || ""}`, dg);
       S.candidate = null;
       if ((S.schema && S.schema.needs_confirmation)) renderMappingButton();
+      const pc = S.session && S.session.pending_crs, mm = S.session && S.session.model;
+      if (pc && pc.epsg && mm && mm.terrain_retry) { // confirmed after the import's terrain step: apply it now
+        await run("api/crs", { crs_epsg: pc.epsg }, "terrain");
+      }
       return;
     }
     await loadSession();
@@ -1114,7 +1179,8 @@
     const cc = r.collar_crs || {};
     const rows = [
       [t("ts_enabled"), r.status ? `${t("tstat_" + String(r.status).toLowerCase())}` : t("tstat_no_terrain")],
-      [t("ts_dem"), dem.length ? dem.join(", ") : (found(["dem", "dsm"]).length ? `${t("ts_found_not_used")}: ${found(["dem", "dsm"]).join(", ")}` : t("ts_none"))],
+      [t("ts_dem"), dem.length ? dem.join(", ") : (found(["dem", "dsm"]).length ? `${t("ts_found_not_used")}: ${found(["dem", "dsm"]).join(", ")}` : t("ts_none"))
+        + (!dem.length && r.dem_diagnosis && r.dem_diagnosis.reason ? ` — ${r.dem_diagnosis.reason}` : "")],
       [t("ts_ortho"), tex.length ? tex.join(", ") : (found(["ortho"]).length ? `${t("ts_found_not_used")}: ${found(["ortho"]).join(", ")}` : t("ts_none"))],
       [t("ts_crs"), `${cc.status || "—"}${cc.epsg ? ` · EPSG:${cc.epsg}` : ""}`],
       [t("ts_alignment"), r.message || "—"],
@@ -1177,10 +1243,35 @@
       <button type="button" id="btnCrsConfirm">${esc(t("crs_confirm_manual"))}</button></div></div>`;
     return html;
   }
+  function renderEarly(e, pending) {
+    const box = $("earlyBox");
+    if (!e) { box.hidden = true; return; }
+    const c = e.crs || {};
+    const rep = e.repository || {};
+    let html = `<b>${esc(t("early_title"))}</b><div>${esc(t("ts_crs"))}: ${esc(c.status || "—")}${c.epsg ? ` · EPSG:${esc(c.epsg)}` : ""}${c.text && !c.epsg ? ` · ${esc(c.text)}` : ""}</div>`;
+    html += `<div>${esc(t("repo_title"))}: ${rep.configured ? esc((rep.statuses || []).map((x) => tr("repo_st_" + String(x).toLowerCase(), x)).join(", ") || "—") : esc(t("repo_not_configured"))}`;
+    html += (e.dem_candidates || []).length ? ` · ${esc(t("early_dems"))}: ${esc(e.dem_candidates.map((d) => `${d.name} (${tr("rm_" + d.match, d.match)})`).join(", "))}` : (rep.searched ? ` · ${esc(t("early_no_dems"))}` : "");
+    html += "</div>";
+    if (pending && pending.epsg) html += `<div class="ok">${esc(t("early_crs_pending"))} EPSG:${esc(pending.epsg)}</div>`;
+    else if (e.needs_crs_confirmation) {
+      html += `<div class="muted small">${esc(t("early_crs_help"))}</div><div><label for="earlyEpsg">EPSG</label> <input id="earlyEpsg" inputmode="numeric" pattern="[0-9]{4,5}" size="7">
+        <button type="button" id="btnEarlyCrs">${esc(t("crs_confirm_manual"))}</button></div>`;
+    }
+    box.innerHTML = html;
+    box.hidden = false;
+    const b = $("btnEarlyCrs");
+    if (b) b.onclick = () => confirmCrs($("earlyEpsg").value);
+  }
   async function confirmCrs(epsg) {
     const code = String(epsg || "").trim();
     if (!/^[0-9]{4,5}$/.test(code)) { setStatus("error", t("crs_invalid")); return; }
     if (!window.confirm(`${t("crs_confirm_q")} EPSG:${code}`)) return;
+    if (S.busy) { // an import is running: the CRS is applied to it (before the model / terrain)
+      const r = await apiPost("api/crs", { crs_epsg: Number(code) });
+      if (r.status === 200) { renderEarly(S.lastEarly, { epsg: Number(code) }); setStatus("busy", r.data.message || t("early_crs_pending")); }
+      else setStatus("error", (r.data && r.data.message) || t("crs_invalid"));
+      return;
+    }
     await loadTerrain(selectedArea(), { crs_epsg: Number(code) });
   }
   async function loadTerrain(area, extra) {
@@ -1343,6 +1434,13 @@
     const apply = $("btnRoles");
     if (apply) apply.onclick = applyRoles;
   }
+  function demDiagnosisHtml(dd) {
+    if (!dd || !(dd.checks || []).length) return "";
+    const icon = { OK: "✓", FAILED: "✕", "N/A": "–" };
+    return `<h3>${esc(t("dem_diag_title"))}</h3>${dd.reason ? `<div class="notice"><b>${esc(t("dem_diag_reason"))}:</b> ${esc(dd.reason)}</div>` : ""}
+      <table class="grid"><tr><th></th><th>${esc(t("step"))}</th><th>${esc(t("details"))}</th></tr>${dd.checks.map((c) =>
+      `<tr class="st-${c.status === "OK" ? "done" : c.status === "FAILED" ? "missing" : "pending"}"><td>${icon[c.status] || ""}</td><td>${esc(tr("ddc_" + c.check, c.check))}</td><td class="small">${esc(c.detail)}</td></tr>`).join("")}</table>`;
+  }
   function repositoryHtml(rep) {
     if (!rep || !rep.configured) return "";
     let html = `<h3>${esc(t("repo_title"))}</h3><div class="muted small">${esc(t("repo_projects"))}: ${esc((rep.projects || []).map((p) => `${p.name} (${p.source})`).join("; ") || "—")}</div>
@@ -1375,6 +1473,7 @@
       <dt>${esc(t("ts_crs"))}</dt><dd>${esc(cc.status || "—")}${cc.epsg ? ` · EPSG:${esc(cc.epsg)}` : ""}</dd>
       <dt>${esc(t("ts_read"))}</dt><dd>${esc(r.bytes_read_mb ?? 0)} MB · ${esc(r.requests ?? 0)} · ${esc(r.seconds ?? 0)} s</dd></dl>`;
     (r.hints || []).forEach((h) => { html += `<div class="notice">${esc(h)}</div>`; });
+    html += demDiagnosisHtml(r.dem_diagnosis);
     html += repositoryHtml(r.repository);
     const prev = ((S.session && S.session.mapping) || {}).terrain_roles || {};
     const roleOpts = [["", t("role_auto")], ["dem", "DEM/DTM"], ["dsm", "DSM"], ["ortho", t("role_ortho")], ["ignore", t("role_ignore")]];
@@ -1803,6 +1902,7 @@
     wire();
     applyI18n();
     let hp = hashParams();
+    const recovered = "recovered" in hp; // the same account signed in again and kept its session
     if (!hp.source) {
       try { const ret = sessionStorage.getItem("ngm3d.return"); sessionStorage.removeItem("ngm3d.return"); if (ret && !hp.auth_error) { history.replaceState(null, "", ret); hp = hashParams(); } }
       catch (e) { /* ignore */ }
@@ -1815,8 +1915,15 @@
       const key = "auth_" + String(hp.auth_error).toLowerCase().replace(/[^a-z_]/g, "");
       setStatus("error", I18N[key] || t("auth_failed"));
     }
+    if (S.session && S.session.session_lost && !(S.session.authenticated && S.session.model)) showSessionLost(S.session.session_lost, S.session.server);
+    if (S.session && S.session.early) renderEarly(S.session.early, S.session.pending_crs);
     if (S.session && S.session.model) {
-      try { await loadModel(); setStatus("ok", t("restored")); } catch (e) { /* model gone */ }
+      try { await loadModel(); setStatus("ok", t(recovered ? "recovered" : "restored")); } catch (e) { /* model gone */ }
+    }
+    if (recovered && location.hash.includes("recovered")) history.replaceState(null, "", location.pathname);
+    if (S.session && S.session.resume && S.session.authenticated && !S.session.busy) { // interrupted by an expired sign-in
+      setStatus("busy", t("resuming"));
+      await run("api/resume", {}, S.session.resume.kind === "continue" ? "continue" : "terrain");
     }
     if (S.session && S.session.busy) { // a job of this session is still running: follow it
       try { const p = await getJSON("api/progress"); if (p.job && p.job.state === "running") await follow(p.job.id); }

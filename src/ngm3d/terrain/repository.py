@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -63,7 +64,14 @@ def repository_urls() -> list[str]:
 
 
 def translit(s: str) -> str:
-    return (s or "").lower().translate(_TRANSLIT)
+    s = (s or "").lower().translate(_TRANSLIT)
+    # Latin letters with accents (Mongolian romanisations: ö, ü ...) -> plain letters
+    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+
+
+def skeleton(key: str) -> str:
+    """Consonants of a compact key: tolerant of romanisation vowels (ö/o/u, ü/u, e/ei, i/ii)."""
+    return re.sub(r"[aeiouy]", "", key)
 
 
 def compact(s: str) -> str:
@@ -102,8 +110,10 @@ def leading_key(name: str) -> str:
     return k if len(k) >= 5 else ""
 
 
-def project_names(root_name: str, ancestors: list[str], table_files: list[SourceFile]) -> list[dict[str, str]]:
-    """Candidate project names with where they came from (linked folder, parent folders, table names)."""
+def project_names(root_name: str, ancestors: list[str], table_files: list[SourceFile],
+                  typed: str | None = None) -> list[dict[str, str]]:
+    """Candidate project names with where they came from (the project name entered on the start
+    page, the linked folder, its parent folders, the drilling table names)."""
     out: list[dict[str, str]] = []
     seen: set[str] = set()
 
@@ -111,6 +121,8 @@ def project_names(root_name: str, ancestors: list[str], table_files: list[Source
         if key and key not in seen:
             seen.add(key)
             out.append({"name": text, "key": key, "source": source})
+    if typed:
+        add(typed, "project name entered", project_key(typed) or compact(typed))
     add(root_name, "linked folder", project_key(root_name))
     for i, a in enumerate(ancestors):
         add(a, f"parent folder {i + 1}", project_key(a))
@@ -134,6 +146,26 @@ def name_match(raster_name: str, projects: list[dict[str, str]]) -> str | None:
         if k and (k in full or (lead and (lead == k or (len(lead) >= 6 and lead in k)))):
             return k
     return None
+
+
+def similar_match(raster_name: str, projects: list[dict[str, str]]) -> str | None:
+    """A project key whose consonant skeleton equals the raster's (romanisation variants such as
+    "Urguu" / "Orgoo"). Never enough on its own: such a raster is used only when the collars fall
+    inside it in a confirmed CRS (like a footprint candidate)."""
+    lead = leading_key(raster_name)
+    sl = skeleton(lead)
+    for p in projects:
+        sk = skeleton(p["key"])
+        if len(sk) >= 4 and sl and (sl == sk or (len(sk) >= 5 and sk in sl)):
+            return p["key"]
+    return None
+
+
+def _similarity(raster_name: str, projects: list[dict[str, str]]) -> int:
+    """Shared word count between a raster name and the project names (ranking of footprint candidates)."""
+    ws = {w for w in words(raster_name) if w not in _GENERIC and len(w) >= 3}
+    pw = {w for p in projects for w in words(p["name"]) if w not in _GENERIC and len(w) >= 3}
+    return len(ws & pw)
 
 
 def name_claims(name: str) -> dict[str, Any]:
@@ -203,15 +235,25 @@ def scan_repositories(connector, projects: list[dict[str, str]], stop: Callable[
         rep["status"] = "SEARCH_INCOMPLETE" if rep["unlisted"] else "SEARCHED"
         rep["not_matched"] = len(others)
         chosen = list(matched)
-        if not matched:  # no name match: a few elevation-named rasters may still cover the collars
+        similar: dict[str, str] = {}
+        if not matched:  # no name match: similar names first, then elevation-named rasters by footprint
             from .classify import name_role
-            elev = [(f, None) for f, _ in others if name_role(f)[0] in ("dem", "dsm")]
-            elev.sort(key=lambda fk: (fk[0].size or 0))
+            for f, _ in others:
+                k = similar_match(f.name, projects)
+                if k:
+                    similar[f.file_id] = k
+            elev = [(f, None) for f, _ in others if f.file_id in similar or name_role(f)[0] in ("dem", "dsm")]
+            # ranking: similar name, shared words, then smaller files (header reads are small either way)
+            elev.sort(key=lambda fk: (fk[0].file_id not in similar, -_similarity(fk[0].name, projects),
+                                      fk[0].size or 0))
             chosen = elev[:max_spatial]
             rep["spatial_candidates"] = [f.name for f, _ in chosen]
+            rep["similar_names"] = [f.name for f, _ in chosen if f.file_id in similar]
+            rep["footprint_candidates_not_checked"] = max(0, len(elev) - len(chosen))
         for f, k in chosen:
-            scan.info[f.file_id] = {"repository": i + 1, "match": "name" if k else "spatial",
-                                    "group": leading_key(f.name) or k or f.name, "project_key": k}
+            match = "name" if k else "similar" if f.file_id in similar else "spatial"
+            scan.info[f.file_id] = {"repository": i + 1, "match": match,
+                                    "group": leading_key(f.name) or k or f.name, "project_key": k or similar.get(f.file_id)}
             if k:
                 rep["matched"].append(f.name)
         keep = {f.file_id for f, _ in chosen}

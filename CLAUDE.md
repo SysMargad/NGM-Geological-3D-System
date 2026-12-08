@@ -57,6 +57,13 @@
   {crs_epsg}` (session only); raster `layout` + COG hint; overview patch (`overview: true`);
   geological maps are derived products; completeness `depth_spacing` (spacing changes are irregular
   gaps, never missing data). Tests: `tests/test_dem_repository.py`.
+- v4.7: `dashboard/sessions.py` (idle 120 min renewed only by user activity, 8 h from last sign-in,
+  busy never expires, end reasons kept as hashes; `store.on_end` revokes tokens + releases the
+  terrain context); `auth.GoogleOAuth.refresh` (offline access, refresh token in session memory
+  only); `/auth/callback` keeps the session for the SAME account only (`sessions_of`), never for
+  another; `/api/heartbeat` (never renews), `/api/activity`, `/api/crs`, `/api/resume`; engine
+  `on_early` / `crs_provider` (collar tables + repository before pXRF); `terrain.build.dem_diagnosis`.
+  Tests: `tests/test_session_recovery.py`.
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

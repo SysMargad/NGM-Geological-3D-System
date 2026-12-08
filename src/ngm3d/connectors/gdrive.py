@@ -176,15 +176,34 @@ class GoogleDriveConnector(SourceConnector):
         return cls(service, service_account_email=info.get("client_email"))
 
     @classmethod
-    def from_access_token(cls, access_token: str, user_email: str) -> "GoogleDriveConnector":
+    def from_access_token(cls, access_token: str, user_email: str, expires_at: float | None = None,
+                          renew: "Callable[[], tuple[str, float]] | None" = None) -> "GoogleDriveConnector":
         """Connector acting as the signed-in user (OAuth access token with drive.readonly).
-        The token stays in server memory; it is never logged, stored or sent to the browser."""
+        The token stays in server memory; it is never logged, stored or sent to the browser.
+        v4.7: `renew()` -> (access token, expiry epoch seconds) is called by google-auth before a request
+        once the token is about to expire, so a long run keeps working after the 1-hour token lifetime
+        (the refresh token itself stays in the session, not in the connector)."""
+        import datetime as _dt
+
         from google.oauth2.credentials import Credentials
         from googleapiclient.discovery import build
 
         if not access_token:
             raise SourceAccessError("NOT_SIGNED_IN", "Sign in with Google to read Drive folders.")
-        creds = Credentials(token=access_token, scopes=config.system()["google_drive"]["scopes"])
+        kw: dict[str, Any] = {}
+        if renew is not None and expires_at:
+            def handler(request, scopes):  # noqa: ARG001 - google-auth refresh_handler signature
+                from google.auth.exceptions import RefreshError
+
+                try:
+                    token, exp = renew()
+                except Exception as exc:  # noqa: BLE001 - reported as AUTH_EXPIRED (drive_errors.classify)
+                    raise RefreshError("the Google sign-in could not be renewed") from exc
+                return token, _dt.datetime.fromtimestamp(exp, _dt.timezone.utc).replace(tzinfo=None)
+
+            kw = {"expiry": _dt.datetime.fromtimestamp(expires_at, _dt.timezone.utc).replace(tzinfo=None),
+                  "refresh_handler": handler}
+        creds = Credentials(token=access_token, scopes=config.system()["google_drive"]["scopes"], **kw)
         service = build("drive", "v3", credentials=creds, cache_discovery=False)
         return cls(service, user_email=user_email)
 

@@ -162,6 +162,9 @@ def parse_error(exc: Exception) -> tuple[list[str], str, str]:
 
 
 def classify(exc: Exception) -> DriveError:
+    if type(exc).__name__ == "RefreshError":  # google.auth: the sign-in could not be renewed (v4.7)
+        return DriveError(401, "refreshFailed", "the Google sign-in could not be renewed", "oauth", "AUTH_EXPIRED",
+                          False, None)
     status = http_status(exc)
     reasons, message, gstatus = parse_error(exc)
     message = scrub_secrets(message)[:300]

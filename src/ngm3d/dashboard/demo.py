@@ -52,11 +52,23 @@ class MultiFolderConnector(SourceConnector):
             self._by_file[f.file_id] = con
         return files
 
+    def _owner(self, source_file: SourceFile) -> InMemoryConnector:
+        """The folder holding a file - also for a file listed by an earlier connector of the same
+        session (a terrain retry builds a new connector and reads files listed before)."""
+        con = self._by_file.get(source_file.file_id)
+        if con is None:
+            key = source_file.full_path
+            con = next((c for c in self.folders.values() if key in c.files or key + ".gsheet" in c.files), None)
+            if con is None:
+                raise SourceAccessError("NOT_FOUND", "file not found in the demo folders")
+            self._by_file[source_file.file_id] = con
+        return con
+
     def fetch(self, source_file: SourceFile) -> bytes:
-        return self._by_file[source_file.file_id].fetch(source_file)
+        return self._owner(source_file).fetch(source_file)
 
     def fetch_range(self, source_file: SourceFile, start: int, end: int) -> bytes:
-        return self._by_file[source_file.file_id].fetch_range(source_file, start, end)
+        return self._owner(source_file).fetch_range(source_file, start, end)
 
 
 def _fixtures():

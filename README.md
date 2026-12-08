@@ -13,7 +13,7 @@ stays the single source of truth; this repository holds source code only.
 
 ## Guarantees / Баталгаа
 - **Nothing stored.** Data lives in the user's server session (memory) and browser tab only, and
-  is removed on *Clear Session*, sign-out, replacement or 30 min inactivity. No files, database,
+  is removed on *Clear Session*, sign-out, replacement or 120 min inactivity. No files, database,
   cache, backups or commits. / Өгөгдөл хаана ч хадгалагдахгүй.
 - **Read-only Drive access** with the user's own Google account (or an approved read-only
   service account behind IAP). A link alone grants no access; folders are never made public.
@@ -44,6 +44,10 @@ stays the single source of truth; this repository holds source code only.
   separately — never mixed in silently. Stage B can be resumed with *Continue processing* (files
   already read are not read again). Raster support on the server is checked at start-up
   (`/healthz`) and terrain is never reported "not found" when it could not be searched or read.
+- **Session stability (v4.7).** Sessions last 120 min idle / 8 h, Google tokens are renewed
+  automatically, and signing in again with the same account keeps the model (another account
+  never gets it). A server restart still loses the model — memory only, by design — and the page
+  says so. The collar CRS can be confirmed early, while pXRF is still being read.
 - **Central DEM repository (v4.6).** The server can also search shared DEM folders
   (`NGM_DEM_REPOSITORY_URLS`, a deployment setting) for the project's DEM by name or, failing that,
   by footprint; ambiguous matches wait for the user's choice. A collar CRS is never taken from a

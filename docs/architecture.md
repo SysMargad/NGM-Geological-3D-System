@@ -166,7 +166,7 @@ second rendering stack for the same view.
    kept; the response explains why (diagnostic report, Discovery of what was reached, schema
    mapping when confirmation is needed).
 5. Refresh → the same request re-read from Drive (`source_unchanged` reported).
-6. Clear / sign-out / 30 min idle / 8 h / eviction / restart → session data dropped.
+6. Clear / sign-out / 120 min idle (user activity only) / 8 h after the last sign-in / eviction / restart → session data dropped; tokens revoked (v4.7). The same account signing in again keeps its session; another account never does.
 
 ## Statuses
 `MODEL_READY` (placeable readings and valid values exist) · `NEEDS_MAPPING` (blocking schema

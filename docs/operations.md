@@ -343,6 +343,33 @@ gap that is a whole multiple of the regular spacing with regular steps on both s
 `Irregular_Gaps` for any other unusual step (e.g. a spacing change) - not confirmed missing data.
 `Data_Gap` separates "no pXRF" from "pXRF measured; hole not placed / relative only".
 
+## Sessions, sign-in renewal and recovery (v4.7)
+
+| Setting (env) | Default | Meaning |
+|---|---|---|
+| `NGM_SESSION_IDLE_MINUTES` | 120 | Ends a session without user activity (heartbeats do not count; a running job never expires) |
+| `NGM_SESSION_MAX_HOURS` | 8 | Maximum lifetime, counted from the last Google sign-in (signing in again with the same account renews it) |
+| `NGM_SESSION_WARN_MINUTES` | 10 | Warning shown before either limit |
+
+- The header shows the remaining time. *Stay signed in* renews the idle timeout; near the
+  maximum lifetime *Sign in again* keeps the model (same account).
+- Google access tokens (1 h) are renewed automatically with the refresh token held in server
+  memory. If renewal is impossible, Drive steps answer **Sign in again with the same account** -
+  the model stays, and an interrupted terrain / Continue step resumes after sign-in.
+- Another Google account never sees the previous user's model.
+- **Server restart / free-instance sleep / out-of-memory restart: the model is lost** (memory
+  only; no disk, database or browser copy). The page says so with the server start time; import
+  again. The page's heartbeat keeps the instance awake while it is open with a live session.
+- Render log lines: `server start boot=…`, `session ended reason=IDLE_TIMEOUT|MAX_LIFETIME|SIGNED_OUT|
+  EVICTED_SESSION_LIMIT`, `sign-in ok recovered=none|same_session|earlier_session`,
+  `token renewed`, `token renewal failed`, `precheck crs=… dem_candidates=…`.
+
+**DEM-first CRS.** During an import an *Early check* box shows the collar CRS, the repository DEM
+candidates and, if needed, an EPSG input - confirm it while pXRF is still being read. *Terrain
+report → DEM check* lists every step and the reason a DEM is not used (e.g. *NGM_DEM_REPOSITORY_URLS
+is not set on the server*). `GET /healthz` → `dem_repositories_configured` shows the number of
+repository links the server has (count only).
+
 ## Terrain statuses (Discovery / Data Completeness tabs)
 
 | Raster status | Meaning / action |

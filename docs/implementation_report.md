@@ -1,5 +1,90 @@
 # Implementation report
 
+## v4.7 — Session stability, sign-in recovery, DEM-first CRS (2026-12-08, engine 4.7.0)
+
+**Reported in production (v4.6).** After an import and *Continue processing*, confirming EPSG
+and loading terrain asked for Google sign-in again; after signing in, the model was gone and the
+15–20 minute import had to be repeated.
+
+**Root cause - what the code shows (v4.6), and what is not confirmed.** Every one of these three
+paths produces exactly that sequence:
+1. *Google access token lifetime.* Sign-in requested `access_type=online` (no refresh token).
+   Google's access token lives 1 hour; `connector_for` then answered `AUTH_EXPIRED` (401) to any
+   Drive step - here, the terrain step after EPSG confirmation. An import + Continue + review
+   easily exceeds one hour after sign-in.
+2. *Re-sign-in wiped the session.* `/auth/callback` always called `clear_data()` ("never carry a
+   previous user's data across a sign-in") - also when the **same** account signed in again.
+   Whatever expired, signing in again deleted the model. This is certain from the code.
+3. *Process memory lost.* Sessions live only in the server process. The free Render instance
+   sleeps after about 15 minutes without requests (looking at the 3D model sends none), and an
+   out-of-memory kill restarts it; either drops every session. The 30-minute idle timeout was a
+   fourth, smaller window.
+Which of 1 or 3 triggered the production prompt is **not confirmed**: v4.6 logged neither the
+reason a session ended nor process starts. v4.7 logs `session ended reason=…`, `server start
+boot=…`, `sign-in ok recovered=…` and `token renewed` / `token renewal failed` (no identities),
+and the page states the reason (`session_lost`).
+
+**Changes.**
+- *Session policy* (`dashboard/sessions.py`): idle timeout 120 min, maximum lifetime 8 h from the
+  last Google sign-in, warning 10 min before the end - env `NGM_SESSION_IDLE_MINUTES`,
+  `NGM_SESSION_MAX_HOURS`, `NGM_SESSION_WARN_MINUTES`. Only the user's own requests and page
+  interactions (`POST /api/activity`, throttled to one per minute) renew the idle timeout; a
+  running job never expires and its end counts as activity. Remaining time is shown in the
+  header; the warning offers *Stay signed in* (idle) or *Sign in again* (lifetime).
+- *Keep-alive* - while the page is open with a live session it calls `GET /api/heartbeat` every
+  4 minutes. The heartbeat never renews the idle timeout (an inactive session still ends), but it
+  keeps the free instance from sleeping while a model is being viewed. No plan change.
+- *Google token renewal* (`dashboard/auth.py`): sign-in asks for offline access, so Google issues
+  a refresh token (Google shows its consent screen at each sign-in). The refresh token stays in
+  the session's server memory, is never sent to the browser or logged, and is revoked when the
+  session ends (sign-out, idle, lifetime, eviction). Access tokens are renewed 5 minutes before
+  expiry - also inside a running import (google-auth `refresh_handler`), so a long run does not
+  stop at the 1-hour mark. A failed renewal is reported as `AUTH_EXPIRED`, never retried as a
+  Drive error.
+- *Same-account recovery* - an expired token no longer deletes anything (the model stays; Drive
+  steps answer 401 with "Sign in again with the same account"). After Google verifies the account
+  and the allowlist accepts it again, the **same** account keeps its session (also from a new
+  browser session whose cookie was lost); the session ID is rotated, so an old cookie stops
+  working. Another account never receives it: its sign-in clears the browser's session.
+  A terrain / Continue step refused by the expired sign-in is resumed automatically after the
+  same account signs in (`POST /api/resume`).
+- *Server restart* - `/healthz` and `/api/session` report the process start (`server.boot_id`,
+  `started_at`, `uptime_s`). A cookie the process never saw is reported as
+  `UNKNOWN_TO_THIS_SERVER` with the start time; the page says that the model cannot be recovered
+  because data lives only in temporary server memory. Ended sessions are remembered for a day as
+  hash → reason only (no user, no data).
+- *DEM-first CRS* - after listing, the central DEM repository is searched (listing only) and the
+  collar / survey tables are read **before** the pXRF files; the page shows the collar CRS status,
+  the repository DEM candidates and, when the CRS is not stated, the EPSG input. A CRS confirmed
+  while the import runs (`POST /api/crs`) is applied before normalisation or, at the latest,
+  before terrain; afterwards it re-runs terrain from session memory. It is kept in the session's
+  request (never in Drive) and never taken from a DEM name.
+- *Terrain-only steps* - EPSG confirmation, Load / Retry terrain and resumed steps use the packed
+  session context: no drilling file is read again (tested).
+- *DEM diagnostics* - the terrain report has `dem_diagnosis`: repository configured (env count;
+  also `dem_repositories_configured` in `/healthz`), repository access, project names used, name
+  match, raster metadata, collar CRS, coverage, partial reads / COG, used - and the first failing
+  check as the reason, shown next to *DEM* in the terrain panel. Name matching also uses the
+  project name entered under Options, folds accents (ö → o) and treats romanisation variants of
+  the project name (same consonants, e.g. *Urguu* / *Orgoo*) as candidates that are used only when
+  the collars fall inside them in a confirmed CRS. Footprint candidates are ranked by name
+  similarity, not by file size (a large DEM is no longer the first one dropped).
+
+**Tests.** `tests/test_session_recovery.py` (18): policy defaults and env overrides, a job longer
+than the idle timeout, heartbeat vs activity, idle and lifetime warnings and ends, token renewal
+during processing, connector renewal inside a run and AUTH_EXPIRED on failure, same-account
+recovery with automatic terrain resume (no table re-read), recovery after a lost cookie (old
+cookie rejected), cross-account rejection (other browser and same browser), sign-out releasing
+session, context and tokens, idle expiry revoking tokens with its reason, server restart report,
+CRS confirmed during the import applied before terrain (collar tables read before pXRF), CRS and
+terrain retry without re-import, CRS posted while an import runs, unconfigured repository as the
+stated reason, entered project name + romanisation variant, Cyrillic parent folder. Updated:
+`/healthz` key set, `access_type=offline`.
+
+**Not verified.** No signed-in production run of v4.7 yet. Whether the production prompt came from
+the token (1) or a process restart (3) is shown by the v4.7 log lines / page message on the next
+occurrence. RAM-only sessions cannot survive a restart - by design (zero persistence).
+
 ## v4.6 — Central DEM repository, collar CRS confirmation, large DEMs, depth completeness (2026-12-08, engine 4.6.0)
 
 **Status of real data.** Nothing in this version was run on project data (cloud-only rule: real

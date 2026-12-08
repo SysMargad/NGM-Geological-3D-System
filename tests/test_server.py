@@ -350,7 +350,10 @@ def test_security_and_cache_headers(start):
     assert code == 200 and len(body) > 1_000_000
     code, health = b.json("/healthz")
     assert code == 200 and health["ok"] is True and health["template"] == "NGM-3D-v1"
-    assert set(health) == {"ok", "template", "engine_version", "terrain", "terrain_in_process"}  # nothing else
+    assert set(health) == {"ok", "template", "engine_version", "terrain", "terrain_in_process", "server", "sessions",
+                           "dem_repositories_configured"}  # nothing else (v4.7: process start, policy, link count)
+    assert set(health["server"]) == {"boot_id", "uptime_s", "started_at"} and health["sessions"]["persistent"] is False
+    assert isinstance(health["dem_repositories_configured"], int)  # a count - never the links
 
 
 def test_plain_http_cookie_not_secure(demo):
@@ -471,7 +474,8 @@ def test_oauth_sign_in_process_and_sign_out(oauth):
     pre_login_sid = b.cookie
     q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(hdrs["Location"]).query))
     assert hdrs["Location"].startswith(GoogleOAuth.AUTH_URL)
-    assert q["client_id"] == CLIENT_ID and q["code_challenge_method"] == "S256" and q["access_type"] == "online"
+    assert q["client_id"] == CLIENT_ID and q["code_challenge_method"] == "S256" and q["access_type"] == "offline"
+    assert q["prompt"] == "consent select_account"  # v4.7: Google issues a refresh token (server memory only)
     assert q["scope"].split() == ["openid", "email", DRIVE_READONLY] and q["hd"] == "example.org"
     assert q["redirect_uri"] == "http://localhost:8050/auth/callback" and "client_secret" not in hdrs["Location"]
     google.nonce = q["nonce"]

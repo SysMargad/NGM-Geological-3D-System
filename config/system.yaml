@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 4.6.0
+engine_version: 4.7.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -76,8 +76,20 @@ google_drive:
 
 server:
   # Sessions live in server memory only and are destroyed on logout, clear, expiry or restart.
-  session_idle_minutes: 30
+  # v4.7: idle timeout renewed by the user's own actions (not by the page's keep-alive heartbeat);
+  # a running job never expires; maximum lifetime counted from the last Google sign-in.
+  # Env overrides: NGM_SESSION_IDLE_MINUTES, NGM_SESSION_MAX_HOURS, NGM_SESSION_WARN_MINUTES.
+  session_idle_minutes: 120
   session_max_hours: 8
+  session_warn_minutes: 10
+  # The page pings /api/heartbeat while it is open and the session is alive, so a free Render
+  # instance (which sleeps after ~15 min without requests, losing all memory) stays up while a model
+  # is being looked at. The heartbeat never renews the idle timeout.
+  heartbeat_seconds: 240
+  # v4.7: Google refresh token (server memory only; revoked when the session ends) so the 1-hour
+  # access token is renewed during long imports and later terrain steps. Google then shows its
+  # consent screen at each sign-in.
+  oauth_refresh_tokens: true
   max_sessions: 20
   # Processing runs that may execute at the same time (memory bound: one on a 512 MB instance).
   max_concurrent_jobs: 1
@@ -199,6 +211,7 @@ discovery:
 stages:
   discover_drillholes: {budget_s: 420, reserve_s: 300}
   read_tables: {budget_s: 480, reserve_s: 120}
+  dem_precheck: {budget_s: 90, reserve_s: 600}   # v4.7: central DEM repository listing before stage B
   terrain_search: {budget_s: 150, reserve_s: 20}
   terrain_inspect: {budget_s: 90, reserve_s: 20}
   terrain_dem: {budget_s: 120, reserve_s: 15}
@@ -245,7 +258,7 @@ terrain:
   # v4.6 central DEM repositories: shared folders with elevation rasters of many projects. Links are
   # deployment settings (env NGM_DEM_REPOSITORY_URLS, comma/space separated) - never in this file.
   repositories: []
-  repository_spatial_candidates: 4   # name-unmatched DEMs tried by footprint (header read only)
+  repository_spatial_candidates: 6   # name-unmatched DEMs tried by footprint (header read only), similar names first
   project_name_parent_levels: 3      # parent folders of the linked folder used as project names
   cog_hint_mb: 200                   # larger rasters that are not tiled + overviews get a COG conversion hint
   target_cell_m: 3                   # selected-area terrain cell (never finer than the DEM itself)

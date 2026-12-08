@@ -169,10 +169,16 @@ class GoogleOAuth:
     USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
     REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 
-    def __init__(self, settings: AuthSettings, http: HttpFn | None = None, clock: Callable[[], float] = time.time):
+    def __init__(self, settings: AuthSettings, http: HttpFn | None = None, clock: Callable[[], float] = time.time,
+                 offline: bool | None = None):
         self.s = settings
         self.http = http or default_http
         self.clock = clock
+        # v4.7: ask Google for a refresh token (server memory only, revoked when the session ends) so a
+        # long import or a later terrain step does not stop when the 1-hour access token expires.
+        # Google issues one only with access_type=offline and the consent prompt.
+        self.offline = (bool(config.system().get("server", {}).get("oauth_refresh_tokens", True))
+                        if offline is None else offline)
 
     @property
     def redirect_uri(self) -> str:
@@ -191,8 +197,8 @@ class GoogleOAuth:
             "client_id": self.s.client_id, "redirect_uri": self.redirect_uri, "response_type": "code",
             "scope": " ".join(self.scopes()), "state": pending["state"], "nonce": pending["nonce"],
             "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
-            "code_challenge_method": "S256", "access_type": "online", "include_granted_scopes": "false",
-            "prompt": "select_account",
+            "code_challenge_method": "S256", "access_type": "offline" if self.offline else "online",
+            "include_granted_scopes": "false", "prompt": "consent select_account" if self.offline else "select_account",
         }
         if len(self.s.allowed_domains) == 1 and not self.s.allow_any_account and not self.s.allowed_emails:
             params["hd"] = next(iter(self.s.allowed_domains))  # account chooser hint only; checked again below
@@ -238,8 +244,27 @@ class GoogleOAuth:
             self.revoke(tok["access_token"])
             raise AuthError("NOT_ALLOWED", f"{email} is not authorised to use this dashboard. Ask the NGM "
                             "administrator to add your account.", 403)
-        return {"email": email, "access_token": tok["access_token"],
-                "expires_at": self.clock() + float(tok.get("expires_in") or 3600), "scope": sorted(granted)}
+        out = {"email": email, "access_token": tok["access_token"],
+               "expires_at": self.clock() + float(tok.get("expires_in") or 3600), "scope": sorted(granted)}
+        if self.offline and tok.get("refresh_token"):
+            out["refresh_token"] = tok["refresh_token"]
+        return out
+
+    def refresh(self, refresh_token: str) -> dict[str, Any]:
+        """A new access token from the refresh token (same account, read-only scope re-checked)."""
+        status, tok = self.http("POST", self.TOKEN_URL, {
+            "client_id": self.s.client_id, "client_secret": self.s.client_secret,
+            "refresh_token": refresh_token, "grant_type": "refresh_token"}, None)
+        if status != 200 or not tok.get("access_token"):
+            raise AuthError("AUTH_EXPIRED", "Google sign-in has expired and could not be renewed. Sign in again with "
+                                            "the same account - the loaded model is kept.", 401)
+        granted = set(str(tok.get("scope") or "").split())
+        if granted and (DRIVE_READONLY not in granted or granted & WRITE_SCOPES):
+            self.revoke(tok["access_token"])
+            raise AuthError("SCOPE_TOO_BROAD", "The renewed token does not have read-only Drive access only. "
+                                               "Sign in again.", 403)
+        return {"access_token": tok["access_token"], "expires_at": self.clock() + float(tok.get("expires_in") or 3600),
+                "scope": sorted(granted) if granted else None}
 
     def revoke(self, token: str | None) -> None:
         if token:

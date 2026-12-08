@@ -55,7 +55,7 @@ from .normalization.areas import areas_from_paths, assign_areas, clean_folder_na
 from .normalization.overrides import TABLE_KINDS
 from .parsers.sample_id import _GENERIC_HOLE_RE, SampleIdParser, canon_hole_id
 from .terrain import TerrainResult, build_terrain
-from .terrain.build import category_outcome, raster_outcome, raster_role
+from .terrain.build import category_outcome, dem_diagnosis, raster_outcome, raster_role
 from .terrain.classify import OVERRIDE_ROLES, descend_folder, is_raster, keep_file
 from .terrain.drive_io import ReadLimit
 from .terrain.repository import project_names, repository_urls, scan_repositories
@@ -288,6 +288,58 @@ class _Progress:
 _FIRST_TOKENS = ("collar", "collars", "survey", "surveys", "коллар")
 
 
+def _first_named(sf: SourceFile) -> bool:
+    name = (sf.name or "").lower()
+    return any(t in name for t in _FIRST_TOKENS)
+
+
+def _with_crs(req: "ProcessRequest", crs: dict[str, Any]) -> "ProcessRequest":
+    """The request with a user-confirmed collar CRS in its session mapping (never written to Drive)."""
+    mapping = dict(req.mapping or {})
+    mapping["crs"] = {"epsg": int(crs["epsg"]), "text": f"EPSG:{int(crs['epsg'])}",
+                      "confirmed_by": crs.get("confirmed_by")}
+    return dataclasses.replace(req, mapping=mapping)
+
+
+def _crs_evidence(disc: DiscoveryResult) -> list[str]:
+    """What the collar and survey tables state about their coordinate system: preamble, headers,
+    file / folder names, notes or metadata sheets, and values of CRS-like columns."""
+    from .normalization.crs import _TEXT as crs_word
+
+    texts: list[str] = []
+    files: set[str] = set()
+    for t in disc.by_kind("collar") + disc.by_kind("survey"):
+        texts += t.preamble + [t.source.name, t.sheet or "", t.source.path]
+        cols = [str(c) for c in t.frame.columns if c != "__row__"][:80]
+        texts += cols
+        for c in cols:
+            if crs_word.search(c) or c.strip().lower() in ("crs", "datum", "projection", "zone"):
+                texts += [str(v) for v in t.frame[c].dropna().astype(str).unique()[:20]]
+        files.add(t.source.file_id)
+    for r in disc.file_reports:
+        if r.get("file_id") in files:
+            texts += list(r.get("crs_text") or [])
+    return texts
+
+
+def _early_info(disc: DiscoveryResult, ov: Overrides, ctx: dict[str, Any]) -> dict[str, Any]:
+    """v4.7 precheck shown while pXRF is still read: collar CRS evidence and repository DEM candidates."""
+    crs = detect_crs(_crs_evidence(disc), ov.crs)
+    rep = ctx.get("repository_report") or {}
+    info = ctx.get("repository") or {}
+    names = {f.file_id: f.name for f in ctx.get("terrain_files") or []}
+    cands = [{"name": names.get(fid, ""), "match": v.get("match"), "group": v.get("group")}
+             for fid, v in info.items() if fid in names]
+    return {"collar_tables": len(disc.by_kind("collar")), "crs": {k: crs.get(k) for k in ("status", "epsg", "text")},
+            "crs_evidence": [str(x)[:120] for x in (crs.get("evidence") or [])[:4]],
+            "needs_crs_confirmation": not crs.get("epsg"),
+            "repository": {"configured": len(repository_urls()),
+                           "searched": bool(ctx.get("repository_scanned")),
+                           "statuses": [r.get("status") for r in rep.get("repositories") or []],
+                           "projects": [p.get("name") for p in rep.get("projects") or []]},
+            "dem_candidates": cands[:12]}
+
+
 def _collars_first(files: list[SourceFile]) -> list[SourceFile]:
     """Collar and survey tables are read before pXRF tables (stable order otherwise): when the
     read stage reaches its time budget, the holes can still be positioned."""
@@ -370,14 +422,16 @@ def _contained(raw: dict, integ: dict, rel_tol: float = 0.01) -> tuple[bool, int
 
 def _read_with_integrated(read: Callable[[list[SourceFile]], DiscoveryResult], to_read: list[SourceFile],
                           files: list[SourceFile], ov: Overrides, connector,
-                          datasets: list[str] | None) -> tuple[DiscoveryResult, dict | None]:
+                          datasets: list[str] | None,
+                          pre: DiscoveryResult | None = None) -> tuple[DiscoveryResult, dict | None]:
     """Stage B reading with integrated pXRF tables (v4.5). An integrated / consolidated table is read
     first (with the collar and survey tables). It replaces the original per-hole files only when it
     is VALIDATED: a sample of those files (one per hole, up to `sample_files`) is read and every one
     of its readings - hole, depth and element values - must be in the integrated table. Then the
     other original files of the holes it covers are listed as COVERED_BY_INTEGRATED, not read. If any
     sampled reading is missing, every file is read (equivalent readings are removed once, repeats are
-    kept). Holes the integrated table does not cover are always read from their own files."""
+    kept). Holes the integrated table does not cover are always read from their own files.
+    `pre`: collar / survey tables already read (v4.7 precheck) - used for the hole IDs, not re-read."""
     tabular = set(config.system()["discovery"].get("tabular_extensions", [])) | {".gsheet"}
     integ = [f for f in to_read if f.extension in tabular and is_integrated(f)]
     if not integ or "raw_files" in (datasets or ()):
@@ -390,7 +444,7 @@ def _read_with_integrated(read: Callable[[list[SourceFile]], DiscoveryResult], t
     rest = [f for f in to_read if f.file_id not in first_ids]
     if d1.not_read:
         return _merge_disc([d1, read(rest)]), info
-    t1 = _normalise_tables(d1, files, ov, None, connector)
+    t1 = _normalise_tables(_merge_disc([pre, d1]) if pre is not None else d1, files, ov, None, connector)
     known = set(t1["collars_all"]["Hole_ID"]) if len(t1["collars_all"]) else set()
     integ_ids = {f.file_id for f in integ}
     ri = t1["readings"]
@@ -519,6 +573,7 @@ class _RunState:
         # stage B / C time split (v4.5): download, workbook open, sheet rows, header detection,
         # classification, normalisation, QA/QC + dedupe, coordinates, serialisation - seconds
         self.read_timer: dict[str, float] = {}
+        self.early: dict[str, Any] | None = None  # v4.7 DEM-first precheck (collar CRS, repository DEMs)
 
 
 def _diagnostic(diag_id: str, category: str, step: _Progress, st: _RunState, exc: BaseException | None,
@@ -608,7 +663,9 @@ def _log_run(result: "ModelResult", d: dict[str, Any]) -> None:
 def process(connector: SourceConnector, req: ProcessRequest, progress: ProgressFn | None = None,
             cancelled: Callable[[], bool] | None = None,
             on_model: Callable[["ModelResult"], None] | None = None, deadline: float | None = None,
-            area: str | None = None, retain: bool = False) -> ModelResult:
+            area: str | None = None, retain: bool = False,
+            on_early: Callable[[dict[str, Any]], None] | None = None,
+            crs_provider: Callable[[], dict[str, Any] | None] | None = None) -> ModelResult:
     """Run the whole live pipeline. Never raises for data or access problems: the outcome is
     in ModelResult.status / error_code / message (messages contain no credentials); a failed
     run carries `diagnostic` and the Discovery & Processing report of what it reached.
@@ -617,10 +674,14 @@ def process(connector: SourceConnector, req: ProcessRequest, progress: ProgressF
     is searched or read - so it can be shown at once; the returned result is the final one.
     `deadline` (time.time() of the job limit) bounds every stage (StageClock); `area` selects the
     exploration area whose terrain is read first (default: the largest collar group); `retain`
-    keeps a packed context in `result.retained` for terrain_update (session memory only)."""
+    keeps a packed context in `result.retained` for terrain_update (session memory only).
+    v4.7 DEM-first: `on_early(info)` receives the collar CRS evidence and the central-repository DEM
+    candidates right after the collar / survey tables are read - before the long pXRF reading - and
+    `crs_provider()` returns a collar CRS the user confirmed meanwhile (applied before the model is
+    normalised, or at the latest before terrain)."""
     return _run("import", connector, progress, cancelled, deadline,
                 lambda step, st, clock, diag_id, t0: _process(connector, req, step, st, on_model, diag_id, t0,
-                                                              clock, area, retain))
+                                                              clock, area, retain, on_early, crs_provider))
 
 
 def terrain_update(connector: SourceConnector, retained: dict[str, Any], area: str | None = None,
@@ -713,7 +774,8 @@ def _publish(ctx: dict[str, Any], built: dict[str, Any], st: "_RunState", on_mod
 def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, st: _RunState,
              on_model: Callable[["ModelResult"], None] | None = None, diag_id: str = "",
              t0: float = 0.0, clock: StageClock | None = None, area: str | None = None,
-             retain: bool = False) -> ModelResult:
+             retain: bool = False, on_early: Callable[[dict[str, Any]], None] | None = None,
+             crs_provider: Callable[[], dict[str, Any] | None] | None = None) -> ModelResult:
     clock = clock or StageClock()
     step("validate_url")
     try:
@@ -773,17 +835,44 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
     def kind_for(sf: SourceFile, sheet: str | None) -> str | None:
         return "collar_planned" if sf.file_id in planned_ids_files else ov.kind_for(sf, sheet)
 
+    # v4.7 DEM-first precheck: the central DEM repository (listing only) and the collar / survey
+    # tables before the long pXRF reading - the collar CRS can then be confirmed while pXRF is read
+    early_ctx: dict[str, Any] = {"root": root, "req": req, "files": files, "file_classes": dict(sel.classes),
+                                 "terrain_files": [f for f in files if is_terrain_file(f)] + list(plan.loose_files)}
+    if repository_urls():
+        clock.start("dem_precheck")
+        try:
+            _scan_dem_repositories(connector, early_ctx, step, clock)
+        except SourceAccessError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the repository is retried at the terrain stage
+            log.warning("dem precheck failed exception=%s", type(exc).__name__)
+            early_ctx.pop("repository_scanned", None)
+
     # B: collar / survey / pXRF tables, one file at a time (bounded, in memory)
     step("read_tables", f"0/{len(to_read)}")
     clock.start("read_tables")
+    done_before = [0]
 
     def on_file(i: int, n: int, sf: SourceFile) -> None:
-        st.item, st.files_read = sf.full_path, i - 1
-        step("read_tables", f"{i}/{n}")
+        st.item, st.files_read = sf.full_path, done_before[0] + i - 1
+        step("read_tables", f"{done_before[0] + i}/{len(to_read)}")
     def read(batch: list[SourceFile]) -> DiscoveryResult:
         return discover(_collars_first(batch), connector.fetch, exclude=ov.is_excluded, column_map=ov.column_map_for,
                         kind_for=kind_for, on_file=on_file, stop=clock.expired, timer=st.read_timer)
-    disc, integrated = _read_with_integrated(read, to_read, files, ov, connector, req.datasets)
+    first = [f for f in to_read if _first_named(f)]
+    disc_first = read(first) if first else DiscoveryResult()
+    done_before[0] = len(first)
+    early = _early_info(disc_first, ov, early_ctx)
+    st.early = early
+    if on_early is not None:
+        try:
+            on_early(early)
+        except Exception:  # noqa: BLE001 - a display callback never breaks processing
+            pass
+    rest = [f for f in to_read if not _first_named(f)]
+    disc_rest, integrated = _read_with_integrated(read, rest, files, ov, connector, req.datasets, pre=disc_first)
+    disc = _merge_disc([disc_first, disc_rest])
     if integrated:
         sel.integrated = integrated
     _report_selection(disc, sel, planned_ids_files)
@@ -792,6 +881,11 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
         incomplete.append("B")
     gc.collect()  # file bytes and raw grids of the read phase are released here
 
+    # a collar CRS the user confirmed during the read stage applies to the whole model
+    confirmed = crs_provider() if crs_provider is not None else None
+    if confirmed and confirmed.get("epsg") and not (req.mapping or {}).get("crs"):
+        req = _with_crs(req, confirmed)
+        ov = Overrides.from_dict(req.mapping)
     step("normalise")
     with timed(st.read_timer, "normalisation"):
         tables = _normalise_tables(disc, files, ov, filt, connector, file_classes=sel.classes)
@@ -806,13 +900,22 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
                                      for f in manifest_files] + [sorted(req.holes or []), ov.raw]),
            "incomplete": incomplete, "plan": plan.report(), "terrain_roots": terrain_roots,
            "terrain_files": [f for f in files if is_terrain_file(f)] + list(plan.loose_files),
-           "terrain_listed": not terrain_roots, "terrain_listing": {}}
+           "terrain_listed": not terrain_roots, "terrain_listing": {}, "crs_provider": crs_provider,
+           "early": early}
+    for k in ("repository", "repository_report", "repository_scanned"):  # the precheck's repository search
+        if k in early_ctx:
+            ctx[k] = early_ctx[k]
+    if early_ctx.get("repository_scanned"):
+        seen = {f.file_id for f in ctx["terrain_files"]}
+        ctx["terrain_files"] += [f for f in early_ctx["terrain_files"] if f.file_id not in seen]
 
     # C: the drillhole + pXRF model, published before any terrain work
     candidates = bool(terrain_roots) or any(is_raster(f) for f in ctx["terrain_files"]) or bool(repository_urls())
     pending = TerrainResult(status="PENDING" if candidates else "NO_TERRAIN",
                             message="Terrain is searched and read after the drillhole model is shown." if candidates
                             else "No raster (DEM, DSM or orthophoto) was found under the folder.")
+    if not candidates:
+        pending.dem_diagnosis = dem_diagnosis(pending, 0, False)
     step("qaqc_xyz")
     built = _finish(tables, pending, ctx)
     step("build_model")
@@ -854,6 +957,14 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
                     diag_id: str, t0: float, area: str | None, retain: bool,
                     previous: TerrainResult | None = None) -> ModelResult:
     incomplete: list[str] = ctx["incomplete"]
+    prov = ctx.get("crs_provider")
+    if prov is not None and not tables["crs"].get("epsg"):  # confirmed while the import was running
+        confirmed = prov()
+        if confirmed and confirmed.get("epsg"):
+            ctx["req"] = _with_crs(ctx["req"], confirmed)
+            ctx["ov"] = Overrides.from_dict(ctx["req"].mapping)
+            tables["crs"] = detect_crs([], ctx["req"].mapping["crs"])
+            ctx["crs_late"] = True
     try:
         if not clock.can_start_terrain():
             incomplete += ["D", "E", "F", "G"]
@@ -907,6 +1018,7 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
                                      f"{names}).")
             if previous is not None:
                 terrain = _merge_terrain(previous, terrain)
+            terrain.dem_diagnosis = dem_diagnosis(terrain, len(repository_urls()), bool(ctx.get("repository_scanned")))
             st.terrain_phases = terrain.phases
             if not ctx.get("terrain_listed") or "terrain_inspect" in terrain.incomplete:
                 incomplete.append("D")
@@ -918,7 +1030,8 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
         # G: DEM samples / derived elevations change collars and audit reasons: recompute; otherwise
         # only the terrain state changes
         step("terrain_model")
-        final = _assemble(ctx, _finish(tables, terrain, ctx) if (terrain.filled or terrain.samples)
+        final = _assemble(ctx, _finish(tables, terrain, ctx) if (terrain.filled or terrain.samples
+                                                                   or ctx.get("crs_late"))
                           else {**built, "terrain": terrain})
     except (ProcessingError, ReadLimit) as exc:  # cancellation / time limit
         if st.delivered is None and result is None:
@@ -958,7 +1071,8 @@ def _scan_dem_repositories(connector, ctx: dict, step: _Progress, clock: StageCl
         ancestors = []
     classes = ctx.get("file_classes") or {}
     tables = [f for f in ctx["files"] if not is_terrain_file(f) and classes.get(f.file_id, "actual") == "actual"]
-    projects = project_names(root.name, ancestors, tables)
+    req = ctx.get("req")
+    projects = project_names(root.name, ancestors, tables, typed=getattr(req, "project_name", None))
     step("terrain_search", "DEM repository")
     scan = scan_repositories(connector, projects, stop=clock.expired,
                              progress=lambda nf, nk: step("terrain_search", f"DEM repository · {nf} folders · {nk}"))
@@ -1097,7 +1211,7 @@ def _retain(connector, tables: dict, ctx: dict, result: ModelResult,
     except Exception as exc:  # a context that cannot be kept only disables the retry
         log.warning("terrain context not kept exception=%s", type(exc).__name__)
         return None
-    keep = {k: v for k, v in ctx.items() if k not in ("filt", "ov", "disc")}
+    keep = {k: v for k, v in ctx.items() if k not in ("filt", "ov", "disc", "crs_provider")}
     keep["disc"] = _light_disc(ctx["disc"])
     keep["terrain"] = terrain
     keep["rkeys"] = dict(getattr(connector, "_rkeys", {}) or {})
@@ -1252,12 +1366,9 @@ def _terrain_retry(connector, retained: dict[str, Any], area: str | None, step: 
     req: ProcessRequest = ctx["req"]
     if crs and crs.get("epsg"):
         # the user confirmed the collar CRS: recorded in this session's request (never in Drive)
-        mapping = dict(req.mapping or {})
-        mapping["crs"] = {"epsg": int(crs["epsg"]), "text": f"EPSG:{int(crs['epsg'])}",
-                          "confirmed_by": crs.get("confirmed_by")}
-        req = dataclasses.replace(req, mapping=mapping)
+        req = _with_crs(req, crs)
         ctx["req"] = req
-        tables["crs"] = detect_crs([], mapping["crs"])
+        tables["crs"] = detect_crs([], req.mapping["crs"])
     if dem:
         ctx["dem_choice"] = dem
     ctx["ov"] = Overrides.from_dict(req.mapping)
@@ -1822,14 +1933,7 @@ def _normalise_tables(disc: DiscoveryResult, files: list[SourceFile], ov: Overri
     # v4.6 evidence for the collar CRS: what the collar and downhole/collar SURVEY tables state - their
     # preamble, column headers ("Easting (UTM 49N)"), file and folder names, and notes / metadata
     # sheets of the same workbooks. Never the DEM's CRS, never a planned or other-dataset file.
-    evidence_files: set[str] = set()
-    for t in disc.by_kind("collar") + disc.by_kind("survey"):
-        crs_texts += t.preamble + [t.source.name, t.sheet or "", t.source.path]
-        crs_texts += [str(c) for c in t.frame.columns if c != "__row__"][:80]
-        evidence_files.add(t.source.file_id)
-    for r in disc.file_reports:
-        if r.get("file_id") in evidence_files:
-            crs_texts += list(r.get("crs_text") or [])
+    crs_texts += _crs_evidence(disc)
     crs = detect_crs(crs_texts, ov.crs)
     if crs["status"] in ("UNKNOWN", "CONFLICTING", "PARTIAL"):
         issues.append(Issue("WARNING", f"CRS_{crs['status']}", "Coordinate reference system not confirmed; "

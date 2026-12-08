@@ -154,7 +154,7 @@ def test_finished_job_result_expires(server):
 
 def test_internal_error_answer_has_diagnostic_and_no_code_location(server, monkeypatch, caplog):
     def defect(*a, **kw):
-        raise ValueError("cell value 98.7")
+        raise ValueError("cell value 98.7654321")
     monkeypatch.setattr(engine, "element_statistics", defect)
     caplog.set_level(logging.INFO)
     b = Browser(server[1])
@@ -165,7 +165,7 @@ def test_internal_error_answer_has_diagnostic_and_no_code_location(server, monke
     assert r["discovery_steps"]["steps"][-1]["key"] == "failed_stage"
     assert "location" not in r["discovery_steps"]["diagnostic"]
     text = "\n".join(rec.getMessage() for rec in caplog.records)
-    assert f"run diag={d['id']}" in text and "engine.py:" in text and "98.7" not in text
+    assert f"run diag={d['id']}" in text and "engine.py:" in text and "98.7654321" not in text
     assert f"process status=FAILED code=INTERNAL_ERROR http=500 diag={d['id']}" in text
 
 

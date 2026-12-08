@@ -32,6 +32,11 @@ stays the single source of truth; this repository holds source code only.
   Tables are read within reported memory limits (a table beyond them is listed, never truncated);
   a failed run shows a *Diagnostic report* (stage, error type, diagnostic ID) and what it reached.
   / Цооног эхэлж харагдана; газрын гадарга дараа нь нэмэгдэнэ.
+- **Google Drive connection test (v4.3).** *Test Google Drive connection* runs six minimal,
+  independent requests for the link and names the one that fails (HTTP status, Google reason,
+  request ID). Folders are listed one per request with explicit fallbacks and a circuit breaker;
+  a Google server error is reported as such, never as an empty folder. / *Google Drive холболт
+  шалгах* товч аль хүсэлт унаж байгааг харуулна.
 - **No hole is dropped silently.** Every discovered hole is listed in the *Data Completeness*
   tab with what was found for it and why it is (not) drawn in absolute 3D.
 - **pXRF ≠ assay.** Results are labelled as field screening, not laboratory assays or resources.

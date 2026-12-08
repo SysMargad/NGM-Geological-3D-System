@@ -30,9 +30,12 @@
   via `on_model` before terrain, terrain failure never removes it; per-table isolation; run
   diagnostics with a diagnostic ID and one structured log line), schema report, mapping
   sanitising, discovery checklist.
-- `connectors/` (Drive read-only, batched `list_tree`, ranged `fetch_range`; `drive_errors.py`
-  classifies every Drive error by HTTP status + Google reason — never treat a 403 as "access
-  denied" by status alone; in-memory fixture) → `discovery/` (files → tables, classification;
+- `connectors/` (Drive read-only; `list_tree` lists ONE folder per request, sequentially, with
+  explicit strategies user → drive → user_minimal → allDrives and a circuit breaker — never
+  OR-combine parents, never default to `corpora=allDrives`, never treat a failed listing as empty;
+  ranged `fetch_range`; `drive_errors.py` classifies every Drive error by HTTP status + Google
+  reason — never treat a 403 as "access denied" by status alone — and describes requests for logs
+  by parameter names only; `drive_check.py` = the dashboard's connection test; in-memory fixture) → `discovery/` (files → tables, classification;
   `scope.py` scan tiers: priority / neutral / other-acquisition) → `parsers/` → `normalization/` (collar,
   survey, pXRF, intervals, areas, CRS, session mapping) → `terrain/` (raster classification,
   read-only rasterio opener over Drive ranges, patches, DEM-derived elevations) → `validation/`

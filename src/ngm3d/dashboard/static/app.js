@@ -270,8 +270,11 @@
       S.tab = "discovery"; renderHoleSummary(); renderBottom();
     }
     const code = d.error_code || "";
-    const diag = d.discovery_steps && (d.discovery_steps.access_issues || []).length
+    let diag = d.discovery_steps && (d.discovery_steps.access_issues || []).length
       ? linkButton(t("access_diag_btn"), () => showHtml(t("access_title"), accessHtml(d.discovery_steps, true))) : null;
+    if (diag && S.session && !S.session.demo) { // a Google Drive outcome: the connection test is one click away
+      const both = document.createElement("span"); both.appendChild(diag); both.appendChild(linkButton(t("drive_test"), driveTest)); diag = both;
+    }
     if (status === 401) {
       setStatus("error", `${d.message || t("sign_in_first")}${kept}`, S.session && S.session.auth_mode === "oauth" ? linkButton(t("sign_in"), signIn) : diag);
     } else if (code === "ACCESS_DENIED" || code === "NOT_FOUND" || code === "SHARED_DRIVE_ACCESS") {
@@ -305,10 +308,70 @@
       ["diag_memory", dg.rss_mb != null ? `${dg.rss_mb} MB (${t("diag_peak")} ${dg.peak_rss_mb ?? "—"} MB)` : "—"],
       ["diag_message", dg.message || "—"],
       ["diag_resolution", tr("dres_" + (dg.category || ""), dg.resolution || "—")]];
+    if (dg.drive_request) rows.push(["diag_drive_request", `${reqText(dg.drive_request)} — ${errText(dg.drive_request)}`]);
+    if ((dg.drive_strategies_tried || []).length) rows.push(["diag_drive_strategies", dg.drive_strategies_tried.map((m) => `${m.mode}: ${m.http_status ?? "—"} ${m.reason || ""}`.trim()).join(" · ")]);
+    if (dg.drive_requests != null) rows.push(["diag_drive_counts", `${dg.drive_requests} / ${dg.drive_backend_errors ?? 0}${dg.drive_circuit_open ? ` · ${t("sc_circuit")}` : ""}`]);
     let html = `<table class="grid diag">${rows.map(([k, v]) => `<tr><th>${esc(t(k))}</th><td>${esc(v)}</td></tr>`).join("")}</table>`;
     html += `<p class="muted small">${esc(t("diag_note"))}</p>`;
     if (dg.terrain) html += `<h4>${esc(t("diag_terrain"))}</h4>${diagHtml(dg.terrain)}`;
     return html;
+  }
+  // ------------------------------------------------------------------ Google Drive connection test
+  // Six independent minimal steps on the server (POST api/drive-test); the page shows which
+  // request fails. Request shapes carry parameter names and sizes only, never IDs or values.
+  function reqText(q) {
+    if (!q || !q.method) return "—";
+    return [q.method, q.strategy ? `${t("dt_strategy")} ${q.strategy}` : "", q.corpus ? `corpora=${q.corpus}` : "",
+      q.page_size ? `pageSize=${q.page_size}` : "", q.q_parents ? `${t("dt_parents")} ${q.q_parents}` : "",
+      q.field_count ? `${t("dt_fields")} ${q.field_count}` : "",
+      q.attempt ? `${t("a_attempt")} ${q.attempt}/${q.max_attempts ?? "—"}` : "", q.ms != null && q.attempt ? `${q.ms} ms` : "",
+      q.fallback ? `→ ${t("a_fallback")} ${q.fallback}` : ""].filter(Boolean).join(" · ");
+  }
+  function errText(e) {
+    if (!e || (e.http_status == null && !e.reason && !e.code)) return "";
+    return `HTTP ${e.http_status ?? "—"}${e.reason ? ` · ${e.reason}` : ""}${e.message ? ` — ${e.message}` : ""}`
+      + (e.request_id ? ` (${t("a_request_id")}: ${e.request_id})` : "");
+  }
+  const DT_CLASS = { OK: "good", WARNING: "warning", FAILED: "critical", SKIPPED: "" };
+  function driveTestHtml(d) {
+    const badge = (s) => `<span class="badge ${DT_CLASS[s] || ""}">${esc(tr("dtr_" + String(s || "").toLowerCase(), s))}</span>`;
+    const c = d.conclusion || {};
+    const cell = (x) => `<td>${x.index ?? ""}</td><td>${x.label}</td><td>${badge(x.status)}</td><td class="small">${esc(reqText(x.request))}</td>
+      <td class="small">${esc(errText(x.error))}</td><td class="n">${x.ms != null ? `${esc(x.ms)} ms` : "—"}</td><td class="small">${esc(x.detail || "")}</td>`;
+    let html = `<p class="${d.ok ? "" : "warn"}"><b>${esc(tr("dtc_" + String(c.code || "").toLowerCase(), c.message || ""))}</b></p>
+      <table class="grid dtest"><tr><th>#</th><th>${esc(t("dt_step"))}</th><th>${esc(t("dt_result"))}</th><th>${esc(t("dt_request"))}</th>
+      <th>${esc(t("dt_http"))}</th><th>${esc(t("dt_time"))}</th><th>${esc(t("dt_detail"))}</th></tr>`;
+    (d.steps || []).forEach((s, i) => {
+      html += `<tr>${cell({ ...s, index: i + 1, label: esc(tr("dts_" + s.key, s.key)) })}</tr>`;
+      for (const v of s.variants || []) {
+        const items = v.items != null ? `${v.items} ${t("dt_items")}${v.more_pages ? " +" : ""}` : v.detail || "";
+        html += `<tr class="variant">${cell({ ...v, label: `↳ ${esc(tr("dtv_" + v.variant, v.variant))}`, detail: items })}</tr>`;
+      }
+    });
+    html += `</table><p class="muted small">${esc(t("diag_id"))}: <b>${esc(d.diagnostic_id || "—")}</b> · ${esc(d.seconds ?? "—")} s. ${esc(t("drive_test_note"))}</p>`;
+    return html;
+  }
+  async function driveTest() {
+    const url = $("fUrl").value.trim();
+    if (!url) { setStatus("error", t("enter_url")); $("fUrl").focus(); return; }
+    if (!canProcess()) { setStatus("error", t("sign_in_first"), S.session && S.session.auth_mode === "oauth" ? linkButton(t("sign_in"), signIn) : null); return; }
+    if (S.testing) return;
+    S.testing = true; $("btnDriveTest").disabled = true;
+    if (!S.busy) setStatus("busy", t("drive_test_running"));
+    let r;
+    try { r = await apiPost("api/drive-test", { source_url: url }); } catch (e) { r = { status: 0, data: {} }; }
+    S.testing = false; $("btnDriveTest").disabled = false;
+    const d = r.data || {};
+    if (r.status === 200 && d.steps) {
+      const c = d.conclusion || {};
+      const show = () => showHtml(t("drive_test_title"), driveTestHtml(d));
+      if (!S.busy) setStatus(c.code === "ALL_OK" ? "ok" : d.ok ? "warn" : "error",
+        `${t("drive_test_done")}: ${tr("dtc_" + String(c.code || "").toLowerCase(), c.message || "")}`, linkButton(t("drive_test_show"), show));
+      show();
+    } else if (r.status === 401) {
+      await loadSession();
+      setStatus("error", d.message || t("sign_in_first"), S.session && S.session.auth_mode === "oauth" ? linkButton(t("sign_in"), signIn) : null);
+    } else if (!S.busy) setStatus("error", d.message || d.error || (r.status ? `${t("failed")} (HTTP ${r.status})` : t("server_unreachable")));
   }
   async function cancelRun() {
     const r = await apiPost("api/cancel", {});
@@ -1013,11 +1076,12 @@
           <td>${esc(tr("op_" + (i.operation || ""), i.operation || "—"))}</td>
           <td><span class="reason">${i.http_status != null ? `HTTP ${esc(i.http_status)}` : "—"}${i.reason ? ` · ${esc(i.reason)}` : ""}</span>
             ${i.google_message ? `<div class="muted small">${esc(i.google_message)}</div>` : ""}
-            ${modes ? `<div class="muted small">${esc(t("a_modes"))}: ${esc(modes)}</div>` : ""}</td>
+            ${modes ? `<div class="muted small">${esc(t("a_modes"))}: ${esc(modes)}</div>` : ""}
+            ${i.request ? `<div class="muted small">${esc(t("a_request"))}: ${esc(reqText(i.request))}${i.request.request_id ? ` · ${esc(t("a_request_id"))}: ${esc(i.request.request_id)}` : ""}</div>` : ""}</td>
           <td>${esc(tr("cat_" + (i.category || "other"), i.category))}<div class="muted small">${esc(i.code || "")}</div></td>
           <td class="n">${esc(i.retries ?? 0)}</td>
           <td>${esc(tr("fs_" + String(i.final_status || "").toLowerCase(), i.final_status))}</td>
-          <td>${esc(tr("res_" + String(i.code || "").toLowerCase(), i.resolution || ""))}</td></tr>`;
+          <td>${esc(tr("res_" + (i.category === "backend" && i.code === "DRIVE_ERROR" ? "drive_backend_error" : String(i.code || "").toLowerCase()), i.resolution || ""))}</td></tr>`;
       }
       html += "</table>";
       if (issues.length > 300) html += `<p class="muted">+${issues.length - 300}</p>`;
@@ -1031,6 +1095,10 @@
         `${t("sc_duplicates")} ${L.duplicates ?? 0}`,
         L.listing_mode ? `${t("sc_mode")} ${L.listing_mode}` : "",
         rq.requests != null ? `${t("sc_requests")} ${rq.requests} · ${t("sc_retries")} ${rq.retries ?? 0} · ${t("sc_rate_limited")} ${rq.rate_limited ?? 0}` : "",
+        rq.backend_errors ? `${t("sc_backend")} ${rq.backend_errors} · ${t("sc_fallback_count")} ${rq.fallbacks ?? 0}` : "",
+        (L.strategies_disabled || []).length ? `${t("sc_disabled")}: ${L.strategies_disabled.join(", ")}` : "",
+        L.circuit_open ? t("sc_circuit") : "", L.folders_not_listed ? `${t("sc_not_listed")} ${L.folders_not_listed}` : "",
+        L.media_skipped ? `${t("sc_media")} ${L.media_skipped}` : "",
         L.incomplete_search ? t("sc_incomplete") : "",
       ].filter(Boolean);
       html += `<p class="muted small">${esc(t("sc_title"))}: ${esc(parts.join(" · "))}</p>`;
@@ -1482,6 +1550,7 @@
     $("btnNew").onclick = loadNew;
     $("btnRefresh").onclick = refresh;
     $("btnClear").onclick = clearSession;
+    $("btnDriveTest").onclick = driveTest;
     $("btnMapping").onclick = () => openMapping(S.schema, S.session && Object.assign({}, S.session.request, { mapping: S.session.mapping }), S.manifest && S.manifest.discovery);
     $("mapApply").onclick = applyMapping;
     $("mapCancel").onclick = () => { $("mapModal").classList.remove("open"); MAP = null; };

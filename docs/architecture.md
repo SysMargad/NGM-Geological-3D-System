@@ -36,7 +36,7 @@ GET /api/model | model_config | qaqc | manifest | schema | report | audit | disc
 
 | Module | Role |
 |---|---|
-| `connectors/` | `GoogleDriveConnector` (read-only; OAuth user token or service account), `InMemoryConnector` (tests/demo); URL parsing; recursive listing, Google Sheets export, ZIP members; `drive_errors.py` (classification of Drive errors by HTTP status **and** Google reason, resolutions) |
+| `connectors/` | `GoogleDriveConnector` (read-only; OAuth user token or service account), `InMemoryConnector` (tests/demo); URL parsing; recursive listing (one folder per request, explicit listing strategies, circuit breaker), Google Sheets export, ZIP members; `drive_errors.py` (classification of Drive errors by HTTP status **and** Google reason, resolutions, log-safe request descriptions); `drive_check.py` (the dashboard's Google Drive connection test) |
 | `discovery/` | Files → tables (XLSX, XLS, CSV, Google Sheets, ZIP); `tables.py` streams one sheet at a time (`iter_grids`: worksheet rows without padded cells, CSV as a text stream, lazy ZIP members, `TableLimits` cell / size / memory budgets reported, never truncated); header detection; per-sheet isolation; table-kind classification (collar, survey, pXRF, assay, geology, geotech); `scope.py` (scan priority tiers) |
 | `parsers/` | Values, units, LOD tokens, sample-ID → hole/depth, instrument adapters (Vanta, Bruker, generic) |
 | `normalization/` | Collars (XY checks), surveys, pXRF readings and values, intervals, areas, CRS, session mapping (`overrides.py`) |
@@ -77,21 +77,35 @@ folder is tier 2, its hole tables are still relevant through the *Drilling* fold
   reasons are reported as they are — a 403 is never assumed to be "access denied".
 - *Retries*: bounded exponential backoff with jitter (`backoff_base_s` · 2^n, capped at
   `backoff_max_s`; half fixed, half random), never shorter than Retry-After (capped at 120 s),
-  `retries` per request, `retry_budget_s` per request and `run_retry_budget_s` per run; requests
-  are paced (`min_request_interval_ms`), slower for the rest of the run after a rate limit.
-- *Listing modes*: shared-drive folders are listed with `corpora=allDrives` first, then the
-  default corpus, then `corpora=drive&driveId=…` (which can require shared-drive membership that a
-  folder-level Viewer does not have); the first mode that works for the root is kept. Every request
+  `retries` (6) per request for rate limits but only `backend_retries` (2) for Google server
+  errors (v4.3), `retry_budget_s` per request and `run_retry_budget_s` per run; requests are paced
+  (`min_request_interval_ms`, 100), slower after a server error or a rate limit.
+- *Listing strategies (v4.3)*: one folder per `files.list` request, sequentially:
+  `'<id>' in parents and trashed = false`, `corpora=user`, `spaces=drive`, `pageSize=100`, the
+  pipeline's field mask only, no `orderBy`, no media clauses (media dropped after listing). After a
+  server error or a permission-type refusal the next strategy is tried explicitly: `user` →
+  `drive` (shared drives; `driveId` from the root's own metadata) → `user_minimal`
+  (`files(id,name,mimeType)`, metadata per data file via `files.get`) → `allDrives` (last). The
+  first strategy that works for the root is kept for the run. A strategy with server errors for
+  `circuit_breaker_failures` folders in a row is switched off; with every strategy off, remaining
+  folders are reported `DRIVE_BACKEND_UNAVAILABLE` without requests (never as empty). Every request
   sets `supportsAllDrives` and `includeItemsFromAllDrives`; every page is read (`pageToken`);
-  `incompleteSearch` is reported.
+  `incompleteSearch` is reported. (v4.0–v4.2 OR-combined up to 40 parents per query and v4.1/v4.2
+  put shared-drive folders on `corpora=allDrives` first, with media clauses in the query.)
+- *Request diagnostics (v4.3)*: every failed request is recorded and logged under the run's
+  diagnostic ID with method, parameter names, corpus, page size, query shape, attempt, duration,
+  Google request ID and the next step (retry / fallback strategy / give up) — never IDs, names,
+  values or tokens. The Discovery report and the diagnostic report show the failed request.
+- *Connection test (v4.3)*: `POST /api/drive-test` runs six independent minimal steps
+  (`connectors/drive_check.py`), including the exact v4.1/v4.2 listing request for comparison, and
+  names the request that fails.
 - *Shortcuts* are resolved after the real tree: the target's own metadata is read (access check,
   real type), a target already listed at its real place or an ancestor (loop) is not read again,
   the shortcut's ID is never listed, broken/inaccessible shortcuts are recorded.
 - *Resource keys* (link `resourcekey`, `resourceKey`, `targetResourceKey`) are sent in the
   `X-Goog-Drive-Resource-Keys` header where Google requires them.
-- *Partial success*: a sibling batch that fails with a permission-type error is re-listed one
-  folder at a time to isolate the folder at fault; a rate-limited batch is retried once after the
-  other folders; a folder, shortcut, file download or raster range that still fails is recorded
+- *Partial success*: a rate-limited folder is retried once after the other folders; a folder
+  (after every listing strategy), shortcut, file download or raster range that still fails is recorded
   with operation, HTTP status, Google reason and message, listing modes tried, retries, final status,
   whether it is in a priority folder ("essential") and a resolution — and skipped. Only the linked
   folder itself or an error that affects every request (`AUTH_EXPIRED`, `NOT_SIGNED_IN`,

@@ -168,9 +168,10 @@ def test_gda_folder_scope_priority_first_admin_never_entered(drive):
     lists = [kw["q"] for k, kw in svc.calls if k == "list"]
     names = {v: svc.meta[v]["name"] for v in svc.meta}
     order = [[names[i] for i in re.findall(r"'([^']+)' in parents", q)] for q in lists]
-    assert order[1] == ["0. Raw_Data", "6. Drone", "9. Drilling"]  # priority folders listed first
-    assert ["Notes"] in order or any("Notes" in o for o in order)
+    assert all(len(o) == 1 for o in order)  # v4.3: one folder per request
     flat = [n for o in order for n in o]
+    assert flat[1:4] == ["0. Raw_Data", "6. Drone", "9. Drilling"]  # priority folders listed first
+    assert "Notes" in flat
     assert "11. Budget" not in flat and "Administration" not in flat
     assert flat.index("3. Geochemistry") > flat.index("9. Drilling")
     assert stats["folders_by_tier"][TIER_PRIORITY] >= 4 and stats["folders_by_tier"][TIER_OTHER] == 1

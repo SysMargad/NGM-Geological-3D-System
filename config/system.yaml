@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 4.2.0
+engine_version: 4.3.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -44,18 +44,34 @@ google_drive:
     - openid
     - email
   credentials_env: GOOGLE_SERVICE_ACCOUNT_JSON
-  page_size: 1000
+  # Listing (v4.3): one folder per files.list request, sequential, corpora=user first, small pages
+  # and a small field mask; fallbacks user -> drive (verified driveId) -> user_minimal -> allDrives.
+  page_size: 100
   max_files: 20000
   max_file_mb: 250
-  # Bounded retries for rate limits (403/429 with a rate-limit reason) and transient errors:
-  # exponential backoff with jitter, Retry-After honoured, at most retry_budget_s of waiting per request.
+  # Bounded retries with exponential backoff and jitter (Retry-After honoured, at most retry_budget_s
+  # of waiting per request): rate limits up to `retries` times; Google server errors (5xx,
+  # internalError/backendError, no response) only `backend_retries` times - then the next listing
+  # strategy is tried instead of repeating the identical request.
   retries: 6
+  backend_retries: 2
   backoff_base_s: 1.0
   backoff_max_s: 32
   retry_budget_s: 120
-  # Request pacing (one request at a time, at least this interval apart; widened after a rate limit).
-  min_request_interval_ms: 40
-  tree_batch_folders: 40
+  run_retry_budget_s: 300
+  # Circuit breaker: a listing strategy whose requests fail with server errors for this many folders
+  # in a row is switched off for the rest of the run; when every strategy is off, the remaining
+  # folders are reported as not listed (never as empty).
+  circuit_breaker_failures: 2
+  # Request pacing (one request at a time, at least this interval apart; widened after a rate limit
+  # or a server error).
+  min_request_interval_ms: 100
+  backend_slowdown_ms: 250
+  # "Test Google Drive connection" (dashboard): bounded, metadata + one small partial read in memory.
+  connection_test:
+    budget_s: 40
+    read_bytes: 65536
+    max_file_mb: 50
   google_sheet_export_mime: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
 
 server:

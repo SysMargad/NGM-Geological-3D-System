@@ -18,6 +18,12 @@
      HTTP төлөв, шалтгаан (reason), үйлдэл, давталтын тоо, шийдвэрлэх аргын хамт харагдана; ажлын
      төлөв «Хэсэгчлэн амжилттай» болно. 403 бүрийг «хандах эрхгүй» гэж үзэхгүй: хурдны хязгаар
      (`userRateLimitExceeded`, `rateLimitExceeded`, 429) бол систем хүлээгээд дахин оролддог.
+   - **Google Drive холболт шалгах** товч: линкийг оруулаад дарна. Систем зургаан жижиг алхмыг
+     тус тусад нь ажиллуулна (токен ба зөвхөн унших эрх, Drive API, фолдерын мэдээлэл, шууд дэд
+     зүйлсийн жагсаалт — хэд хэдэн хүсэлтийн хувилбараар, нэг дэд фолдер, нэг жижиг файлын эхний
+     64 KB) ба аль Google хүсэлт унаж байгааг HTTP төлөв, шалтгаан, Google хүсэлтийн ID-тай
+     харуулна. Юу ч хадгалахгүй. Импорт Google-ийн серверийн алдаа (HTTP 500 `internalError`) өгвөл
+     эхлээд үүнийг ажиллуулж, оношилгооны ID-г илгээнэ үү.
 3. **3D загвар үүсгэх** товчийг дарна. Систем фолдерыг шууд уншиж, санах ойд боловсруулна.
    Явцыг **Илрүүлэлт ба боловсруулалт** таб дээр харна (олдсон файл, тоо, Drive линк).
    Удаан бол **Зогсоох** товчоор зогсооно.
@@ -63,6 +69,7 @@ pXRF нь хээрийн скрининг хэмжилт — лаборатор�
 | Coordinate mode | **Absolute 3D** (E, N, elevation) or **Relative preview** (depth below collar) — never mixed |
 | Show all discovered drillholes | Ignores the filters and shows every hole that can be placed; holes without elevation appear as dashed "Z?" lines in absolute mode |
 | Terrain views | Realistic · Transparent · Drillholes only · Cutaway (N–S or E–W plane) · Top view (orthographic); terrain / orthophoto / hillshade on-off, opacity 0–100 %, resolution, vertical exaggeration 1/2/3/5×, labels, reset camera |
+| **Test Google Drive connection** | Six independent minimal steps for the link (token and read-only scope, Drive API, folder metadata, immediate children as several request variants, one child folder, the first 64 KiB of one small data file) — shows which Google request fails with HTTP status, reason and Google request ID. Nothing is stored. Signed-in users only |
 | Discovery & Processing tab | Each step with real counts, the files used (Drive links), CRS, terrain status, MB read, peak memory; run status (Success / Partial success / Failed); **Google Drive access diagnostics** — every folder, shortcut or file Google did not let the run read, with link, path, operation, HTTP status, Google reason, Google message, listing modes tried, retries, final status and the recommended resolution; scan scope counts (priority / neutral / other folders, folders not entered, files not relevant, identical copies, Drive requests, retries, rate-limited) |
 | Data Completeness tab | Hole counts, the inclusion table (why each hole is or is not drawn), terrain source report with role overrides (*Apply roles and reprocess*) |
 
@@ -96,7 +103,7 @@ Workspace policy) stops the run.
 | Code | HTTP · Google reason | Meaning / action |
 |---|---|---|
 | `ACCESS_DENIED` | 403 `insufficientFilePermissions`, `forbidden` | Google refused this item for the signed-in account — check it opens in Drive with that account; the owner may have restricted a subfolder |
-| `SHARED_DRIVE_ACCESS` | 403 `teamDriveMembershipRequired` … | The request needed shared-drive membership; the app already tried listing modes that work with folder-level Viewer access (`allDrives` → `user` → `drive`) |
+| `SHARED_DRIVE_ACCESS` | 403 `teamDriveMembershipRequired` … | The request needed shared-drive membership; the app already tried every listing strategy (`user` → `drive` → `user_minimal` → `allDrives`) |
 | `RATE_LIMITED` | 403 `userRateLimitExceeded` / `rateLimitExceeded`, 429 | **Not a permission problem.** Retried with exponential backoff + jitter (Retry-After honoured); if still limited, wait 1–2 min and Refresh |
 | `QUOTA_EXCEEDED` | 403 `dailyLimitExceeded`, `quotaExceeded` | Cloud project's daily Drive API quota — retry later / raise the quota |
 | `OAUTH_SCOPE` | 403 `insufficientPermissions` | Read-only Drive permission not granted at sign-in — sign in again and allow it |
@@ -105,7 +112,8 @@ Workspace policy) stops the run.
 | `DOWNLOAD_RESTRICTED`, `DOWNLOAD_QUOTA_EXCEEDED` | 403 `cannotDownloadFile`, `downloadQuotaExceeded` | The owner disabled download for viewers / the file's 24 h download limit — the file is skipped |
 | `SHORTCUT_BROKEN` | — | A shortcut without target, or whose target cannot be opened — recorded, never followed by its own ID |
 | `NOT_FOUND` | 404 | The item does not exist or the account cannot see it (Google answers 404 in both cases) |
-| `DRIVE_ERROR` | 5xx `backendError`, transport errors (retried); any **other** status/reason (not retried) | Reported with the actual status and reason — an unknown 403 is never relabelled "access denied" |
+| `DRIVE_ERROR` | 5xx `internalError` / `backendError`, no response: **Google server error** — retried twice per request, then the next listing strategy; the message says *server error on Google's side, not a permission problem*. Any **other** status/reason (not retried) | Reported with the actual status, reason and the failed request (method, parameter names, corpus, page size, attempt, duration, Google request ID). Run *Test Google Drive connection*. An unknown 403 is never relabelled "access denied" |
+| `DRIVE_BACKEND_UNAVAILABLE` (502) | — (circuit breaker) | Every listing strategy kept failing with server errors, so the remaining folders were **not listed** (reported, never treated as empty) instead of repeating identical failing requests. Retry later / run the connection test |
 
 | Other code | Meaning / action |
 |---|---|
@@ -152,6 +160,53 @@ decompressed one at a time (photos never). Limits (`config/system.yaml` → `dis
 Such files are listed in Discovery (*Tables beyond this server's limits*) and make the run *Partial
 success*. A table normaliser that fails on one table drops only that table (`TABLE_NOT_PROCESSED`).
 
+## Google Drive listing and the connection test (v4.3)
+
+The import lists **one folder per `files.list` request, sequentially**, with the simplest request
+that works: `'<folder>' in parents and trashed = false`, `corpora=user`, `spaces=drive`,
+`supportsAllDrives`, `includeItemsFromAllDrives`, `pageSize=100`, a field mask of only what the
+pipeline needs — no `orderBy`, no media clauses (photos/video/audio are dropped after listing), no
+OR-combined parents. (v4.1/v4.2 combined up to 40 parents per query, put 13 media clauses in the
+query, asked for `capabilities` and `parents`, used `pageSize=1000` and started shared-drive folders
+with `corpora=allDrives`; a server error there was retried 6 times, twice, without changing the
+request.)
+
+| Strategy (order) | Request |
+|---|---|
+| `user` | the request above |
+| `drive` (shared drives only) | `corpora=drive` + the `driveId` read from the folder's own metadata |
+| `user_minimal` | `corpora=user`, `files(id,name,mimeType)`; each data file's metadata then read with `files.get` |
+| `allDrives` (last) | `corpora=allDrives` |
+
+* A strategy is left after a Google server error (2 retries with backoff, `backend_retries`) or a
+  permission-type refusal; a rate limit is retried longer (`retries`: 6) and never changes strategy.
+* The first strategy that works for the linked folder is used for the rest of the run.
+* **Circuit breaker:** a strategy whose requests fail with server errors for
+  `circuit_breaker_failures` (2) folders in a row is switched off for the run; when all are off,
+  remaining folders are reported `DRIVE_BACKEND_UNAVAILABLE` without sending requests.
+* Pacing: one request at a time, ≥ 100 ms apart (250 ms after a server error, more after a rate
+  limit). Run-wide retry waiting is capped (`run_retry_budget_s`).
+* A subfolder that cannot be listed is reported (Partial success) — never treated as empty; only
+  the linked folder itself is fatal.
+
+**Test Google Drive connection** (`POST /api/drive-test`, signed-in users only, ≤ 40 s): steps
+1 token/scope, 2 `about.get(fields=kind)`, 3 `files.get` of the folder, 4 `files.list` of its
+children as variants — *minimal* (`corpora=user`, `spaces=drive`, `pageSize=100`,
+`files(id,name,mimeType)`), *import field mask*, *shared drive* (`corpora=drive` + verified
+`driveId`), *allDrives*, and the **exact v4.1/v4.2 request** for comparison — 5 one child folder,
+6 the first 64 KiB of one small supported data file (in memory, discarded). Each step runs even if an
+earlier one failed. Conclusions:
+
+| Conclusion | Meaning |
+|---|---|
+| `ALL_OK` | Minimal requests work — run the import |
+| `REQUEST_SHAPE` | The minimal request works but the v4.1/v4.2 request fails with a Google server error → that request shape was the likely cause of the failed import |
+| `LIST_BACKEND_ERROR` | Even the minimal listing gets a Google server error → Google side or this folder; retry later, report the request ID to Google Workspace support |
+| `VARIANT_FAILED`, `SUBFOLDER_FAILED`, `READ_FAILED`, `FOLDER_UNREADABLE`, `API_UNREACHABLE`, `TOKEN_INVALID`, `TIME_BUDGET` | The named step failed — HTTP status, reason and request ID are in the table |
+
+Use the drilling folder link first (it worked with the first deployment), then the larger
+acquisition / master folder.
+
 ## Diagnosing a failed run (Render logs)
 
 Every run writes **one** structured log line — no names, links, Drive IDs or values:
@@ -159,16 +214,34 @@ Every run writes **one** structured log line — no names, links, Drive IDs or v
 ```
 run diag=9b73db3d status=FAILED code=INTERNAL_ERROR run_status=FAILED category=internal stage=qaqc_xyz
     last_ok=normalise exception=ValueError seconds=0.5 rss_mb=231.4 peak_mb=298.0 files_listed=14
-    files_read=14 drive_issues={} location=engine.py:... _process <- ...
+    files_read=14 drive_issues={} drive_requests=15 drive_backend_errors=0 drive_strategy=user
+    drive_circuit_open=False drive_failed=- location=engine.py:... _process <- ...
 process status=FAILED code=INTERNAL_ERROR http=500 diag=9b73db3d job=... phase=- seconds=0.6 background=True
 ```
+
+Google Drive requests that fail write one line each under the run's diagnostic ID (request shape
+only — parameter **names**, never folder IDs, names or tokens):
+
+```
+drive request failed diag=0ba9c397 op=list_folder method=files.list strategy=user corpus=user page_size=100
+    params=corpora,fields,includeItemsFromAllDrives,pageSize,q,spaces,supportsAllDrives q_parents=1 q_terms=2
+    fields=16 attempt=3/3 http=500 reason=internalError ms=812 request_id=- next=give_up message=Internal Error
+drive listing fallback diag=0ba9c397 from=user to=user_minimal http=500 reason=internalError
+drive strategy disabled diag=0ba9c397 strategy=user consecutive_server_errors=2
+drive test diag=d6e64965 step=children variant=minimal method=files.list ... status=FAILED http=500 reason=internalError
+drive test diag=d6e64965 result=FAILED failed_step=children conclusion=LIST_BACKEND_ERROR seconds=0.7
+```
+
+`request_id` is Google's request/trace identifier when Google sends one (`-` otherwise).
 
 The user sees the same **diagnostic ID** in the error message and in *Diagnostic report*. To find
 the cause of a production failure:
 
 1. Render Dashboard → service **ngm-3d-dashboard** → **Logs**; search for the diagnostic ID (or
-   `run diag=`, `request failed diag=`, `job failed diag=`, `terrain stage failed`). Copy the
-   whole line — `stage`, `exception`, `location`, `rss_mb` / `peak_mb` are the root-cause evidence.
+   `run diag=`, `request failed diag=`, `job failed diag=`, `terrain stage failed`,
+   `drive request failed`, `drive test diag=`). Copy the whole lines — `stage`, `exception`,
+   `location`, `rss_mb` / `peak_mb`, and for Google Drive `method`, `strategy`, `http`, `reason`,
+   `request_id` are the root-cause evidence.
 2. No `run diag=` line for the attempt and the page says *contact lost* → the process was killed:
    Render → **Events** shows *"Instance failed: out of memory"* (or a deploy/restart), and
    **Metrics → Memory** shows the peak at that time. That is an OOM kill (proxy answers 502), not

@@ -68,10 +68,16 @@ Persistent geological data files created by the system: **0** (enforced by tests
   file names, Drive IDs or values. The browser answer holds the same ID, stage and exception type;
   the exception message and the file being read are shown only to the signed-in user of that
   session; code locations never leave the server log.
+- Google Drive request diagnostics (v4.3): a failed request is logged with the run's diagnostic
+  ID, the API method, listing strategy, corpus, page size, parameter **names** (never values such
+  as folder IDs or queries), query size, attempt, duration, HTTP status, Google reason, Google's
+  request ID and a message with IDs, quoted names, e-mail addresses and links removed. The
+  connection test logs the same shape per step. No access token or credential is ever logged.
 
 **Drive**
 - Read-only scope; the connector uses only `files.get`, `files.list`, `export_media`, `get_media`
-  (tested). Access errors explain that the folder must be shared; the system never asks to make
+  and, in the connection test, `about.get` (tested). The connection test reads metadata and the
+  first 64 KiB of one small file into memory and discards it; nothing is stored. Access errors explain that the folder must be shared; the system never asks to make
   a folder public.
 - Drive access diagnostics (HTTP status, Google reason and message, item name/path/link) are
   returned only to the signed-in user of that session and live in that session's memory; logs
@@ -79,8 +85,8 @@ Persistent geological data files created by the system: **0** (enforced by tests
   `X-Goog-Drive-Resource-Keys` request header to Google; the OAuth token is never part of a
   diagnostic, a message or a log line.
 - The master-project listing reads metadata only; it does not enter budget/finance/contract
-  folders and excludes photos, video and audio in the Drive query, so unrelated content is not
-  downloaded.
+  folders and drops photos, video and audio from the listing (metadata only, since v4.3 after the
+  request rather than in the query), so unrelated content is not downloaded.
 - Rasters (DEM, orthophoto) are read with HTTP `Range` requests (`get_media`) through a
   read-only rasterio opener: no `/vsicurl` URL with a token, no file on disk. A write-mode open
   (e.g. GDAL trying to save a `.aux.xml`) is refused by the opener. Each run has a byte budget,

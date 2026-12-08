@@ -1,5 +1,72 @@
 # Implementation report
 
+## v4.3 — Google Drive API backend errors: connector diagnosis (2026-12-08, engine 4.3.0)
+
+**Production evidence.** Render runtime log, 2026-12-08: `sign-in ok`, then
+`ngm3d.connectors.gdrive: Drive request retry 1/6 (HTTP 500 internalError)` … `6/6`, in repeated
+cycles. So the failure is a **Google Drive API HTTP 500 `internalError`** answered to one of this
+app's Drive requests — not this server's own HTTP 500 (the app maps a Drive failure to 502 and
+quotes Google's status in the message, which is where "HTTP 500" was read). The v4.2 hypotheses
+(NaN trace, memory) are not what this log shows. The failing method and parameters were not
+logged by v4.2, so they are **not yet known**; v4.3 logs them and adds a test that names them.
+
+**Connector changes since the working deployment** (`git diff 8241b87..e6ce8bb -- connectors/`):
+
+| | 8241b87 (worked) | v4.0 f0f351c | v4.1 82689a6 / v4.2 e6ce8bb |
+|---|---|---|---|
+| Folders per `files.list` | 1 | up to 40, OR-combined | up to 40, OR-combined |
+| Corpus, shared-drive folder | `drive` + driveId | `drive` + driveId | **`allDrives` first**, then user, then drive |
+| Query extras | — | — | 2 `contains` + 11 `!=` mimeType clauses |
+| Field mask | id, name, mimeType, size, md5, modifiedTime, version, parents, driveId, shortcutDetails, `capabilities(canDownload)` | same | + resourceKey, targetResourceKey, `canListChildren` |
+| `pageSize` | 1000 | 1000 | 1000 |
+| Server error (5xx) | 5 retries | 5 retries | 6 retries, the same request; batch re-queued once → 14 identical requests; **no change of request** (fallback only for permission errors) |
+
+The likeliest trigger is the v4.1/v4.2 request shape (allDrives corpus, long negated query,
+wide field mask, 1000-item pages, combined parents) — **a hypothesis until the connection test
+runs signed in on Render**; the test replays that exact request next to minimal variants.
+
+**Changes.**
+- *Simple, sequential listing*: one folder per request; `corpora=user`, `spaces=drive`,
+  `pageSize=100`, only needed fields (no capabilities, no parents), no sorting, no media clauses
+  (media filtered after listing).
+- *Explicit strategies*: `user` → `drive` (verified driveId) → `user_minimal`
+  (`files(id,name,mimeType)` + `files.get` per data file) → `allDrives` (last, never default).
+  A Google server error after 2 retries moves to the next strategy; the working strategy is kept
+  for the run.
+- *Bounded retries / throttling / circuit breaker*: server errors 2 retries (rate limits still 6);
+  pacing 100 ms, 250 ms after a server error; a strategy failing with server errors for 2 folders
+  in a row is switched off; with all off, remaining folders are reported
+  `DRIVE_BACKEND_UNAVAILABLE` without requests — never as empty folders. An isolated subfolder
+  failure stays *Partial success*.
+- *Diagnostics*: one log line per failed request — diagnostic ID, operation, API method, strategy,
+  corpus, page size, parameter **names**, query parents/terms, field count, attempt, duration,
+  HTTP status, Google reason, sanitized message, Google request ID, next step; fallback and
+  breaker events. No tokens, IDs, names or values. The failed request is in the Discovery report,
+  the access diagnostics and the diagnostic report (signed-in user only); `run diag=` adds Drive
+  request counts, server errors, strategy, circuit state and the failed request.
+- *Google Drive connection test* (button; `POST /api/drive-test`): token/scope, `about.get`,
+  folder `files.get`, children `files.list` (minimal, import field mask, shared drive, allDrives,
+  exact v4.1/v4.2 request), one child folder, first 64 KiB of one small data file — independent
+  steps, ≤ 2 attempts each, ≤ 40 s, nothing stored, conclusion (`REQUEST_SHAPE`,
+  `LIST_BACKEND_ERROR`, …) and diagnostic ID.
+- Unchanged: pXRF parsing, terrain, renderer, OAuth read-only scope, zero persistence.
+
+**Tests.** 16 new (`tests/test_drive_backend.py`): persistent 500 `internalError` → bounded
+retries and fallback to the minimal listing with nothing lost; a folder failing on every strategy
+reported, not empty; circuit breaker stops identical requests; root failure fatal with request
+details; retry bounds; log lines carry the request shape and no identifiers; engine run and
+`run diag=` line; helpers; connection test (all OK, minimal-listing 500, v4.2-shape-only 500,
+independent steps, time budget); endpoint (demo not available, signed-in OAuth flow, CSRF); MN/EN
+texts. 8 existing tests that asserted the v4.1/v4.2 request shape (allDrives first, OR-combined
+parents, media clauses in the query, batch splitting) now assert the v4.3 shape. Browser check on a
+local server with the real connector over a fake Drive service (synthetic names): connection test
+modal (MN/EN) and the failed-import diagnostics.
+
+**Not verified.** No signed-in Google Drive request was made by this work (real data is
+cloud-only; it needs the user signed in on Render). The production import is **not claimed fixed**
+until the signed-in connection test and a real-data import succeed — drilling folder first, then
+the acquisition folder.
+
 ## v4.2 — Production HTTP 500: diagnosis, progressive processing, bounded memory (2026-12-07, engine 4.2.0)
 
 **Reported failure.** v4.1 on Render answered HTTP 500 when processing the master project folder.

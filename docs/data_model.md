@@ -77,6 +77,14 @@ and `holes_filtered_out`.
 - File report statuses add `PARSED_PARTLY`, `LIMIT_EXCEEDED`, `SKIPPED_TABLE_LIMIT`,
   `SKIPPED_SESSION_BUDGET`, `SKIPPED_MEMORY_BUDGET` with `limit` / `limits[]` messages and
   `sheet_errors[]`.
+- v4.3: an access issue adds `request` (the failed Drive request: `method`, `strategy`, `corpus`,
+  `page_size`, `params` — names only, `q_parents`, `q_terms`, `field_count`, `operation`,
+  `http_status`, `reason`, `category`, `message` (sanitized), `attempt`, `max_attempts`, `ms`,
+  `request_id`, `next`, `fallback`, `diag`) and `circuit_open`; `modes_tried` holds the listing
+  strategies (`user`, `drive`, `user_minimal`, `allDrives`). Listing adds `strategies_disabled`,
+  `circuit_open`, `folders_not_listed`, `media_skipped`, `failed_requests[]` (last 50) and request
+  counters `backend_errors`, `fallbacks`. Summary adds `drive_backend_errors`, `drive_fallbacks`,
+  `drive_strategies_disabled`, `drive_circuit_open`, `folders_not_listed`, `media_skipped`.
 
 ## Diagnostic (`ModelResult.diagnostic`; `diagnostic` in API answers)
 `id` (8 hex characters, also in the server log line), `category` (ok, internal, memory, timeout,
@@ -84,7 +92,17 @@ cancelled, input, drive), `stage`, `last_ok`, `exception_type`, `code`, `item` (
 signed-in user only), `files_listed`, `files_read`, `seconds`, `rss_mb`, `peak_rss_mb`,
 `resolution`, `message` (signed-in user only, never logged), `terrain` (a terrain-stage failure that
 left the drillhole model in place). `location` (application code frames) exists only in the
-server log, never in a browser answer.
+server log, never in a browser answer. v4.3 adds `drive_requests`, `drive_backend_errors`,
+`drive_strategy`, `drive_circuit_open` and, for a Drive failure, `drive_request` (as above) and
+`drive_strategies_tried`.
+
+## Connection test (`POST /api/drive-test`)
+`diagnostic_id`, `ok`, `failed_step`, `seconds`, `conclusion` {`code`, `message`}, `steps[]`:
+`key` (token, about, folder, children, subfolder, read_file), `status` (OK, WARNING, FAILED,
+SKIPPED), `detail` (may name the folder/file — signed-in user only), `ms`, `attempts`, `request`
+(shape as above), `error` {`http_status`, `reason`, `category`, `code`, `message`, `request_id`};
+`children` adds `variants[]` (minimal, standard_fields, shared_drive, all_drives, v42_request) with
+`items`, `folders`, `more_pages`, `incomplete_search`. No Drive IDs, no file content.
 
 ## Terrain (`GET /api/terrain_report`, `GET /api/terrain`)
 - Report (no grids): `status` (`READY`, `PARTIAL`, `FLAT_ONLY`, `NO_TERRAIN`, `NOT_ALIGNED`,

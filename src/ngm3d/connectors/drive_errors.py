@@ -74,6 +74,13 @@ RESOLUTION = {
                        "target with your account.",
     "DRIVE_ERROR": "Google Drive did not complete the request after the retries. Retry later; if it persists, check "
                    "Google Workspace status.",
+    "DRIVE_BACKEND_ERROR": "Google Drive's own servers answered with an error (HTTP 5xx) for every listing strategy "
+                           "the app tried - not a permission problem and not caused by this app's data. Run 'Test "
+                           "Google Drive connection' to see which request fails, retry later, and if it persists "
+                           "report the request ID to Google Workspace support.",
+    "DRIVE_BACKEND_UNAVAILABLE": "Listing was stopped after repeated Google Drive server errors (circuit breaker), so "
+                                 "identical failing requests are not repeated. These folders were NOT listed - they "
+                                 "are not empty. Retry later or run 'Test Google Drive connection'.",
 }
 
 
@@ -177,6 +184,55 @@ def classify(exc: Exception) -> DriveError:
     # any other status/reason (including a 403 with an unknown reason) is reported as it is -
     # never relabelled as "access denied"
     return DriveError(status, reason, message, "other", "DRIVE_ERROR", False, after)
+
+
+# ----------------------------------------------------------------------------- request diagnostics
+# What is recorded about a failed request - for the server log and the signed-in user's report:
+# method, parameter NAMES, corpus, page size, query shape, attempt, duration, Google request ID.
+# Never parameter values (folder IDs, names), tokens or response bodies.
+_ID_LIKE = re.compile(r"[A-Za-z0-9_-]{20,}")
+_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
+_URL = re.compile(r"https?://\S+")
+_REQUEST_ID_HEADERS = ("x-goog-request-id", "x-request-id", "x-guploader-uploadid", "x-goog-trace-id",
+                       "x-cloud-trace-context")
+
+
+def sanitize_message(text: str | None, limit: int = 160) -> str:
+    """A Google error message without IDs, names, e-mail addresses or links (log-safe)."""
+    out = _URL.sub("<url>", str(text or ""))
+    out = _EMAIL.sub("<email>", out)
+    out = _QUOTED.sub("<name>", out)
+    out = _ID_LIKE.sub("<id>", out)
+    return " ".join(scrub_secrets(out).split())[:limit]
+
+
+def request_id(exc: Exception) -> str | None:
+    """Google's request/trace identifier from the error response headers, if Google sent one."""
+    resp = getattr(exc, "resp", None)
+    getter = getattr(resp, "get", None)
+    if not callable(getter):
+        return None
+    for name in _REQUEST_ID_HEADERS:
+        value = getter(name)
+        if value:
+            clean = re.sub(r"[^A-Za-z0-9_.:/=-]", "", str(value))[:100]
+            if clean:
+                return clean
+    return None
+
+
+def describe_request(method: str, kwargs: dict | None = None, strategy: str = "") -> dict[str, Any]:
+    """The shape of a Drive request: parameter names and sizes only, never values."""
+    kw = {k: v for k, v in (kwargs or {}).items() if v is not None}
+    q = str(kw.get("q") or "")
+    fields = str(kw.get("fields") or "")
+    return {"method": method, "strategy": strategy or None,
+            "corpus": kw.get("corpora") or ("user" if method == "files.list" else None),
+            "page_size": kw.get("pageSize"), "params": sorted(kw),
+            "q_parents": q.count(" in parents"),
+            "q_terms": len(re.split(r"\s+(?:and|or)\s+", q)) if q else 0,
+            "field_count": len(re.findall(r"[A-Za-z]+", fields))}
 
 
 def drive_link(item_id: str | None, folder: bool) -> str | None:

@@ -16,6 +16,7 @@ Routes
   GET  /auth/callback         OAuth redirect target   POST /api/process    {source_url, holes?, project_name?, mapping?}
   POST /api/refresh           re-read current link    POST /api/clear      drop the loaded dataset
   POST /api/cancel            stop the running job (nothing is stored)
+  POST /api/drive-test        Google Drive connection test {source_url}: six minimal steps, signed-in user only
   POST /api/logout            sign out (token revoked, session destroyed)
 """
 
@@ -42,7 +43,7 @@ from ..connectors.urls import InvalidSourceURL, parse_drive_url
 from ..engine import (RESOLUTIONS, STAGES, ModelResult, ProcessRequest, code_location, process, public_diagnostic,
                       sanitize_mapping)
 from ..util import scrub_secrets
-from .auth import AuthError, AuthSettings, ConfigError, GoogleOAuth, iap_identity
+from .auth import DRIVE_READONLY, WRITE_SCOPES, AuthError, AuthSettings, ConfigError, GoogleOAuth, iap_identity
 from .sessions import Session, SessionLimitError, SessionStore
 
 log = logging.getLogger(__name__)
@@ -66,6 +67,7 @@ ERROR_HTTP = {"INVALID_URL": 400, "NOT_A_FOLDER": 400, "NOT_SIGNED_IN": 401, "AU
               "ACCESS_DENIED": 403, "NOT_FOUND": 403, "NO_CREDENTIALS": 503, "BAD_CREDENTIALS": 503,
               "SCOPE_NOT_READONLY": 503, "EMPTY_SOURCE": 422, "NEEDS_MAPPING": 422, "NO_MODEL": 422,
               "NO_HOLES_MATCH_FILTER": 422, "TOO_MANY_FILES": 422, "FILE_TOO_LARGE": 422, "DRIVE_ERROR": 502,
+              "DRIVE_BACKEND_UNAVAILABLE": 502,
               "DRIVE_API_DISABLED": 503, "CANCELLED": 409, "INTERNAL_ERROR": 500,
               # Google Drive outcomes by actual reason (connectors/drive_errors.py) - a rate limit is 429,
               # never 403; a permission or membership refusal is 403; a missing OAuth scope is 401
@@ -140,9 +142,13 @@ class App:
 
     def __init__(self, cfg: ServerConfig, connector_factory: ConnectorFactory, *, cloud_env: str | None = None,
                  oauth: GoogleOAuth | None = None, iap_verifier=None, demo_sources: list[dict] | None = None,
-                 store: SessionStore | None = None):
+                 store: SessionStore | None = None, probe_factory: ConnectorFactory | None = None):
         self.cfg = cfg
         self.connector_factory = connector_factory
+        # the connection test gets its own connector (a shared service-account connector may be busy)
+        self.probe_factory = probe_factory or connector_factory
+        self.testing: set[str] = set()  # sessions running a connection test (one at a time each)
+        self.testing_lock = threading.Lock()
         self.cloud_env = cloud_env
         self.oauth = oauth
         self.iap_verifier = iap_verifier
@@ -173,6 +179,28 @@ class App:
                 raise AuthError("AUTH_EXPIRED", "Google sign-in has expired. Sign in again; the loaded model "
                                                 "stays visible until then.", 401)
         return self.connector_factory(s)
+
+    def token_step(self, s: Session) -> dict[str, Any]:
+        """Step 1 of the connection test: the sign-in's token and scopes, as Google granted them at
+        sign-in (no token value is shown, logged or sent anywhere)."""
+        short = lambda scopes: sorted(x.rsplit("/", 1)[-1] for x in scopes)  # noqa: E731
+        if self.mode == "oauth":
+            auth = s.auth or {}
+            scopes = set(auth.get("scope") or [])
+            left = float(auth.get("expires_at", 0)) - time.time()
+            problems = ([] if DRIVE_READONLY in scopes else ["drive.readonly was not granted"]) + (
+                ["a write scope was granted"] if scopes & WRITE_SCOPES else []) + (
+                ["the token has expired"] if left <= 60 else [])
+            return {"key": "token", "status": "FAILED" if problems else "OK", "scopes": short(scopes),
+                    "expires_in_s": max(0, int(left)),
+                    "detail": f"Google OAuth access token; scopes {', '.join(short(scopes)) or '-'}; expires in "
+                              f"{max(0, int(left // 60))} min" + (f" - {'; '.join(problems)}" if problems else "")}
+        if self.mode == "service_account":
+            scopes = config.system()["google_drive"]["scopes"]
+            ok = scopes == [DRIVE_READONLY]
+            return {"key": "token", "status": "OK" if ok else "FAILED", "scopes": short(scopes),
+                    "detail": f"service account; scopes {', '.join(short(scopes))}"}
+        return {"key": "token", "status": "SKIPPED", "scopes": [], "detail": "demo mode - no Google sign-in"}
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -478,6 +506,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(409, {"ok": False, "error_code": "NOTHING_LOADED",
                                             "message": "No dataset is loaded; generate a model first."})
                 return self._run_job(s, dict(s.request), refresh=True, background=body.get("async") is True)
+            if path == "/api/drive-test":
+                return self._drive_test(body, s)
             if path == "/api/cancel":
                 running = s.busy.locked()
                 s.cancel_requested = running
@@ -518,6 +548,36 @@ class Handler(BaseHTTPRequestHandler):
         return {"source_url": url, "holes": parse_holes(body.get("holes")),
                 "project_name": _clean(body.get("project_name"), 120) or None,
                 "mapping": sanitize_mapping(mapping, s.user or "") if mapping else None}
+
+    def _drive_test(self, body: dict, s: Session) -> None:
+        """Google Drive connection test for the signed-in user (connectors/drive_check.py). Bounded,
+        metadata plus one small partial read in memory; nothing is stored."""
+        from ..connectors.drive_check import connection_test
+        from ..connectors.gdrive import GoogleDriveConnector
+
+        app = self.app
+        url = _clean(body.get("source_url"), 2000)
+        try:
+            parse_drive_url(url)
+        except InvalidSourceURL as exc:
+            return self._json(400, {"ok": False, "error_code": "INVALID_INPUT", "message": str(exc)})
+        app.connector_for(s)  # signed in and not expired (raises AuthError -> 401)
+        con = app.probe_factory(s)
+        if not isinstance(con, GoogleDriveConnector):
+            return self._json(400, {"ok": False, "error_code": "NOT_AVAILABLE",
+                                    "message": "The Google Drive connection test needs a Google Drive source "
+                                               "(Google sign-in); it is not available in demo mode."})
+        with app.testing_lock:
+            if s.sid in app.testing:
+                return self._json(409, {"ok": False, "error_code": "BUSY",
+                                        "message": "A connection test is already running in this session."})
+            app.testing.add(s.sid)
+        try:
+            report = connection_test(con, url, token=app.token_step(s), diag_id=secrets.token_hex(4))
+        finally:
+            with app.testing_lock:
+                app.testing.discard(s.sid)
+        return self._json(200, {"ok": True, **report})
 
     def _run_job(self, s: Session, req: dict[str, Any], refresh: bool, background: bool = False) -> None:
         app = self.app
@@ -715,6 +775,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str
     mode = cfg.auth.mode
     cloud = None
     sources: list[dict] = []
+    probe_factory = None
     if mode in ("oauth", "service_account"):
         cloud = require_cloud("serve real Google Drive project data", env)
     if connector_factory is None:
@@ -729,6 +790,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str
 
             shared_sa = GoogleDriveConnector.from_env(env=env)
             connector_factory = lambda s: shared_sa  # noqa: E731
+            probe_factory = lambda s: GoogleDriveConnector.from_env(env=env)  # noqa: E731
         else:
             from ..connectors.gdrive import GoogleDriveConnector
 
@@ -743,7 +805,7 @@ def make_server(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str
             sources = []
     oauth = GoogleOAuth(cfg.auth, http=oauth_http) if mode == "oauth" else None
     app = App(cfg, connector_factory, cloud_env=cloud, oauth=oauth, iap_verifier=iap_verifier,
-              demo_sources=sources, store=store)
+              demo_sources=sources, store=store, probe_factory=probe_factory)
     srv = DashboardServer((host, port), app)
     app.store.start_sweeper()
     return srv

@@ -153,13 +153,14 @@ def test_recursive_listing_with_pagination_and_shortcuts():
 
 
 def test_shared_drive_corpora():
-    """A folder in a shared drive is listed with corpora=allDrives first: that works for a
-    folder-level Viewer who is not a member of the shared drive (corpora=drive may not)."""
+    """v4.3: a folder in a shared drive is listed with the simple request first - corpora=user
+    (everything the account can open, from every drive), spaces=drive - never allDrives by
+    default (v4.1/v4.2 started with allDrives)."""
     svc = FakeService(shared_drive="0SharedDrive")
     con = connector(svc)
     con.list_files(con.resolve(URL))
     lists = [kw for k, kw in svc.calls if k == "list"]
-    assert lists and all(kw["corpora"] == "allDrives" and "driveId" not in kw for kw in lists)
+    assert lists and all(kw["corpora"] == "user" and kw["spaces"] == "drive" and "driveId" not in kw for kw in lists)
     assert all(kw["includeItemsFromAllDrives"] and kw["supportsAllDrives"] for kw in lists)
     assert con.mode_fallbacks == []
 
@@ -293,10 +294,13 @@ class TreeService(FakeService):
         return out
 
 
-def test_tree_listing_batches_folders_skips_admin_and_resolves_shortcuts():
+def test_tree_listing_one_folder_per_request_skips_admin_and_resolves_shortcuts():
+    import re
+
     from ngm3d.terrain.classify import descend_folder, keep_file
 
     svc = TreeService()
+    svc.tree["A"].append({"id": "ph", "name": "IMG_0001.JPG", "mimeType": "image/jpeg", "size": "9"})
     con = connector(svc)
     stats, seen = {}, []
     files = con.list_tree(con.resolve(URL), keep_file, descend_folder, stats, lambda folders, kept: seen.append(kept))
@@ -304,10 +308,13 @@ def test_tree_listing_batches_folders_skips_admin_and_resolves_shortcuts():
     assert names == ["1. Exploration/XYDH2611/pxrf.csv", "1. Exploration/collar.csv", "2. Drilling/survey.csv",
                      "dem.tif"]  # file shortcut resolved once, folder shortcut loop and duplicate not re-listed
     lists = [kw for kind, kw in svc.calls if kind == "list"]
-    assert any("('A' in parents or 'D' in parents)" in kw["q"] for kw in lists)  # siblings share one query
+    # v4.3: one folder per request (no OR-combined parents), no media clauses, no sorting
+    assert all(len(re.findall(r"' in parents", kw["q"])) == 1 for kw in lists)
+    assert all("mimeType" not in kw["q"] and "orderBy" not in kw for kw in lists)
+    assert all(kw["pageSize"] == 100 and kw["corpora"] == "user" for kw in lists)
     assert any(kw.get("pageToken") for kw in lists)  # paginated
-    assert all("not mimeType contains 'video/'" in kw["q"] and "image/jpeg" in kw["q"] for kw in lists)
     assert not any("'B' in parents" in kw["q"] for kw in lists)  # budget folder never entered
+    assert stats["media_skipped"] == 1 and "1. Exploration/IMG_0001.JPG" not in stats["paths"]  # photo dropped here
     assert stats["skipped_folders"] == 1 and stats["shortcuts"] == 4 and stats["kept"] == 4
     assert "notes.pdf" in stats["paths"] and "1. Exploration/XYDH2611" in stats["paths"] and seen[-1] == 4
     gets = [kw["fileId"] for kind, kw in svc.calls if kind == "get"]
@@ -418,22 +425,24 @@ def test_viewer_listing_in_my_drive_uses_default_corpus():
     con = connector(svc)
     con.list_files(con.resolve(URL))
     lists = [kw for k, kw in svc.calls if k == "list"]
-    assert lists and all("corpora" not in kw and "driveId" not in kw and kw["supportsAllDrives"] for kw in lists)
+    assert lists and all(kw["corpora"] == "user" and "driveId" not in kw and kw["supportsAllDrives"] for kw in lists)
 
 
 def test_shared_drive_mode_fallback_when_a_mode_is_refused():
-    refuse = lambda k, kw: k == "list" and kw.get("corpora") == "allDrives"  # noqa: E731
+    refuse = lambda k, kw: k == "list" and kw.get("corpora") == "user"  # noqa: E731
     svc = FakeService(shared_drive="0SharedDrive", rules=[(refuse, lambda: gerr(404, "notFound"), 99)])
     con = connector(svc)
     files = con.list_files(con.resolve(URL))
     assert {f.full_path for f in files} >= {"collar.xlsx", "DH01/pXRF"}
     fb = con.mode_fallbacks[0]
-    assert fb["used"] == "user" and fb["tried"][0]["mode"] == "allDrives" and fb["tried"][0]["http_status"] == 404
+    assert fb["used"] == "drive" and fb["tried"][0]["mode"] == "user" and fb["tried"][0]["http_status"] == 404
     modes = [kw.get("corpora") for k, kw in svc.calls if k == "list"]
-    assert modes.count("allDrives") == 1  # the working mode is kept for the rest of the run
+    assert modes.count("user") == 1  # the working strategy is kept for the rest of the run
+    assert all(kw["driveId"] == "0SharedDrive" for k, kw in svc.calls if k == "list" and kw["corpora"] == "drive")
 
 
-def test_shared_drive_corpora_drive_is_the_last_resort():
+def test_shared_drive_strategy_order():
+    """user -> drive (verified driveId) -> user_minimal -> allDrives (last)."""
     member_only = lambda k, kw: k == "list" and kw.get("corpora") != "drive"  # noqa: E731
     svc = FakeService(shared_drive="0SharedDrive",
                       rules=[(member_only, lambda: gerr(403, "insufficientFilePermissions"), 99)])
@@ -448,7 +457,7 @@ def test_shared_drive_corpora_drive_is_the_last_resort():
     with pytest.raises(SourceAccessError) as e:
         con.list_files(con.resolve(URL))
     assert e.value.code == "SHARED_DRIVE_ACCESS"
-    assert [m["mode"] for m in e.value.detail["modes_tried"]] == ["allDrives", "user", "drive"]
+    assert [m["mode"] for m in e.value.detail["modes_tried"]] == ["user", "drive", "user_minimal", "allDrives"]
 
 
 def test_resource_keys_are_sent_for_link_and_shortcut_targets():
@@ -478,13 +487,13 @@ def test_inaccessible_subfolder_is_recorded_and_the_rest_is_read():
     svc = TreeService(rules=[(lists_for("A"), lambda: gerr(403, "insufficientFilePermissions", "no access"), 99)])
     con = connector(svc)
     names, stats = tree(con, svc)
-    assert names == ["2. Drilling/survey.csv", "dem.tif"]  # the sibling batch was split, D still read
+    assert names == ["2. Drilling/survey.csv", "dem.tif"]  # the sibling folder D is still read
     folder = next(i for i in stats["access_issues"] if i["kind"] == "folder")
     assert folder["path"] == "1. Exploration" and folder["http_status"] == 403
     assert folder["reason"] == "insufficientFilePermissions" and folder["operation"] == "list_folder"
     assert folder["code"] == "ACCESS_DENIED" and folder["final_status"] == "SKIPPED" and folder["google_message"]
     assert "link" in folder and folder["essential"] is False  # (fake IDs are too short to form a link)
-    assert [m["mode"] for m in folder["modes_tried"]] == ["user", "allDrives"]
+    assert [m["mode"] for m in folder["modes_tried"]] == ["user", "user_minimal", "allDrives"]
     # the file shortcut into the unreadable folder is reported, not silently dropped
     sc = next(i for i in stats["access_issues"] if i["kind"] == "shortcut")
     assert sc["category"] == "shortcut" and sc["operation"] == "resolve_shortcut"
@@ -521,8 +530,9 @@ def test_persistent_rate_limit_is_reported_as_rate_limit_not_permission():
     con.run_retry_budget = 1e9
     names, stats = tree(con, svc)
     issues = [i for i in stats["access_issues"] if i["kind"] == "folder"]
-    # the batch is retried once after the other folders, then each of its folders is reported
-    assert {i["path"] for i in issues} == {"1. Exploration", "2. Drilling"} and "dem.tif" in names
+    # the folder is retried once after the other folders, then reported; its sibling is read
+    assert {i["path"] for i in issues} == {"2. Drilling"} and "dem.tif" in names
+    assert "1. Exploration/collar.csv" in names
     assert all(i["code"] == "RATE_LIMITED" and i["category"] == "rate_limit" for i in issues)
     assert not any(i["code"] == "ACCESS_DENIED" for i in stats["access_issues"])
 

@@ -276,15 +276,25 @@ class _RunState:
 def _diagnostic(diag_id: str, category: str, step: _Progress, st: _RunState, exc: BaseException | None,
                 t0: float, resolution: str | None = None) -> dict[str, Any]:
     rss, peak = memory_mb()
+    health = st.listing
     d: dict[str, Any] = {
         "id": diag_id, "category": category, "stage": step.stage or step.failed_stage, "last_ok": step.last_ok,
         "exception_type": type(exc).__name__ if exc is not None else None, "code": getattr(exc, "code", None),
         "location": code_location(exc) if exc is not None and category in ("internal", "memory") else [],
         "item": st.item, "files_listed": len(st.files), "files_read": st.files_read,
         "seconds": round(time.perf_counter() - t0, 1), "rss_mb": rss, "peak_rss_mb": peak,
-        "resolution": RESOLUTIONS.get(category, "") if resolution is None else resolution}
+        "resolution": RESOLUTIONS.get(category, "") if resolution is None else resolution,
+        "drive_requests": (health.get("requests") or {}).get("requests"),
+        "drive_backend_errors": (health.get("requests") or {}).get("backend_errors"),
+        "drive_strategy": health.get("listing_mode"), "drive_circuit_open": health.get("circuit_open")}
     if exc is not None:  # shown to the signed-in user only (it may quote a cell value); never logged
         d["message"] = scrub_secrets(str(getattr(exc, "message", None) or exc))[:300]
+    detail = getattr(exc, "detail", None)
+    if isinstance(detail, dict):  # Google Drive: the failed request (method, parameter names, status...) and strategies
+        if isinstance(detail.get("request"), dict):
+            d["drive_request"] = dict(detail["request"])
+        if detail.get("modes_tried"):
+            d["drive_strategies_tried"] = list(detail["modes_tried"])
     return d
 
 
@@ -331,13 +341,17 @@ def _log_run(result: "ModelResult", d: dict[str, Any]) -> None:
     """One structured line per run - run ID, codes, counts, timing, memory, code location; no
     names, links, Drive IDs, values or messages."""
     s = result.summary or {}
+    rq = d.get("drive_request") or {}
     line = ("run diag=%s status=%s code=%s run_status=%s category=%s stage=%s last_ok=%s exception=%s "
-            "seconds=%s rss_mb=%s peak_mb=%s files_listed=%s files_read=%s drive_issues=%s location=%s")
+            "seconds=%s rss_mb=%s peak_mb=%s files_listed=%s files_read=%s drive_issues=%s drive_requests=%s "
+            "drive_backend_errors=%s drive_strategy=%s drive_circuit_open=%s drive_failed=%s location=%s")
     args = (d.get("id"), result.status, result.error_code, s.get("run_status") or ("FAILED" if not result.ok else None),
             d.get("category"), d.get("stage"), d.get("last_ok"), d.get("exception_type"), d.get("seconds"),
             d.get("rss_mb"), d.get("peak_rss_mb"), d.get("files_listed"), d.get("files_read"),
-            s.get("access_issues_by_category") or d.get("drive_category") or {},
-            " <- ".join(reversed(d.get("location") or [])) or "-")
+            s.get("access_issues_by_category") or d.get("drive_category") or {}, d.get("drive_requests"),
+            d.get("drive_backend_errors"), d.get("drive_strategy"), d.get("drive_circuit_open"),
+            f"{rq.get('method')}/{rq.get('strategy') or '-'}/http{rq.get('http_status')}/{rq.get('reason') or '-'}"
+            if rq else "-", " <- ".join(reversed(d.get("location") or [])) or "-")
     (log.error if d.get("category") in ("internal", "memory") else log.info)(line, *args)
 
 
@@ -355,11 +369,16 @@ def process(connector: SourceConnector, req: ProcessRequest, progress: ProgressF
     step = _Progress(progress, timings, cancelled)
     st = _RunState()
     diag_id = secrets.token_hex(4)
+    if hasattr(connector, "diag_id"):  # Drive request log lines carry the run's diagnostic ID
+        connector.diag_id = diag_id
     t0 = time.perf_counter()
     try:
         result = _process(connector, req, step, st, on_model, diag_id, t0)
         result.diagnostic = {**_diagnostic(diag_id, "ok", step, st, None, t0, ""), **result.diagnostic}
     except SourceAccessError as exc:
+        health = getattr(connector, "listing_health", None)
+        if callable(health):  # request counters and strategy health up to the failure
+            st.listing.update(health(st.root))
         result = ModelResult("FAILED", scrub_secrets(exc.message), exc.code)
         issue = {**(exc.detail or {}), "code": exc.code, "message": scrub_secrets(exc.message)}
         issue.setdefault("resolution", RESOLUTION.get(exc.code, ""))
@@ -702,7 +721,7 @@ def _access_issues(listing: dict, disc: DiscoveryResult, terrain: TerrainResult,
             out.append(d)
     keys = ("kind", "id", "name", "path", "link", "operation", "http_status", "reason", "category", "code",
             "google_message", "retries", "final_status", "essential", "resolution", "message", "modes_tried",
-            "shortcut_id")
+            "shortcut_id", "request", "circuit_open")
     return [{k: scrub_secrets(v) if isinstance(v, str) else v for k, v in i.items() if k in keys} for i in out]
 
 
@@ -715,7 +734,11 @@ def _access_summary(listing: dict, access: list[dict]) -> dict[str, Any]:
             "access_issues_by_category": by_cat, "listing_mode": listing.get("listing_mode"),
             "folders_by_tier": listing.get("folders_by_tier"), "files_not_relevant": listing.get("not_relevant", 0),
             "duplicate_files_skipped": listing.get("duplicates", 0), "drive_requests": req.get("requests"),
-            "drive_retries": req.get("retries"), "drive_rate_limited": req.get("rate_limited")}
+            "drive_retries": req.get("retries"), "drive_rate_limited": req.get("rate_limited"),
+            "drive_backend_errors": req.get("backend_errors"), "drive_fallbacks": req.get("fallbacks"),
+            "drive_strategies_disabled": listing.get("strategies_disabled") or [],
+            "drive_circuit_open": bool(listing.get("circuit_open")),
+            "folders_not_listed": listing.get("folders_not_listed", 0), "media_skipped": listing.get("media_skipped", 0)}
 
 
 def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict, summary: dict,

@@ -8,9 +8,20 @@ Authentication, either:
 A Drive link by itself grants nothing: access is always checked by Google. The connector has
 no code path that writes to Drive. File content is downloaded into memory only.
 
+Listing (v4.3): one folder per files.list request, read sequentially, with the simplest request
+that works - `'<folder>' in parents and trashed = false`, corpora=user, spaces=drive, a small
+page and a small field mask; photos/video/audio are filtered here, not in the query. When a
+strategy fails (Google server error after bounded retries, or a permission-type refusal) the
+next one is tried explicitly: user -> drive (verified driveId, shared drives only) ->
+user_minimal (id,name,mimeType; metadata per data file afterwards) -> allDrives (last). A
+strategy that keeps failing with server errors is switched off for the rest of the run (circuit
+breaker), so an identical failing request is not repeated folder after folder. A folder that
+cannot be listed is reported - never treated as empty.
+
 Errors are classified by HTTP status AND Google reason (connectors/drive_errors.py): a rate
-limit is retried with backoff and never reported as a permission problem; a folder that stays
-inaccessible is recorded with its exact error and the rest of the project is still read.
+limit is retried with backoff and never reported as a permission problem. Every failed request
+is recorded (method, parameter names, corpus, page size, query shape, attempt, duration, Google
+request ID, fallback) under the run's diagnostic ID; logs never contain IDs, names or tokens.
 """
 
 from __future__ import annotations
@@ -22,13 +33,15 @@ import os
 import random
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from .. import config
 from ..models import (GOOGLE_FOLDER_MIME, GOOGLE_SHEET_MIME, GOOGLE_SHORTCUT_MIME, SourceFile,
                       SourceRoot)
 from .base import SourceAccessError, SourceConnector
-from .drive_errors import FATAL_CODES, RESOLUTION, DriveError, classify, drive_link
+from .drive_errors import (FATAL_CODES, RESOLUTION, DriveError, classify, describe_request, drive_link,
+                           request_id, sanitize_message)
 from .drive_errors import http_status as _http_status  # noqa: F401  (kept for callers)
 from .urls import InvalidSourceURL, parse_drive_url
 
@@ -36,22 +49,45 @@ log = logging.getLogger(__name__)
 
 READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 RESOURCE_KEY_HEADER = "X-Goog-Drive-Resource-Keys"
-_FILE_FIELDS = ("id,name,mimeType,size,md5Checksum,modifiedTime,version,parents,driveId,resourceKey,"
-                "shortcutDetails(targetId,targetMimeType,targetResourceKey),capabilities(canDownload,canListChildren)")
+# files.get - one item (the root's driveId tells whether it lives in a shared drive)
+_FILE_FIELDS = ("id,name,mimeType,size,md5Checksum,modifiedTime,version,driveId,resourceKey,"
+                "shortcutDetails(targetId,targetMimeType,targetResourceKey)")
+# files.list - what the pipeline needs per child: no parents (one folder per request), no capabilities
+_LIST_FIELDS = ("id,name,mimeType,size,md5Checksum,modifiedTime,version,resourceKey,"
+                "shortcutDetails(targetId,targetMimeType,targetResourceKey)")
+_MINIMAL_FIELDS = "id,name,mimeType"
 
-# Photos, scans and media are never data for the model: excluded by the listing query itself.
-_MEDIA_MIMES = ("image/jpeg", "image/png", "image/heic", "image/heif", "image/gif", "image/bmp", "image/webp",
-                "image/x-adobe-dng", "image/x-canon-cr2", "image/x-nikon-nef", "image/x-sony-arw")
-_MEDIA_Q = (" and not mimeType contains 'video/' and not mimeType contains 'audio/' and "
-            + " and ".join(f"mimeType != '{m}'" for m in _MEDIA_MIMES))
+# Photos, scans and media are never data for the model: dropped after listing (metadata only).
+_MEDIA_MIMES = frozenset({"image/jpeg", "image/png", "image/heic", "image/heif", "image/gif", "image/bmp",
+                          "image/webp", "image/x-adobe-dng", "image/x-canon-cr2", "image/x-nikon-nef",
+                          "image/x-sony-arw"})
 
-# How children of a folder are listed. A folder in a shared drive can be opened by a Viewer who
-# is NOT a member of that shared drive (folder-level sharing); `corpora=drive&driveId=...` can
-# be refused for such a user, so it is tried last. A mode that fails with a permission-type
-# error is followed by the next one; the error of every mode tried is kept for the report.
-_MODES_SHARED = ("allDrives", "user", "drive")
-_MODES_MY_DRIVE = ("user", "allDrives")
-_FALLBACK_CATEGORIES = {"permission", "shared_drive", "not_found"}
+
+def is_media(mime: str | None) -> bool:
+    m = mime or ""
+    return m.startswith(("video/", "audio/")) or m in _MEDIA_MIMES
+
+
+@dataclass(frozen=True)
+class Strategy:
+    """One way of listing a folder's children."""
+    name: str
+    corpus: str  # files.list corpora
+    fields: str  # per-item field mask
+    enrich: bool = False  # minimal listing: each data file's metadata is read afterwards (files.get)
+
+
+STRATEGIES = {s.name: s for s in (
+    Strategy("user", "user", _LIST_FIELDS),
+    Strategy("drive", "drive", _LIST_FIELDS),
+    Strategy("user_minimal", "user", _MINIMAL_FIELDS, enrich=True),
+    Strategy("allDrives", "allDrives", _LIST_FIELDS),
+)}
+# corpora=drive needs the shared drive's ID, verified from the root's own metadata (files.get)
+ORDER_SHARED = ("user", "drive", "user_minimal", "allDrives")
+ORDER_MY_DRIVE = ("user", "user_minimal", "allDrives")
+# error categories after which the next strategy is tried (a rate limit is not one: same quota)
+_FALLBACK_CATEGORIES = {"permission", "shared_drive", "not_found", "backend", "other"}
 
 
 class GoogleDriveConnector(SourceConnector):
@@ -70,28 +106,39 @@ class GoogleDriveConnector(SourceConnector):
             self.identity = service_account_email or "the configured service account"
             self.share_hint = (f"Share the folder with {self.identity} as Viewer (read-only is enough). "
                                "Do not make confidential folders public.")
+        # rate limits are retried longer than server errors: a 5xx that repeats is not waited out
         self.retries = int(retries if retries is not None else cfg.get("retries", 6))
-        self.page_size = int(cfg.get("page_size", 1000))
+        self.backend_retries = int(cfg.get("backend_retries", 2))
+        self.page_size = int(cfg.get("page_size", 100))
         self.max_files = int(cfg.get("max_files", 20000))
         self.max_bytes = int(float(cfg.get("max_file_mb", 250)) * 1024 * 1024)
         self.export_mime = cfg.get("google_sheet_export_mime")
-        self.tree_batch = int(cfg.get("tree_batch_folders", 40))
         self.max_tree_items = int(cfg.get("max_tree_items", 100000))
         self.backoff_base = float(cfg.get("backoff_base_s", 1.0))
         self.backoff_max = float(cfg.get("backoff_max_s", 32))
         self.retry_budget = float(cfg.get("retry_budget_s", 120))
-        self.min_interval = float(cfg.get("min_request_interval_ms", 40)) / 1000.0
+        self.run_retry_budget = float(cfg.get("run_retry_budget_s", 300))
+        self.base_interval = float(cfg.get("min_request_interval_ms", 100)) / 1000.0
+        self.backend_interval = float(cfg.get("backend_slowdown_ms", 250)) / 1000.0
+        self.breaker_threshold = max(1, int(cfg.get("circuit_breaker_failures", 2)))
+        self.diag_id = ""  # the run's diagnostic ID (set by the engine), written in every request log line
         self._sleep = sleep
         self._rng = rng or random.Random()
         self._last_request = 0.0
-        # session-only, per run: metadata of items already fetched and resource keys seen
-        self._meta: dict[str, dict] = {}
-        self._rkeys: dict[str, str] = {}
-        self._mode: str | None = None
-        self.counters = {"requests": 0, "retries": 0, "rate_limited": 0}
+        self._reset_run()
+
+    def _reset_run(self) -> None:
+        """Per-run state (a run starts with resolve): caches, counters, strategy health."""
+        self._meta: dict[str, dict] = {}  # metadata of items already fetched (memory only)
+        self._rkeys: dict[str, str] = {}  # resource keys seen
+        self._mode: str | None = None  # the strategy that worked for the root
+        self._fails: dict[str, int] = {}  # consecutive server-error failures per strategy
+        self._tripped: set[str] = set()  # strategies switched off for this run (circuit breaker)
+        self.counters = {"requests": 0, "retries": 0, "rate_limited": 0, "backend_errors": 0, "fallbacks": 0}
+        self.failed_requests: list[dict] = []
         self.mode_fallbacks: list[dict] = []
         self.incomplete_search = False
-        self.run_retry_budget = float(cfg.get("run_retry_budget_s", 300))
+        self.min_interval = self.base_interval
         self._waited_total = 0.0  # all backoff waits of this run (bounded)
 
     # ------------------------------------------------------------------ factory
@@ -168,36 +215,72 @@ class GoogleDriveConnector(SourceConnector):
         if pairs and isinstance(headers, dict):
             headers[RESOURCE_KEY_HEADER] = ",".join(pairs)
 
-    def _execute(self, request: Any, what: str, op: str = "request", ids=()) -> Any:
+    def _note_error(self, err: DriveError) -> None:
+        if err.category == "rate_limit":
+            self.counters["rate_limited"] += 1
+            self.min_interval = min(1.0, max(self.min_interval * 2, 0.25))  # slow down for the rest
+        elif err.category == "backend":
+            self.counters["backend_errors"] += 1
+            self.min_interval = min(1.0, max(self.min_interval, self.backend_interval))
+
+    def _record(self, desc: dict, err: DriveError, exc: Exception, op: str, attempt: int, limit: int, ms: int,
+                next_step: str) -> dict:
+        """One failed request: kept for the signed-in user's report and written as one log line
+        (method, parameter names, corpus, page size, query shape, status, reason, duration, Google
+        request ID - no IDs, names, values or tokens)."""
+        rec = {**desc, "diag": self.diag_id or None, "operation": op, "http_status": err.http_status,
+               "reason": err.reason or None, "category": err.category, "message": sanitize_message(err.message),
+               "attempt": attempt + 1, "max_attempts": limit + 1, "ms": ms, "request_id": request_id(exc),
+               "next": next_step, "fallback": None}
+        self.failed_requests.append(rec)
+        del self.failed_requests[:-200]
+        log.warning("drive request failed diag=%s op=%s method=%s strategy=%s corpus=%s page_size=%s params=%s "
+                    "q_parents=%s q_terms=%s fields=%s attempt=%s/%s http=%s reason=%s ms=%s request_id=%s next=%s "
+                    "message=%s", rec["diag"] or "-", op, rec["method"], rec["strategy"] or "-", rec["corpus"] or "-",
+                    rec["page_size"] or "-", ",".join(rec["params"]) or "-", rec["q_parents"], rec["q_terms"],
+                    rec["field_count"], rec["attempt"], rec["max_attempts"], err.http_status, err.reason or "-", ms,
+                    rec["request_id"] or "-", next_step, rec["message"] or "-")
+        return rec
+
+    def _may_retry(self, err: DriveError, attempt: int, waited: float) -> tuple[bool, int]:
+        limit = 0 if not err.retryable else self.retries if err.category == "rate_limit" else self.backend_retries
+        ok = (err.retryable and attempt < limit and waited < self.retry_budget
+              and self._waited_total < self.run_retry_budget)
+        return ok, limit
+
+    def _wait(self, attempt: int, err: DriveError) -> float:
+        delay = self._backoff(attempt, err.retry_after)
+        self._waited_total += delay
+        self._sleep(delay)
+        self.counters["retries"] += 1
+        return delay
+
+    def _execute(self, request: Any, what: str, op: str = "request", ids=(), desc: dict | None = None) -> Any:
         """Run one Drive request with bounded retries. Raises SourceAccessError whose `detail`
-        holds the actual HTTP status, Google reason and message, operation and retry count."""
+        holds the actual HTTP status, Google reason and message, operation, retry count and the
+        failed request's record."""
         self._apply_keys(request, ids)
+        desc = desc or describe_request(op)
         attempt, waited = 0, 0.0
         while True:
             self._throttle()
+            started = time.monotonic()
             try:
                 self.counters["requests"] += 1
                 return request.execute(num_retries=0)
             except Exception as exc:  # googleapiclient.errors.HttpError and transport errors
+                ms = int((time.monotonic() - started) * 1000)
                 err = classify(exc)
-                if err.category == "rate_limit":
-                    self.counters["rate_limited"] += 1
-                    self.min_interval = min(1.0, max(self.min_interval * 2, 0.25))  # slow down for the rest
-                if (err.retryable and attempt < self.retries and waited < self.retry_budget
-                        and self._waited_total < self.run_retry_budget):
-                    delay = self._backoff(attempt, err.retry_after)
-                    self._waited_total += delay
-                    # status and reason codes only: no names, links or IDs in logs
-                    log.warning("Drive request retry %s/%s (HTTP %s %s)", attempt + 1, self.retries,
-                                err.http_status, err.reason)
-                    self._sleep(delay)
-                    waited += delay
+                self._note_error(err)
+                retry, limit = self._may_retry(err, attempt, waited)
+                rec = self._record(desc, err, exc, op, attempt, limit, ms, "retry" if retry else "give_up")
+                if retry:
+                    waited += self._wait(attempt, err)
                     attempt += 1
-                    self.counters["retries"] += 1
                     continue
-                raise self._error(err, what, op, attempt) from None
+                raise self._error(err, what, op, attempt, rec) from None
 
-    def _error(self, err: DriveError, what: str, op: str, retries: int) -> SourceAccessError:
+    def _error(self, err: DriveError, what: str, op: str, retries: int, rec: dict | None = None) -> SourceAccessError:
         code, status, reason = err.code, err.http_status, err.reason
         why = f"HTTP {status}" if status is not None else "no response"
         why += f", {reason}" if reason else ""
@@ -219,74 +302,150 @@ class GoogleDriveConnector(SourceConnector):
             "DOWNLOAD_RESTRICTED": f"{what}: the owner disabled downloading for this file ({why}).",
             "DOWNLOAD_QUOTA_EXCEEDED": f"{what}: this file reached Google's download limit for 24 hours ({why}).",
         }
-        message = messages.get(code, f"{what}: Google Drive request failed ({why}) after {retries} retries.")
+        if err.category == "backend":
+            message = (f"{what}: Google Drive's servers returned an error ({why}) on {retries + 1} attempt(s). "
+                       "This is a server error on Google's side, not a permission problem.")
+            resolution = RESOLUTION["DRIVE_BACKEND_ERROR"]
+        else:
+            message = messages.get(code, f"{what}: Google Drive request failed ({why}) after {retries} retries.")
+            resolution = RESOLUTION.get(code, "")
         detail = {"operation": op, "http_status": status, "reason": reason, "category": err.category, "code": code,
-                  "google_message": err.message, "retries": retries, "resolution": RESOLUTION.get(code, "")}
+                  "google_message": err.message, "retries": retries, "resolution": resolution}
+        if rec is not None:
+            detail["request"] = rec
         return SourceAccessError(code, message, detail)
 
-    def _get_meta(self, item_id: str, what: str, op: str = "get_metadata") -> dict:
+    def _get_meta(self, item_id: str, what: str, op: str = "get_metadata", strategy: str = "") -> dict:
         if item_id in self._meta:
             return self._meta[item_id]
-        meta = self._execute(self.service.files().get(fileId=item_id, fields=_FILE_FIELDS, supportsAllDrives=True),
-                             what, op=op, ids=[item_id])
+        kw = dict(fileId=item_id, fields=_FILE_FIELDS, supportsAllDrives=True)
+        meta = self._execute(self.service.files().get(**kw), what, op=op, ids=[item_id],
+                             desc=describe_request("files.get", kw, strategy))
         self._meta[item_id] = meta
         self._remember(meta)
         return meta
 
-    # ------------------------------------------------------------------ listing modes
-    def _modes(self, root: SourceRoot) -> tuple[str, ...]:
-        return _MODES_SHARED if root.shared_drive_id else _MODES_MY_DRIVE
+    # ------------------------------------------------------------------ listing strategies
+    def strategy_order(self, root: SourceRoot) -> tuple[str, ...]:
+        return ORDER_SHARED if root.shared_drive_id else ORDER_MY_DRIVE
 
-    @staticmethod
-    def _mode_params(root: SourceRoot, mode: str) -> dict:
-        p: dict[str, Any] = {"supportsAllDrives": True, "includeItemsFromAllDrives": True}
-        if mode == "allDrives":
-            p["corpora"] = "allDrives"
-        elif mode == "drive":
-            p.update(corpora="drive", driveId=root.shared_drive_id)
-        return p  # "user": the default corpus
+    def list_params(self, root: SourceRoot, folder_id: str, strategy: Strategy, token: str | None = None,
+                    page_size: int | None = None) -> dict[str, Any]:
+        """files.list parameters: one parent, no sorting, no media clauses."""
+        p: dict[str, Any] = {"q": f"'{folder_id}' in parents and trashed = false", "corpora": strategy.corpus,
+                             "spaces": "drive", "supportsAllDrives": True, "includeItemsFromAllDrives": True,
+                             "pageSize": page_size or self.page_size,
+                             "fields": f"nextPageToken,incompleteSearch,files({strategy.fields})"}
+        if strategy.corpus == "drive":
+            p["driveId"] = root.shared_drive_id
+        if token:
+            p["pageToken"] = token
+        return p
 
-    def _list_children(self, root: SourceRoot, parents: list[str], what: str, extra_q: str = "") -> list[dict]:
-        """All items whose parent is one of `parents` (every page). Listing modes are tried in
-        order when one is refused with a permission-type error; the first mode that works for
-        the root becomes the default for the run."""
-        q = "(" + " or ".join(f"'{p}' in parents" for p in parents) + ") and trashed = false" + extra_q
-        modes = self._modes(root)
-        start = modes.index(self._mode) if self._mode in modes else 0
+    def _list_pages(self, root: SourceRoot, folder_id: str, strategy: Strategy, what: str) -> list[dict]:
+        items: list[dict] = []
+        token = None
+        while True:
+            kw = self.list_params(root, folder_id, strategy, token)
+            resp = self._execute(self.service.files().list(**kw), what, op="list_folder", ids=[folder_id],
+                                 desc=describe_request("files.list", kw, strategy.name))
+            items.extend(resp.get("files", []))
+            if resp.get("incompleteSearch"):
+                self.incomplete_search = True
+            token = resp.get("nextPageToken")
+            if not token:
+                break
+        if strategy.enrich:
+            items = [self._enrich(m, what, strategy.name) for m in items]
+        return items
+
+    def _enrich(self, meta: dict, what: str, strategy: str) -> dict:
+        """Minimal listing: a data file's or shortcut's own metadata (size, checksum, shortcut
+        target) is read with files.get. A failure is kept on the item and reported by the caller."""
+        mime = meta.get("mimeType")
+        if mime == GOOGLE_FOLDER_MIME or is_media(mime) or not meta.get("id"):
+            return meta
+        try:
+            full = self._get_meta(meta["id"], f"{what}: metadata of '{meta.get('name', '')}'", op="get_metadata",
+                                  strategy=strategy)
+        except SourceAccessError as exc:
+            if exc.code in FATAL_CODES:
+                raise
+            return {**meta, "_error": exc}
+        return {**meta, **full}
+
+    def _strategy_failed(self, name: str) -> None:
+        self._fails[name] = self._fails.get(name, 0) + 1
+        if self._fails[name] >= self.breaker_threshold and name not in self._tripped:
+            self._tripped.add(name)
+            log.warning("drive strategy disabled diag=%s strategy=%s consecutive_server_errors=%s",
+                        self.diag_id or "-", name, self._fails[name])
+
+    def _next_strategy(self, order: tuple[str, ...], after: str) -> str | None:
+        rest = order[order.index(after) + 1:]
+        return next((n for n in rest if n not in self._tripped), None)
+
+    def _list_folder(self, root: SourceRoot, folder_id: str, what: str) -> list[dict]:
+        """Every child of one folder (every page). Strategies are tried in order when one fails
+        with a server error or a permission-type refusal; the first that works for the root is the
+        default for the run, and a strategy with repeated server errors is switched off."""
+        order = self.strategy_order(root)
+        start = order.index(self._mode) if self._mode in order else 0
         tried: list[dict] = []
         last: SourceAccessError | None = None
-        for mode in modes[start:]:
-            items: list[dict] = []
-            token = None
+        for name in order[start:]:
+            if name in self._tripped:
+                tried.append({"mode": name, "http_status": None, "reason": "circuitOpen", "skipped": True})
+                continue
             try:
-                while True:
-                    kwargs = dict(q=q, fields=f"nextPageToken, incompleteSearch, files({_FILE_FIELDS})",
-                                  pageSize=self.page_size, pageToken=token, **self._mode_params(root, mode))
-                    resp = self._execute(self.service.files().list(**kwargs), what, op="list_folder", ids=parents)
-                    items.extend(resp.get("files", []))
-                    if resp.get("incompleteSearch"):
-                        self.incomplete_search = True
-                    token = resp.get("nextPageToken")
-                    if not token:
-                        break
+                items = self._list_pages(root, folder_id, STRATEGIES[name], what)
             except SourceAccessError as exc:
-                tried.append({"mode": mode, "http_status": exc.detail.get("http_status"),
-                              "reason": exc.detail.get("reason")})
-                if exc.code in FATAL_CODES or exc.detail.get("category") not in _FALLBACK_CATEGORIES:
+                category = exc.detail.get("category")
+                tried.append({"mode": name, "http_status": exc.detail.get("http_status"),
+                              "reason": exc.detail.get("reason"), "code": exc.code})
+                if exc.code in FATAL_CODES or category not in _FALLBACK_CATEGORIES:
                     exc.detail["modes_tried"] = tried
                     raise
+                if category == "backend":
+                    self._strategy_failed(name)
+                nxt = self._next_strategy(order, name)
+                rec = exc.detail.get("request")
+                if isinstance(rec, dict):
+                    rec["fallback"] = nxt
+                if nxt:
+                    self.counters["fallbacks"] += 1
+                    log.warning("drive listing fallback diag=%s from=%s to=%s http=%s reason=%s", self.diag_id or "-",
+                                name, nxt, exc.detail.get("http_status"), exc.detail.get("reason") or "-")
                 last = exc
                 continue
+            self._fails[name] = 0
             if self._mode is None:
-                self._mode = mode
+                self._mode = name
             if tried:
-                self.mode_fallbacks.append({"what": what, "used": mode, "tried": tried})
+                self.mode_fallbacks.append({"what": what, "used": name, "tried": tried})
             for meta in items:
                 self._remember(meta)
             return items
-        assert last is not None
+        if last is None:  # every strategy is switched off: no request is sent
+            raise SourceAccessError(
+                "DRIVE_BACKEND_UNAVAILABLE",
+                f"{what}: not listed - Google Drive kept returning server errors for every listing strategy, so "
+                "listing was stopped (circuit breaker). This folder is not known to be empty; retry later.",
+                {"operation": "list_folder", "category": "backend", "code": "DRIVE_BACKEND_UNAVAILABLE",
+                 "http_status": None, "reason": "circuitOpen", "retries": 0, "modes_tried": tried,
+                 "circuit_open": True, "resolution": RESOLUTION["DRIVE_BACKEND_UNAVAILABLE"]})
         last.detail["modes_tried"] = tried
         raise last
+
+    def _all_tripped(self, root: SourceRoot) -> bool:
+        """Circuit open: every listing strategy for this root is switched off."""
+        return all(n in self._tripped for n in self.strategy_order(root))
+
+    def listing_health(self, root: SourceRoot | None = None) -> dict[str, Any]:
+        """Request counters and strategy health of this run (report; no IDs or names)."""
+        return {"listing_mode": self._mode, "strategies_disabled": sorted(self._tripped),
+                "circuit_open": root is not None and self._all_tripped(root), "incomplete_search": self.incomplete_search,
+                "requests": dict(self.counters), "failed_requests": [dict(r) for r in self.failed_requests[-50:]]}
 
     # ------------------------------------------------------------------ API
     def resolve(self, url: str) -> SourceRoot:
@@ -294,6 +453,7 @@ class GoogleDriveConnector(SourceConnector):
             ref = parse_drive_url(url)
         except InvalidSourceURL as exc:
             raise SourceAccessError("INVALID_URL", str(exc)) from None
+        self._reset_run()
         self._remember_key(ref.id, ref.resource_key)
         try:
             meta = self._get_meta(ref.id, "Source link", op="resolve")
@@ -318,13 +478,14 @@ class GoogleDriveConnector(SourceConnector):
             meta = self._get_meta(root.id, "Source file")
             sf = self._to_source_file(meta, "")
             return [sf] if sf else []
-        self.mode_fallbacks: list[dict] = []
         files: list[SourceFile] = []
         queue: deque[tuple[str, str]] = deque([(root.id, "")])
         seen_folders = {root.id}
         while queue:
             folder_id, path = queue.popleft()
-            for meta in self._list_children(root, [folder_id], f"Listing '{path or root.name}'"):
+            for meta in self._list_folder(root, folder_id, f"Listing '{path or root.name}'"):
+                if isinstance(meta.get("_error"), SourceAccessError):
+                    raise meta["_error"]
                 mime = meta.get("mimeType")
                 if mime == GOOGLE_SHORTCUT_MIME:
                     details = meta.get("shortcutDetails") or {}
@@ -361,21 +522,22 @@ class GoogleDriveConnector(SourceConnector):
                   progress: Callable[[int, int], None] | None = None, scope=None) -> list[SourceFile]:
         """Metadata-only recursive listing of a (large) project tree.
 
-        * Many folders per Drive request ('a' in parents or 'b' in parents ...), every page;
-          photos, video and audio excluded by the query itself.
+        * One folder per Drive request, sequentially, every page (see the module docstring for the
+          listing strategies and the circuit breaker); photos, video and audio are dropped here.
         * With a `scope`: priority folders (drilling, drone, raw data...) are listed first,
           administration/budget folders are not entered, and 'other acquisition' folders keep
           only relevant files (discovery/scope.py).
         * Folder shortcuts: the target's own metadata is read (access checked) and the target is
           listed once - never the shortcut ID, no loops; file shortcuts are resolved; resource
           keys are sent where Google requires them.
-        * A folder that cannot be listed after retries and listing-mode fallbacks is recorded in
-          stats['access_issues'] with the exact error and skipped; the rest is still read. Only
-          the root folder, or an error that affects every request (expired sign-in, missing scope,
-          API disabled), stops the run.
+        * A folder that cannot be listed is recorded in stats['access_issues'] with the exact
+          error and skipped - never treated as empty; the rest is still read. Only the root
+          folder, or an error that affects every request (expired sign-in, missing scope, API
+          disabled), stops the run.
         * Identical copies (same MD5 and size) are read once."""
         stats = stats if stats is not None else {}
-        stats.update(folders=1, items=0, kept=0, skipped_folders=0, shortcuts=0, not_relevant=0, duplicates=0)
+        stats.update(folders=1, items=0, kept=0, skipped_folders=0, shortcuts=0, not_relevant=0, duplicates=0,
+                     media_skipped=0, folders_not_listed=0)
         names: list[str] = stats.setdefault("paths", [])  # folder + unkept file paths (hole IDs in names)
         issues: list[dict] = stats.setdefault("access_issues", [])
         other_skipped: list[str] = stats.setdefault("other_skipped", [])
@@ -398,23 +560,10 @@ class GoogleDriveConnector(SourceConnector):
         by_tier[tiers[root.id]] += 1
         queues: list[list[str]] = [[], [], []]
         queues[tiers[root.id]].append(root.id)
-        isolated: set[str] = set()  # folders re-listed one by one after their batch failed
         seen_folders = {root.id}
         seen_files: set[str] = set()
         seen_content: dict[tuple[str, str], str] = {}
         file_tiers: dict[str, int] = stats.setdefault("file_tiers", {})
-
-        def next_batch() -> list[str]:
-            for q in queues:
-                if not q:
-                    continue
-                if q[0] in isolated:
-                    return [q.pop(0)]
-                batch = []
-                while q and len(batch) < self.tree_batch and q[0] not in isolated:
-                    batch.append(q.pop(0))
-                return batch
-            return []
 
         def add_folder(fid: str, path: str, parent_tier: int, name: str) -> None:
             seen_folders.add(fid)
@@ -510,44 +659,38 @@ class GoogleDriveConnector(SourceConnector):
             if not any(queues):
                 resolve_shortcut(*pending.pop(0))
                 continue
-            batch = next_batch()
-            first = paths.get(batch[0], "")
-            what = f"Listing '{first or root.name}'" + (f" and {len(batch) - 1} more folders" if len(batch) > 1 else "")
+            fid = next(q for q in queues if q).pop(0)
+            folder_path, parent_tier = paths.get(fid, ""), tiers.get(fid, 1)
             try:
-                items = self._list_children(root, batch, what, _MEDIA_Q)
+                items = self._list_folder(root, fid, f"Listing '{folder_path or root.name}'")
             except SourceAccessError as exc:
                 if exc.code in FATAL_CODES:
                     raise
-                if exc.detail.get("category") in ("rate_limit", "backend"):
-                    # retried once more after the other folders; then reported, not split (bounded time)
-                    again = [f for f in batch if f not in deferred]
-                    for f in again:
-                        deferred.add(f)
-                        queues[tiers[f]].append(f)
-                    failed = [f for f in batch if f not in again]
-                elif len(batch) > 1:  # find the folder(s) at fault: list this batch one folder at a time
-                    isolated.update(batch)
-                    queues[tiers[batch[0]]][0:0] = batch
+                if exc.detail.get("category") == "rate_limit" and fid not in deferred:
+                    deferred.add(fid)  # retried once more after the other folders; then reported
+                    queues[parent_tier].append(fid)
                     continue
-                else:
-                    failed = batch
-                for fid in failed:
-                    if fid == root.id:
-                        exc.detail.update(kind="folder", id=fid, name=root.name, path="", essential=True,
-                                          link=drive_link(fid, True), final_status="FAILED")
-                        raise exc
-                    issue(exc, "folder", fid, paths.get(fid, "").rsplit("/", 1)[-1], paths.get(fid, ""),
-                          tiers.get(fid, 1), True)
+                if fid == root.id:
+                    exc.detail.update(kind="folder", id=fid, name=root.name, path="", essential=True,
+                                      link=drive_link(fid, True), final_status="FAILED")
+                    raise exc
+                stats["folders_not_listed"] += 1
+                issue(exc, "folder", fid, folder_path.rsplit("/", 1)[-1], folder_path, parent_tier, True)
                 continue
-            in_batch = set(batch)
             for meta in items:
+                mime = meta.get("mimeType")
+                if is_media(mime):
+                    stats["media_skipped"] += 1
+                    continue
                 stats["items"] += 1
                 if stats["items"] > self.max_tree_items:
                     raise SourceAccessError("TOO_MANY_FILES", f"More than {self.max_tree_items} items under the folder")
-                parent = next((p for p in meta.get("parents") or [] if p in in_batch), batch[0])
-                folder_path, parent_tier = paths.get(parent, ""), tiers.get(parent, 1)
                 path = f"{folder_path}/{meta.get('name', '')}".strip("/")
-                mime = meta.get("mimeType")
+                if isinstance(meta.get("_error"), SourceAccessError):  # minimal listing: metadata not readable
+                    shortcut = mime == GOOGLE_SHORTCUT_MIME
+                    issue(meta["_error"], "shortcut" if shortcut else "file", meta.get("id", ""), meta.get("name", ""),
+                          path, parent_tier, False)
+                    continue
                 if mime == GOOGLE_SHORTCUT_MIME:
                     stats["shortcuts"] += 1
                     pending.append((meta, path, folder_path, parent_tier))
@@ -560,16 +703,16 @@ class GoogleDriveConnector(SourceConnector):
                 progress(stats["folders"], stats["kept"])
         if progress:
             progress(stats["folders"], stats["kept"])
-        stats["listing_mode"] = self._mode
+        stats.update(self.listing_health(root))
         stats["folders_by_tier"] = by_tier
-        stats["incomplete_search"] = self.incomplete_search
-        stats["requests"] = dict(self.counters)
         return out
 
     def fetch_range(self, source_file: SourceFile, start: int, end: int) -> bytes:
-        request = self.service.files().get_media(fileId=source_file.file_id, supportsAllDrives=True)
+        kw = dict(fileId=source_file.file_id, supportsAllDrives=True)
+        request = self.service.files().get_media(**kw)
         request.headers["Range"] = f"bytes={int(start)}-{int(end)}"
-        data = self._execute(request, f"Reading '{source_file.full_path}'", op="read_range", ids=[source_file.file_id])
+        data = self._execute(request, f"Reading '{source_file.full_path}'", op="read_range", ids=[source_file.file_id],
+                             desc=describe_request("files.get_media", kw))
         data = bytes(data or b"")
         if len(data) > end - start + 1:  # the server ignored the range header
             data = data[start:end + 1]
@@ -597,15 +740,18 @@ class GoogleDriveConnector(SourceConnector):
             raise SourceAccessError("FILE_TOO_LARGE",
                                     f"{source_file.full_path} exceeds the configured size limit")
         what = f"Downloading '{source_file.full_path}'"
+        sheet = source_file.mime_type == GOOGLE_SHEET_MIME
+        kw = (dict(fileId=source_file.file_id, mimeType=self.export_mime) if sheet
+              else dict(fileId=source_file.file_id, supportsAllDrives=True))
+        desc = describe_request("files.export_media" if sheet else "files.get_media", kw)
         attempt, waited = 0, 0.0
         while True:
-            if source_file.mime_type == GOOGLE_SHEET_MIME:
-                request = self.service.files().export_media(fileId=source_file.file_id, mimeType=self.export_mime)
-            else:
-                request = self.service.files().get_media(fileId=source_file.file_id, supportsAllDrives=True)
+            files = self.service.files()
+            request = files.export_media(**kw) if sheet else files.get_media(**kw)
             self._apply_keys(request, [source_file.file_id])
             buf = io.BytesIO()
             self._throttle()
+            started = time.monotonic()
             try:
                 self.counters["requests"] += 1
                 downloader = MediaIoBaseDownload(buf, request, chunksize=8 * 1024 * 1024)
@@ -618,18 +764,13 @@ class GoogleDriveConnector(SourceConnector):
             except SourceAccessError:
                 raise
             except Exception as exc:
+                ms = int((time.monotonic() - started) * 1000)
                 err = classify(exc)
-                if err.category == "rate_limit":
-                    self.counters["rate_limited"] += 1
-                if (err.retryable and attempt < self.retries and waited < self.retry_budget
-                        and self._waited_total < self.run_retry_budget):
-                    delay = self._backoff(attempt, err.retry_after)
-                    self._waited_total += delay
-                    log.warning("Drive download retry %s/%s (HTTP %s %s)", attempt + 1, self.retries,
-                                err.http_status, err.reason)
-                    self._sleep(delay)
-                    waited += delay
+                self._note_error(err)
+                retry, limit = self._may_retry(err, attempt, waited)
+                rec = self._record(desc, err, exc, "download", attempt, limit, ms, "retry" if retry else "give_up")
+                if retry:
+                    waited += self._wait(attempt, err)
                     attempt += 1
-                    self.counters["retries"] += 1
                     continue
-                raise self._error(err, what, "download", attempt) from None
+                raise self._error(err, what, "download", attempt, rec) from None

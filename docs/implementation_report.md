@@ -1,5 +1,84 @@
 # Implementation report
 
+## v4.4 — Targeted discovery, progressive loading, stage budgets (2026-12-08, engine 4.4.0)
+
+**Production evidence.** v4.3 imported the drilling folder signed in on Render (295 folders,
+1,812 items, 208 files, 24 holes, 15,045 readings, no Drive errors). The acquisition folder
+stopped at the 20-minute job limit (diagnostic ID `709828cd`) without a model. The Render log
+lines for that ID (`run diag=709828cd`, `process … diag=709828cd`) were **not available to this
+work** (Render logs need the owner's dashboard), so the stage it stopped in is inferred from the
+code, not read from the log: v4.3 listed the **whole** acquisition hierarchy (priority, neutral
+and other-topic folders, every drone photo folder page by page — 100 items per request, media
+filtered after listing) and read Raw_Data tables **before** the drillhole model existed. A job
+that ends in TIME_LIMIT without a model ran out of time in listing/reading, before `build_model`.
+
+**Changes.**
+- *Targeted discovery* (`discovery/targeted.py`): the linked folder is planned from folder names.
+  A drilling folder (by name, or by content: collar/pXRF tables, pXRF/Collar sub-folders,
+  hole-named sub-folders) is read as a whole; otherwise container folders are listed level by level
+  (≤ 4 levels, ≤ 60 folders) to find *9. Drilling* (and equivalents: Drillholes, Өрөмдлөг…),
+  terrain folders (*6. Drone*, DEM, Ortho, LiDAR…) and *0. Raw_Data*; other topics (Mapping &
+  Sampling, Geophysics, Geochemistry, Laboratory, Trenching, reports) are named in the report and
+  not entered; administration is never entered. No drilling folder → full scan (v4.3) with terrain
+  folders deferred. Keywords are configuration (`discovery.targeted`); no project is named.
+- *Progressive stages* A–G with **independent time budgets** (`stages` in `config/system.yaml`,
+  `StageClock`): A drillhole discovery, B collar/pXRF (collar and survey tables first), C model
+  publication, D terrain discovery (rasters only; a photo folder's further pages are not listed),
+  E DEM, F orthophoto, G DEM-derived collar elevations. Each stage stops safely at its deadline and
+  reports what it did not do (folders not listed, files `NOT_READ_TIME_BUDGET`) — never as empty;
+  the result is *Partial success* with the incomplete stages named. Terrain starts only with enough
+  time left (`min_terrain_s`); the job's hard stop is the limit plus a grace period, so a stage
+  budget ends the run first with its partial result.
+- *Area-based terrain*: every raster's metadata is inspected and the DEM sampled at every collar
+  (project-wide DEM-derived elevations, after the CRS/vertical checks), but DEM and orthophoto
+  windows are read only for the selected exploration area's collar group (default: the largest).
+  *Load terrain* / *Retry terrain* (`POST /api/terrain`) loads another area or retries failed /
+  skipped terrain **without reading the drillhole files again**: the normalised tables of the
+  loaded model are kept packed in session memory (numeric columns zlib, text columns factorised;
+  at most `server.max_terrain_contexts` sessions and `terrain_context_max_mb` each).
+  Thematic rasters (FeOx…) are classified by name and not opened.
+- *Performance report*: per stage — time, Drive requests, retries, rate limits, backend errors,
+  API time, retry/throttle wait, processing time, folders, files, downloads, bytes, peak memory,
+  status — in the *Discovery & Processing* tab, the diagnostic report and one `stage diag=` log
+  line per stage (counts only).
+- *UI*: progress names the eight stages (MN/EN); the drillhole model is usable while terrain is
+  searched and loaded; terrain failure never clears it. **Untranslated *drive_test* button**: the
+  page was fresh but `i18n.js`/`app.js` came from the browser cache (max-age 1 h) without the new
+  key — static asset URLs now carry a content hash (`?v=…`, immutable), unversioned requests are
+  `no-cache`.
+- Unchanged: Drive connector request shape (one folder per request, no batched parents), pXRF
+  parsers, QA/QC, renderer, OAuth read-only scope, zero persistence, job time limit (20 min).
+
+**Measured (synthetic, fake Drive service, `tests/test_targeted.py`).** Master folder with an
+acquisition folder, 900 drone photos in one flight folder and 300 other-topic files:
+
+| Before the first 3D model | v4.3 scope (whole hierarchy) | v4.4 targeted |
+|---|---|---|
+| `files.list` requests | 104 | 21 (3 to locate + 18 in *9. Drilling*) |
+| Files downloaded | 13 (incl. Raw_Data table) | 12 (drilling tables only) |
+| Raster reads | — | 0 (terrain after publication) |
+| Terrain listing, whole run | — | 5 requests (photo folder: 1 page instead of 9) |
+
+Same model as linking the drilling folder directly (holes, readings, DEM-derived elevation).
+Real-world timings are **not** measured here — they depend on Google's latency for the real
+folder sizes and are reported per stage by the next signed-in run.
+
+**Tests.** 36 new (`tests/test_targeted.py`): folder roles; plans for acquisition / master /
+drilling folders and the full-scan fallback; large acquisition folder (only *9. Drilling*
+downloaded, same model as the direct link, model published before any raster read); terrain after
+publication; request counts v4.3 scope vs v4.4; photo-folder paging cut-off; unavailable terrain
+folder (stage D issue, model kept); stage A budget (unlisted folders reported, `TIME_LIMIT`, not
+"empty"); area-based raster selection (two areas); slow DEM stage (E partial, model kept); read
+stage budget (files not read listed); collar tables first; no time for terrain (D–G skipped, DEM
+and ortho shown as pending, not "not found"); terrain retry without re-reading files (READY,
+DEM-derived elevation); exact packing round trip; `/api/terrain` flow incl. `NO_TERRAIN_CONTEXT`;
+per-server context limit; oversize context not kept; nothing written. Existing tests: 345 passed
+(stage names, cache headers, hard-stop grace and the runtime i18n keys adjusted in 5 tests).
+
+**Not verified.** The real acquisition-folder import has not run (cloud-only, needs the user signed
+in). The production timeout is **not claimed fixed** until it succeeds; its `stage diag=` lines
+will show which stage takes the time.
+
 ## v4.3 — Google Drive API backend errors: connector diagnosis (2026-12-08, engine 4.3.0)
 
 **Production evidence.** Render runtime log, 2026-12-08: `sign-in ok`, then

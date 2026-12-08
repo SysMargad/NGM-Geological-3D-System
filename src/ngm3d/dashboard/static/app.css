@@ -213,3 +213,8 @@ table.audit tr.row-warn td:first-child { box-shadow: inset 3px 0 0 var(--warning
 table.audit tr.row-bad td:first-child { box-shadow: inset 3px 0 0 var(--critical); }
 table.completeness { width: auto; }
 table.completeness th, table.completeness td { text-align: center; padding-left: 14px; padding-right: 14px; }
+
+/* v4.4: terrain actions (area-based loading / retry) and the per-stage performance table */
+.tactions { margin: 4px 0 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tactions > div { flex-basis: 100%; }
+table.stages td.n { white-space: nowrap; }

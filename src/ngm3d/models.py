@@ -98,6 +98,7 @@ class RawTable:
     kind_scores: dict[str, float] = field(default_factory=dict)
     instrument_profile: str | None = None
     notes: list[str] = field(default_factory=list)
+    n_rows: int | None = None  # data rows when `frame` was reduced to its header (terrain retry context)
 
     @property
     def label(self) -> str:

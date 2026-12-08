@@ -134,10 +134,14 @@ class GoogleDriveConnector(SourceConnector):
         self._mode: str | None = None  # the strategy that worked for the root
         self._fails: dict[str, int] = {}  # consecutive server-error failures per strategy
         self._tripped: set[str] = set()  # strategies switched off for this run (circuit breaker)
-        self.counters = {"requests": 0, "retries": 0, "rate_limited": 0, "backend_errors": 0, "fallbacks": 0}
+        self.counters = {"requests": 0, "retries": 0, "rate_limited": 0, "backend_errors": 0, "fallbacks": 0,
+                         "downloads": 0, "bytes": 0}
+        self.timers = {"request_s": 0.0, "retry_wait_s": 0.0, "throttle_wait_s": 0.0}  # where the time went
         self.failed_requests: list[dict] = []
         self.mode_fallbacks: list[dict] = []
         self.incomplete_search = False
+        self.photo_cutoff: float | None = None  # set during a terrain search (list_tree media_cutoff)
+        self.last_truncated = False  # the last folder listing stopped early (photo folder)
         self.min_interval = self.base_interval
         self._waited_total = 0.0  # all backoff waits of this run (bounded)
 
@@ -189,7 +193,12 @@ class GoogleDriveConnector(SourceConnector):
         wait = self._last_request + self.min_interval - time.monotonic()
         if wait > 0:
             self._sleep(wait)
+            self.timers["throttle_wait_s"] += wait
         self._last_request = time.monotonic()
+
+    def metrics(self) -> dict:
+        """Counters and time split of this run (per-stage performance report; counts only)."""
+        return {**self.counters, **{k: round(v, 3) for k, v in self.timers.items()}}
 
     def _backoff(self, attempt: int, retry_after: float | None) -> float:
         """Exponential backoff with jitter (half fixed, half random), bounded; never shorter than
@@ -251,6 +260,7 @@ class GoogleDriveConnector(SourceConnector):
     def _wait(self, attempt: int, err: DriveError) -> float:
         delay = self._backoff(attempt, err.retry_after)
         self._waited_total += delay
+        self.timers["retry_wait_s"] += delay
         self._sleep(delay)
         self.counters["retries"] += 1
         return delay
@@ -267,8 +277,11 @@ class GoogleDriveConnector(SourceConnector):
             started = time.monotonic()
             try:
                 self.counters["requests"] += 1
-                return request.execute(num_retries=0)
+                out = request.execute(num_retries=0)
+                self.timers["request_s"] += time.monotonic() - started
+                return out
             except Exception as exc:  # googleapiclient.errors.HttpError and transport errors
+                self.timers["request_s"] += time.monotonic() - started
                 ms = int((time.monotonic() - started) * 1000)
                 err = classify(exc)
                 self._note_error(err)
@@ -349,11 +362,17 @@ class GoogleDriveConnector(SourceConnector):
             kw = self.list_params(root, folder_id, strategy, token)
             resp = self._execute(self.service.files().list(**kw), what, op="list_folder", ids=[folder_id],
                                  desc=describe_request("files.list", kw, strategy.name))
-            items.extend(resp.get("files", []))
+            page = resp.get("files", [])
+            items.extend(page)
             if resp.get("incompleteSearch"):
                 self.incomplete_search = True
             token = resp.get("nextPageToken")
             if not token:
+                break
+            if self.photo_cutoff is not None and page and \
+                    sum(1 for m in page if is_media(m.get("mimeType"))) >= self.photo_cutoff * len(page):
+                # a photo folder (terrain search): the remaining pages are not listed - reported, not hidden
+                self.last_truncated = True
                 break
         if strategy.enrich:
             items = [self._enrich(m, what, strategy.name) for m in items]
@@ -517,9 +536,34 @@ class GoogleDriveConnector(SourceConnector):
                                             f"More than {self.max_files} files under the source folder")
         return files
 
+    def list_folder(self, root: SourceRoot, folder_id: str, path: str) -> dict:
+        """One folder's direct children (targeted discovery): sub-folders (folder shortcuts by
+        their target ID), data files and the number of photos/media. Raises SourceAccessError."""
+        out: dict = {"folders": [], "files": [], "media": 0}
+        for meta in self._list_folder(root, folder_id, f"Listing '{path or root.name}'"):
+            mime = meta.get("mimeType")
+            if is_media(mime):
+                out["media"] += 1
+                continue
+            if isinstance(meta.get("_error"), SourceAccessError):
+                continue  # minimal listing without metadata: the full listing reports it
+            if mime == GOOGLE_FOLDER_MIME:
+                out["folders"].append((meta["id"], meta.get("name", "")))
+            elif mime == GOOGLE_SHORTCUT_MIME:
+                d = meta.get("shortcutDetails") or {}
+                if d.get("targetMimeType") == GOOGLE_FOLDER_MIME and d.get("targetId"):
+                    out["folders"].append((d["targetId"], meta.get("name", "")))
+            else:
+                sf = self._to_source_file(meta, path)
+                if sf is not None:
+                    out["files"].append(sf)
+        return out
+
     def list_tree(self, root: SourceRoot, accept: Callable[[SourceFile], bool],
                   descend: Callable[[str], bool] | None = None, stats: dict | None = None,
-                  progress: Callable[[int, int], None] | None = None, scope=None) -> list[SourceFile]:
+                  progress: Callable[[int, int], None] | None = None, scope=None,
+                  starts: list[tuple[str, str, int]] | None = None, stop: Callable[[], bool] | None = None,
+                  media_cutoff: bool = False) -> list[SourceFile]:
         """Metadata-only recursive listing of a (large) project tree.
 
         * One folder per Drive request, sequentially, every page (see the module docstring for the
@@ -534,10 +578,21 @@ class GoogleDriveConnector(SourceConnector):
           error and skipped - never treated as empty; the rest is still read. Only the root
           folder, or an error that affects every request (expired sign-in, missing scope, API
           disabled), stops the run.
-        * Identical copies (same MD5 and size) are read once."""
+        * Identical copies (same MD5 and size) are read once.
+        * `starts` [(folder id, path, tier)]: only these sub-trees are listed (targeted discovery);
+          a start folder that cannot be listed is reported, not fatal. `scope.defer(name, path,
+          tier)` true: the folder is not listed now but recorded in stats['deferred'] (terrain
+          folders, listed after the drillhole model). `stop()` true (stage time budget): the
+          listing ends and every folder not listed is reported in stats['unlisted_paths'] -
+          never treated as empty. `media_cutoff`: a folder whose listing pages are photos is
+          not paged further (stats['photo_folders'])."""
         stats = stats if stats is not None else {}
-        stats.update(folders=1, items=0, kept=0, skipped_folders=0, shortcuts=0, not_relevant=0, duplicates=0,
-                     media_skipped=0, folders_not_listed=0)
+        stats.update(folders=1 if starts is None else len(starts), items=0, kept=0, skipped_folders=0, shortcuts=0,
+                     not_relevant=0, duplicates=0, media_skipped=0, folders_not_listed=0)
+        deferred: list[dict] = stats.setdefault("deferred", [])
+        unlisted: list[str] = stats.setdefault("unlisted_paths", [])
+        photo_folders: list[str] = stats.setdefault("photo_folders", [])
+        cutoff_share = float(config.system()["discovery"].get("targeted", {}).get("photo_folder_share", 0.9))
         names: list[str] = stats.setdefault("paths", [])  # folder + unkept file paths (hole IDs in names)
         issues: list[dict] = stats.setdefault("access_issues", [])
         other_skipped: list[str] = stats.setdefault("other_skipped", [])
@@ -554,21 +609,30 @@ class GoogleDriveConnector(SourceConnector):
             return out
 
         out: list[SourceFile] = []
-        paths: dict[str, str] = {root.id: ""}
-        tiers: dict[str, int] = {root.id: tier_of(root.name, None)}
+        if starts is None:
+            starts = [(root.id, "", tier_of(root.name, None))]
+        paths: dict[str, str] = {}
+        tiers: dict[str, int] = {}
         by_tier = [0, 0, 0]
-        by_tier[tiers[root.id]] += 1
         queues: list[list[str]] = [[], [], []]
-        queues[tiers[root.id]].append(root.id)
-        seen_folders = {root.id}
+        for fid, spath, stier in starts:
+            paths[fid], tiers[fid] = spath, stier
+            by_tier[stier] += 1
+            queues[stier].append(fid)
+        seen_folders = set(paths)
         seen_files: set[str] = set()
         seen_content: dict[tuple[str, str], str] = {}
         file_tiers: dict[str, int] = stats.setdefault("file_tiers", {})
+
+        defer = getattr(scope, "defer", None) if scope is not None else None
 
         def add_folder(fid: str, path: str, parent_tier: int, name: str) -> None:
             seen_folders.add(fid)
             if descend is not None and not descend(path):
                 stats["skipped_folders"] += 1
+                return
+            if defer is not None and defer(name, path, parent_tier):
+                deferred.append({"id": fid, "path": path})
                 return
             t = tier_of(name, parent_tier)
             paths[fid], tiers[fid] = path, t
@@ -655,12 +719,25 @@ class GoogleDriveConnector(SourceConnector):
             else:
                 keep_or_count(meta, folder_path, parent_tier)
 
+        self.photo_cutoff = cutoff_share if media_cutoff else None
+        start_ids = {fid for fid, _, _ in starts}
         while any(queues) or pending:
+            if stop is not None and stop():  # stage time budget: report what was not listed
+                for q in queues:
+                    for fid in q:
+                        unlisted.append(paths.get(fid, ""))
+                    q.clear()
+                for sc in pending:
+                    unlisted.append(sc[1])
+                pending.clear()
+                stats["folders_not_listed"] += len(unlisted)
+                break
             if not any(queues):
                 resolve_shortcut(*pending.pop(0))
                 continue
             fid = next(q for q in queues if q).pop(0)
             folder_path, parent_tier = paths.get(fid, ""), tiers.get(fid, 1)
+            self.last_truncated = False
             try:
                 items = self._list_folder(root, fid, f"Listing '{folder_path or root.name}'")
             except SourceAccessError as exc:
@@ -675,8 +752,12 @@ class GoogleDriveConnector(SourceConnector):
                                       link=drive_link(fid, True), final_status="FAILED")
                     raise exc
                 stats["folders_not_listed"] += 1
+                if fid in start_ids:
+                    parent_tier = 0  # a drilling / terrain folder chosen by the plan: essential
                 issue(exc, "folder", fid, folder_path.rsplit("/", 1)[-1], folder_path, parent_tier, True)
                 continue
+            if self.last_truncated:
+                photo_folders.append(folder_path)
             for meta in items:
                 mime = meta.get("mimeType")
                 if is_media(mime):
@@ -703,6 +784,7 @@ class GoogleDriveConnector(SourceConnector):
                 progress(stats["folders"], stats["kept"])
         if progress:
             progress(stats["folders"], stats["kept"])
+        self.photo_cutoff = None
         stats.update(self.listing_health(root))
         stats["folders_by_tier"] = by_tier
         return out
@@ -716,6 +798,7 @@ class GoogleDriveConnector(SourceConnector):
         data = bytes(data or b"")
         if len(data) > end - start + 1:  # the server ignored the range header
             data = data[start:end + 1]
+        self.counters["bytes"] += len(data)
         return data
 
     def _to_source_file(self, meta: dict, path: str) -> SourceFile | None:
@@ -760,10 +843,15 @@ class GoogleDriveConnector(SourceConnector):
                     _, done = downloader.next_chunk(num_retries=0)
                     if buf.tell() > self.max_bytes:
                         raise SourceAccessError("FILE_TOO_LARGE", f"{source_file.full_path} exceeds the size limit")
+                self.timers["request_s"] += time.monotonic() - started
+                self.counters["downloads"] += 1
+                self.counters["bytes"] += buf.tell()
                 return buf.getvalue()
             except SourceAccessError:
+                self.timers["request_s"] += time.monotonic() - started
                 raise
             except Exception as exc:
+                self.timers["request_s"] += time.monotonic() - started
                 ms = int((time.monotonic() - started) * 1000)
                 err = classify(exc)
                 self._note_error(err)

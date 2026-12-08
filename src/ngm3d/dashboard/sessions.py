@@ -38,6 +38,9 @@ class Session:
     cancel_requested: bool = False  # set by POST /api/cancel; the running job stops at its next step
     job: dict[str, Any] | None = field(default=None, repr=False)  # current / last job: state and result
     model_version: int = 0  # bumped whenever `model` changes (drillholes first, then with terrain)
+    # packed normalised drillhole tables of the loaded model, for terrain retry / another area
+    # (engine.terrain_update) - memory only, dropped with the model; at most a few sessions keep one
+    terrain_ctx: Any = field(default=None, repr=False)
     busy: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
@@ -46,6 +49,7 @@ class Session:
 
     def clear_data(self) -> None:
         self.model = None
+        self.terrain_ctx = None
         self.request = None
         self.progress = {}
         self.job = None

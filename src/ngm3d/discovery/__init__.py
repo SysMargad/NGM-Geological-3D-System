@@ -25,6 +25,7 @@ class DiscoveryResult:
     content_sha256: dict[str, str] = field(default_factory=dict)
     # files Google Drive did not let us read (exact error per file); the run continues without them
     access_issues: list[dict] = field(default_factory=list)
+    not_read: int = 0  # files not read because the stage time budget was reached (reported)
 
     def by_kind(self, kind: str) -> list[RawTable]:
         return [t for t in self.tables if t.kind == kind]
@@ -88,13 +89,15 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
              column_map: Callable[[SourceFile], dict[str, str]] | None = None,
              kind_for: Callable[[SourceFile, str | None], str | None] | None = None,
              on_file: Callable[[int, int, SourceFile], None] | None = None,
-             limits: TableLimits | None = None) -> DiscoveryResult:
+             limits: TableLimits | None = None, stop: Callable[[], bool] | None = None) -> DiscoveryResult:
     """Read every tabular file in memory and locate its tables - one file and one sheet at a time.
 
     column_map / kind_for apply user-confirmed column roles and table kinds (schema mapping);
     on_file(i, n, file) reports progress. File bytes are released after parsing. A file or sheet
     beyond the limits (TableLimits) is reported with the exact limitation, never truncated; a
-    sheet that cannot be parsed is reported and the other sheets and files are still read."""
+    sheet that cannot be parsed is reported and the other sheets and files are still read.
+    `stop()` true (stage time budget): the files not read yet are reported as
+    NOT_READ_TIME_BUDGET (listed, never silently dropped) and the tables read so far are used."""
     from ..parsers.pxrf_adapters import select_adapter
 
     matcher = matcher or default_matcher()
@@ -111,6 +114,15 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
     queue: list[tuple[SourceFile, Callable[[], bytes] | bytes | None]] = [(f, None) for f in files]
     done = 0
     while queue:
+        if stop is not None and stop():
+            for sf, _ in queue:
+                result.file_reports.append({"file_id": sf.file_id, "path": sf.full_path, "mime_type": sf.mime_type,
+                                            "status": "NOT_READ_TIME_BUDGET", "tables": [],
+                                            "limit": "Not read: the stage time budget was reached (retry with a "
+                                                     "narrower link or the hole filter)."})
+            result.not_read += len(queue)
+            queue.clear()
+            break
         sf, data = queue.pop(0)
         done += 1
         if on_file:

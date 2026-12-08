@@ -42,6 +42,8 @@ class InMemoryConnector(SourceConnector):
         self.modified_time = modified_time
         self.fetch_count = 0
         self.range_bytes = 0  # bytes served by fetch_range (tests check that rasters are read in parts)
+        self.list_calls = 0  # recursive listings served (tests check targeted discovery)
+        self.counters = {"requests": 0, "downloads": 0, "bytes": 0}
 
     def resolve(self, url: str) -> SourceRoot:
         ref = parse_drive_url(url)
@@ -51,7 +53,11 @@ class InMemoryConnector(SourceConnector):
             raise SourceAccessError("ACCESS_DENIED", "Access denied to the source folder")
         return SourceRoot(self.source_type, self.folder_id, self.folder_name, "folder", url)
 
+    def metrics(self) -> dict:
+        return dict(self.counters)
+
     def list_files(self, root: SourceRoot) -> list[SourceFile]:
+        self.list_calls += 1
         out = []
         for full, data in sorted(self.files.items()):
             p = PurePosixPath(full)
@@ -71,9 +77,15 @@ class InMemoryConnector(SourceConnector):
         key = source_file.full_path
         if source_file.mime_type == GOOGLE_SHEET_MIME:
             key += ".gsheet"
-        return self.files[key]
+        data = self.files[key]
+        self.counters["requests"] += 1
+        self.counters["downloads"] += 1
+        self.counters["bytes"] += len(data)
+        return data
 
     def fetch_range(self, source_file: SourceFile, start: int, end: int) -> bytes:
         data = self.files[source_file.full_path][start:end + 1]
         self.range_bytes += len(data)
+        self.counters["requests"] += 1
+        self.counters["bytes"] += len(data)
         return data

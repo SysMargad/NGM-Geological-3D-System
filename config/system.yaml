@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 4.3.0
+engine_version: 4.4.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -85,6 +85,12 @@ server:
   # for the page to collect this long (session memory only).
   max_job_minutes: 20
   job_result_minutes: 15
+  # Terrain retry / "Load terrain" for another area (v4.4): the normalised drillhole tables of the
+  # last import are kept compressed in that session's memory (never on disk) so terrain can be added
+  # without re-reading the drillhole files. At most this many sessions keep such a context, each at
+  # most this large; older contexts are dropped (the next terrain request then asks for a new import).
+  max_terrain_contexts: 2
+  terrain_context_max_mb: 48
   max_request_kb: 256
 
 discovery:
@@ -116,6 +122,29 @@ discovery:
                              "collar", "collars", "survey", "surveys", "downhole", "drone", "uav", "dem", "dtm",
                              "dsm", "ortho", "orthophoto", "orthophotos", "orthomosaic", "dom", "lidar", "raw",
                              "өрөмдлөг", "өрөм", "цооног", "дрон", "ортофото"]
+  # Targeted discovery (v4.4, discovery/targeted.py). A link to a master project or an acquisition
+  # folder is not scanned in full: container folders are listed down to `locate_depth` levels to
+  # find the drilling folder(s), which are then read first (drillhole model); terrain folders
+  # (drone, DEM, orthophoto, raw spatial data) are listed after the model is shown, for rasters
+  # only; other acquisition topics (mapping, geophysics, laboratory...) are not entered.
+  targeted:
+    locate_depth: 4
+    locate_max_folders: 60
+    drilling_folder_keywords: ["drilling", "drill", "drillhole", "drillholes", "borehole", "boreholes",
+                               "өрөмдлөг", "өрөм", "цооног"]
+    # sub-folder names that show a folder is itself a drilling folder (its data lives right there)
+    drillhole_data_keywords: ["pxrf", "xrf", "collar", "collars", "downhole", "survey", "surveys", "logging",
+                              "коллар"]
+    terrain_folder_keywords: ["drone", "uav", "dem", "dtm", "dsm", "ortho", "orthophoto", "orthophotos",
+                              "orthomosaic", "dom", "lidar", "topography", "topo", "photogrammetry", "дрон",
+                              "ортофото", "рельеф"]
+    raw_folder_keywords: ["raw", "raw data", "rawdata", "түүхий"]
+    # topics that are not drillhole or terrain data, in addition to other_acquisition_keywords (only
+    # used to decide which folders of a master/acquisition folder are entered - not inside drilling)
+    other_topic_keywords: ["laboratory", "lab", "labs", "лаборатори", "sampling", "дээж"]
+    # a terrain-folder listing page that is at least this share photos/video (and has more pages)
+    # is a photo folder: its remaining pages are not listed (reported with the photo count)
+    photo_folder_share: 0.9
   # Other acquisition topics: listed (metadata) but only files relevant to drillholes or terrain
   # (relevant_file_keywords in the file or folder name) are read.
   other_acquisition_keywords: ["mapping", "map", "maps", "trench", "trenches", "trenching", "канава", "шурф", "pit",
@@ -136,6 +165,20 @@ discovery:
                     ".tif", ".tiff", ".img", ".ecw", ".jp2", ".sid", ".vrt",
                     ".ovr", ".tfw", ".tifw", ".tiffw", ".prj", ".ige", ".rrd", ".rde", ".msk", ".wld", ".eww",
                     ".ers", ".xml", ".kml", ".kmz", ".geojson", ".gpkg", ".shp", ".las", ".laz"]
+
+# Independent time budgets per processing stage (v4.4, engine.StageClock). A stage that reaches its
+# budget stops safely: what it produced is kept and the run is PARTIAL_SUCCESS with the stage named
+# as incomplete (terrain can be retried without re-reading the drillhole files). The overall job
+# limit (server.max_job_minutes) is never raised by these; `reserve_s` is the time a stage leaves
+# for the stages after it.
+stages:
+  discover_drillholes: {budget_s: 420, reserve_s: 300}
+  read_tables: {budget_s: 480, reserve_s: 120}
+  terrain_search: {budget_s: 150, reserve_s: 20}
+  terrain_inspect: {budget_s: 90, reserve_s: 20}
+  terrain_dem: {budget_s: 120, reserve_s: 15}
+  terrain_ortho: {budget_s: 90, reserve_s: 10}
+  min_terrain_s: 45   # terrain is not started with less time than this left in the job
 
 terrain:
   # Real terrain only: DEM/DTM/DSM geometry and RGB orthophoto texture read from the source.

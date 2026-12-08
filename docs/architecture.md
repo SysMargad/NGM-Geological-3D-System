@@ -50,6 +50,15 @@ GET /api/model | model_config | qaqc | manifest | schema | report | audit | disc
 | `cli.py` | `serve`, `demo`, `check-source`, `process` (counts only), `scan-secrets`, `check-repo` |
 
 ## Master project discovery
+**v4.4 — targeted.** `discovery/targeted.py` plans the scan from folder names before anything is
+read: the drilling folder(s) are listed and read first (stage A/B), the drillhole model is
+published (C), then terrain folders (drone, DEM, ortho, raw data) are listed for rasters only (D)
+and read for the selected area (E/F), and DEM-derived collar elevations update the model (G).
+`engine.StageClock` gives each stage its own deadline inside the job limit; a stopped stage
+reports what it did not do. `engine.terrain_update` re-runs D–G from the packed normalised tables
+kept in the session (`process(..., retain=True)`). The v4.0 description below applies to the
+full-scan fallback (no drilling folder found); since v4.3 one folder is listed per request.
+
 One link to the project's top folder. `list_tree` lists many folders per Drive request
 (`'a' in parents or 'b' in parents …`), excludes photos/video/audio in the query itself, does not
 enter budget/finance/contract folders (`discovery.skip_folder_keywords`), follows folder shortcuts

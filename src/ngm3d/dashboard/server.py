@@ -17,11 +17,13 @@ Routes
   POST /api/refresh           re-read current link    POST /api/clear      drop the loaded dataset
   POST /api/cancel            stop the running job (nothing is stored)
   POST /api/drive-test        Google Drive connection test {source_url}: six minimal steps, signed-in user only
+  POST /api/terrain           retry terrain / load another area's terrain {area?, async?} - drillhole files not re-read
   POST /api/logout            sign out (token revoked, session destroyed)
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -30,6 +32,7 @@ import secrets
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from dataclasses import dataclass
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,7 +44,7 @@ from ..cloud_guard import require_cloud
 from ..connectors.base import SourceAccessError, SourceConnector
 from ..connectors.urls import InvalidSourceURL, parse_drive_url
 from ..engine import (RESOLUTIONS, STAGES, ModelResult, ProcessRequest, code_location, process, public_diagnostic,
-                      sanitize_mapping)
+                      sanitize_mapping, terrain_update)
 from ..util import scrub_secrets
 from .auth import DRIVE_READONLY, WRITE_SCOPES, AuthError, AuthSettings, ConfigError, GoogleOAuth, iap_identity
 from .sessions import Session, SessionLimitError, SessionStore
@@ -75,10 +78,24 @@ ERROR_HTTP = {"INVALID_URL": 400, "NOT_A_FOLDER": 400, "NOT_SIGNED_IN": 401, "AU
               "APP_NOT_AUTHORIZED": 403, "DOMAIN_POLICY": 403, "DOWNLOAD_RESTRICTED": 403,
               "DOWNLOAD_QUOTA_EXCEEDED": 429, "SHORTCUT_BROKEN": 422, "RANGE_UNSUPPORTED": 422,
               # this server's own limits (memory of the instance, processing time)
-              "OUT_OF_MEMORY": 503, "TIME_LIMIT": 503}
+              "OUT_OF_MEMORY": 503, "TIME_LIMIT": 503, "NO_TERRAIN_CONTEXT": 409}
 AUDIT_KEYS = ("holes_discovered", "holes_absolute_3d", "holes_relative_only", "holes_excluded", "holes_filtered_out",
               "holes_by_exclusion_reason", "collars_dem_derived", "collars_measured_elevation")
 _HOLE_TOKEN = re.compile(r"^[A-Za-z0-9*?_.\-]{1,40}$")
+
+
+_ASSET_RE = re.compile(rb'(src|href)="(static/[A-Za-z0-9_.-]+\.(?:js|css))"')
+
+
+def _versioned_assets(html: bytes) -> bytes:
+    def ver(m: "re.Match[bytes]") -> bytes:
+        name = m.group(2).decode()
+        try:
+            digest = hashlib.sha256((STATIC_DIR / name[len("static/"):]).read_bytes()).hexdigest()[:12]
+        except OSError:
+            return m.group(0)
+        return m.group(1) + b'="' + m.group(2) + b"?v=" + digest.encode() + b'"'
+    return _ASSET_RE.sub(ver, html)
 
 
 def plotly_js_path() -> Path | None:
@@ -111,8 +128,10 @@ class ServerConfig:
     max_sessions: int = 20
     max_jobs: int = 1
     max_body: int = 256 * 1024
-    max_job_seconds: float = 20 * 60  # a job is stopped (and reported) after this long
+    max_job_seconds: float = 20 * 60  # every stage ends inside this (engine.StageClock); hard stop after it
     job_result_seconds: float = 15 * 60  # a finished background job's answer is kept this long
+    max_terrain_contexts: int = 2  # sessions that keep a terrain-retry context (memory bound)
+    hard_stop_grace_s: float = 60  # a single step that overruns the job limit is stopped after this
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "ServerConfig":
@@ -131,7 +150,8 @@ class ServerConfig:
                    max_jobs=int(num("NGM_MAX_CONCURRENT_JOBS", srv.get("max_concurrent_jobs", 1))),
                    max_body=int(srv.get("max_request_kb", 256)) * 1024,
                    max_job_seconds=num("NGM_MAX_JOB_MINUTES", srv.get("max_job_minutes", 20)) * 60,
-                   job_result_seconds=float(srv.get("job_result_minutes", 15)) * 60)
+                   job_result_seconds=float(srv.get("job_result_minutes", 15)) * 60,
+                   max_terrain_contexts=int(srv.get("max_terrain_contexts", 2)))
 
 
 ConnectorFactory = Callable[[Session], SourceConnector]
@@ -157,6 +177,27 @@ class App:
         self.store = store if store is not None else SessionStore(cfg.idle_seconds, cfg.max_age_seconds,
                                                                   cfg.max_sessions)
         self.jobs = threading.BoundedSemaphore(max(1, cfg.max_jobs))
+        # sessions holding a terrain-retry context, oldest first (at most cfg.max_terrain_contexts)
+        self.contexts: OrderedDict[str, Session] = OrderedDict()
+        self.contexts_lock = threading.Lock()
+
+    def keep_context(self, s: Session, ctx: dict | None) -> None:
+        """Store a session's terrain-retry context; the oldest other context is dropped when the
+        server already holds the maximum (memory of a small instance)."""
+        with self.contexts_lock:
+            for sid in [k for k, v in self.contexts.items() if v is s]:
+                self.contexts.pop(sid, None)
+            s.terrain_ctx = ctx
+            if ctx is None:
+                return
+            self.contexts[s.sid] = s
+            while len(self.contexts) > max(0, self.cfg.max_terrain_contexts):
+                _, old = self.contexts.popitem(last=False)
+                if old is not s:
+                    old.terrain_ctx = None
+                    log.info("terrain context dropped (server limit)")
+            if max(0, self.cfg.max_terrain_contexts) == 0:
+                s.terrain_ctx = None
 
     @property
     def mode(self) -> str:
@@ -272,15 +313,22 @@ class Handler(BaseHTTPRequestHandler):
     def _redirect(self, location: str) -> None:
         self._send(302, b"", "text/plain; charset=utf-8", headers={"Location": location})
 
-    def _static(self, name: str) -> None:
+    def _static(self, name: str, versioned: bool = False) -> None:
         target = (STATIC_DIR / name).resolve()
         if target.parent != STATIC_DIR.resolve() or not target.is_file():
             return self._json(404, {"error": "not found"})
         ctype = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}.get(target.suffix,
                                                                                "application/octet-stream")
-        cache = NO_STORE if target.suffix == ".html" else "private, max-age=3600"
-        self._send(200, target.read_bytes(), ctype, cache)
+        body = target.read_bytes()
+        if target.suffix == ".html":
+            # every script / stylesheet URL carries its content hash: a new deployment is never mixed
+            # with an older cached file (v4.3 showed the raw key "drive_test" for that reason)
+            body = _versioned_assets(body)
+            cache = NO_STORE
+        else:
+            cache = "private, max-age=31536000, immutable" if versioned else "no-cache"
+        self._send(200, body, ctype, cache)
 
     # ------------------------------------------------------------------ sessions
     def _session(self, create: bool = False) -> Session | None:
@@ -324,7 +372,7 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/", "/index.html"):
                 return self._static("index.html")
             if path.startswith("/static/"):
-                return self._static(path[len("/static/"):])
+                return self._static(path[len("/static/"):], versioned=url.query.startswith("v="))
             if path == "/vendor/plotly.min.js":
                 p = plotly_js_path()
                 if not p:
@@ -418,7 +466,9 @@ class Handler(BaseHTTPRequestHandler):
                 "schema_pending": sum(1 for i in m.schema.get("items", []) if i.get("blocking")),
                 "synthetic": m.source.get("type") == "memory_fixture", "timings": m.timings,
                 "phase": m.phase, "model_version": s.model_version if s else 0,
-                "diagnostic_id": (m.diagnostic or {}).get("id")}
+                "diagnostic_id": (m.diagnostic or {}).get("id"),
+                # terrain can be retried / loaded for another area without re-reading the drillholes
+                "terrain_retry": bool(getattr(s, "terrain_ctx", None)) and m.phase == "complete"}
 
     # ------------------------------------------------------------------ OAuth
     def _login(self) -> None:
@@ -508,6 +558,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._run_job(s, dict(s.request), refresh=True, background=body.get("async") is True)
             if path == "/api/drive-test":
                 return self._drive_test(body, s)
+            if path == "/api/terrain":
+                if not s.model or not s.model.ok:
+                    return self._json(409, {"ok": False, "error_code": "NOTHING_LOADED",
+                                            "message": "No drillhole model is loaded; generate a model first."})
+                if not getattr(s, "terrain_ctx", None):
+                    return self._json(409, {"ok": False, "error_code": "NO_TERRAIN_CONTEXT",
+                                            "message": "The drillhole context of this model is no longer held in "
+                                                       "server memory (server limit or restart). Generate the model "
+                                                       "again to load terrain."})
+                area = _clean(body.get("area"), 200) or None
+                return self._run_job(s, dict(s.request or {}), refresh=False, background=body.get("async") is True,
+                                     kind="terrain", area=area)
             if path == "/api/cancel":
                 running = s.busy.locked()
                 s.cancel_requested = running
@@ -579,7 +641,8 @@ class Handler(BaseHTTPRequestHandler):
                 app.testing.discard(s.sid)
         return self._json(200, {"ok": True, **report})
 
-    def _run_job(self, s: Session, req: dict[str, Any], refresh: bool, background: bool = False) -> None:
+    def _run_job(self, s: Session, req: dict[str, Any], refresh: bool, background: bool = False,
+                 kind: str = "import", area: str | None = None) -> None:
         app = self.app
         if not s.busy.acquire(blocking=False):
             return self._json(409, {"ok": False, "error_code": "BUSY",
@@ -590,7 +653,7 @@ class Handler(BaseHTTPRequestHandler):
             if not app.jobs.acquire(blocking=False):
                 return self._json(429, {"ok": False, "error_code": "SERVER_BUSY",
                                         "message": "The server is processing other datasets. Retry in a minute."})
-            job = Job(app, s, req, refresh, connector, background)
+            job = Job(app, s, req, refresh, connector, background, kind=kind, area=area)
             if background:
                 threading.Thread(target=job.run_detached, name="ngm3d-job", daemon=True).start()
                 handed_off = True  # the job thread releases the session and the job slot
@@ -633,9 +696,10 @@ class Job:
     Everything it holds lives in the session's memory only."""
 
     def __init__(self, app: App, s: Session, req: dict[str, Any], refresh: bool, connector: SourceConnector,
-                 background: bool):
+                 background: bool, kind: str = "import", area: str | None = None):
         self.app, self.s, self.req, self.refresh, self.connector = app, s, req, refresh, connector
         self.background = background
+        self.kind, self.area = kind, area
         self.id = secrets.token_hex(6)
         self.gen = s.generation
         self.started = time.time()
@@ -645,8 +709,8 @@ class Job:
         self.previous_fp = s.model.manifest.get("fingerprint") if s.model else None
         s.cancel_requested = False
         s.job = {"id": self.id, "state": "running", "phase": None, "http_status": None, "result": None,
-                 "started": self.started, "finished": None, "background": background}
-        self.progress(STAGES[0], None)
+                 "started": self.started, "finished": None, "background": background, "kind": kind}
+        self.progress(STAGES[0] if kind == "import" else "terrain_search", None)
 
     # ------------------------------------------------------------------ callbacks from the engine
     def current(self) -> bool:
@@ -656,10 +720,12 @@ class Job:
         if self.s.generation == self.gen:
             self.s.progress = {"running": True, "stage": stage, "detail": detail, "stages": list(STAGES),
                                "started": self.started, "job_id": self.id, "phase": self.phase,
-                               "model_version": self.s.model_version}
+                               "model_version": self.s.model_version, "kind": self.kind}
 
     def cancelled(self) -> bool:
-        if time.time() > self.deadline:
+        # the stages end inside the deadline on their own (engine.StageClock); this is the hard stop
+        # for a single step that overruns it (e.g. one very slow download)
+        if time.time() > self.deadline + self.app.cfg.hard_stop_grace_s:
             self.timed_out = True
             return True
         return self.s.cancel_requested or self.s.generation != self.gen
@@ -669,6 +735,7 @@ class Job:
         if not self.current():
             return
         res.release_tables()
+        self.app.keep_context(self.s, None)  # the previous model's terrain context goes with it
         self.s.model, self.s.request = res, self.req
         self.s.model_version += 1
         self.phase = "drillholes"
@@ -680,8 +747,13 @@ class Job:
     # ------------------------------------------------------------------ run
     def run(self) -> tuple[int, dict[str, Any]]:
         try:
-            result = process(self.connector, ProcessRequest(**self.req), self.progress, cancelled=self.cancelled,
-                             on_model=self.on_model if self.background else None)
+            if self.kind == "terrain":
+                result = terrain_update(self.connector, self.s.terrain_ctx, self.area, self.progress,
+                                        cancelled=self.cancelled, deadline=self.deadline)
+            else:
+                result = process(self.connector, ProcessRequest(**self.req), self.progress, cancelled=self.cancelled,
+                                 on_model=self.on_model if self.background else None, deadline=self.deadline,
+                                 area=self.area, retain=self.app.cfg.max_terrain_contexts > 0)
         finally:
             self.app.jobs.release()
         return self.finish(result)
@@ -734,8 +806,11 @@ class Job:
         failure_extra: dict[str, Any] = {}
         if result.ok:
             result.release_tables()
+            ctx, result.retained = result.retained, None
             s.model, s.request, replaced = result, req, True  # previous model dropped only now
             s.model_version += 1
+            if ctx is not None or self.kind == "import":
+                self.app.keep_context(s, ctx)  # a new import replaces (or drops) the terrain context
         elif result.status in ("NEEDS_MAPPING", "NO_MODEL"):
             failure_extra = {"schema": result.schema, "report": result.report_md,
                              "discovery": result.manifest.get("discovery", []),
@@ -755,9 +830,10 @@ class Job:
                 if self.refresh and replaced else None, "model": Handler._model_info(s),
                 "diagnostic": public_diagnostic(diag), **failure_extra}
         code = 200 if result.ok else ERROR_HTTP.get(result.error_code or "", 422)
-        log.info("process status=%s code=%s http=%s diag=%s job=%s phase=%s seconds=%.1f background=%s",
-                 result.status, result.error_code, code, diag.get("id"), self.id, self.phase or "-", seconds,
-                 self.background)
+        log.info("process status=%s code=%s http=%s diag=%s job=%s kind=%s phase=%s seconds=%.1f background=%s "
+                 "incomplete=%s", result.status, result.error_code, code, diag.get("id"), self.id, self.kind,
+                 self.phase or "-", seconds, self.background,
+                 ",".join((result.summary or {}).get("incomplete_stages") or []) or "-")
         return code, body
 
 

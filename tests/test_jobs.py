@@ -129,6 +129,7 @@ def test_time_limit_before_the_model_is_reported(server, monkeypatch):
     monkeypatch.setattr(engine, "discover", slow_discover)
     srv, base = server
     srv.app.cfg.max_job_seconds = 0.3
+    srv.app.cfg.hard_stop_grace_s = 0  # one step overruns the job limit: the hard stop ends it
     b = Browser(base)
     start_job(b)
     wait_for(b, job_done)

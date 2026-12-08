@@ -282,7 +282,7 @@ def test_busy_session_and_clear_during_processing(start):
     th.start()
     assert slow.entered.wait(10)
     code, prog = a.json("/api/progress")
-    assert prog["running"] and prog["stage"] == "discover_files"
+    assert prog["running"] and prog["stage"] == "discover_drillholes"
     code, r = a.post("/api/process", {"source_url": syn.ALPHA_URL})
     assert code == 409 and r["error_code"] == "BUSY"
     code, r = other.post("/api/process", {"source_url": syn.ALPHA_URL})
@@ -340,7 +340,12 @@ def test_security_and_cache_headers(start):
     cookie = hdrs["Set-Cookie"]
     assert "HttpOnly" in cookie and "SameSite=Lax" in cookie and "Secure" in cookie
     code, hdrs, _ = b.req("/static/app.js")
-    assert code == 200 and hdrs["Cache-Control"].startswith("private")  # code only, no data
+    assert code == 200 and hdrs["Cache-Control"] == "no-cache"  # code only, no data; revalidated
+    code, hdrs, page = b.req("/")
+    m = re.search(r'src="static/i18n\.js\?v=([0-9a-f]{12})"', page.decode() if isinstance(page, bytes) else page)
+    assert m, "the page loads its scripts by content version (no stale i18n after a deployment)"
+    code, hdrs, _ = b.req(f"/static/i18n.js?v={m.group(1)}")
+    assert code == 200 and "immutable" in hdrs["Cache-Control"] and "private" in hdrs["Cache-Control"]
     code, _, body = b.req("/vendor/plotly.min.js")
     assert code == 200 and len(body) > 1_000_000
     assert b.json("/healthz") == (200, {"ok": True, "template": "NGM-3D-v1"})

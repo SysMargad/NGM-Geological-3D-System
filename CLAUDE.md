@@ -41,6 +41,10 @@
   read-only rasterio opener over Drive ranges, patches, DEM-derived elevations) → `validation/`
   (QA/QC, completeness, `audit.py` hole inclusion, report) → `trajectory/` → `visualization/`
   → `dashboard/` (`server.py` API, `sessions.py`, `auth.py` OAuth/IAP, `demo.py`, `static/` page).
+- v4.4: `discovery/targeted.py` (plan from folder names: drilling first, terrain deferred, other
+  topics not entered); `engine.StageClock` (stage budgets A–G, config `stages`) and
+  `engine.terrain_update` (terrain retry from packed tables in the session — never pickle, never
+  disk). A stage that stops reports what it did not do; never report an unlisted folder as empty.
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

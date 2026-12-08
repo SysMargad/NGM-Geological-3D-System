@@ -249,6 +249,41 @@ the cause of a production failure:
 3. `category=memory` / `OUT_OF_MEMORY` → see *Memory limits*; `category=internal` → a defect: send
    the line (it holds no data) to the maintainer.
 
+## Targeted discovery and stage budgets (v4.4)
+
+One link (master project, acquisition or drilling folder). The *Discovery plan* in *Discovery &
+Processing* shows how it was read: **targeted** (drilling folder found and read first), **drilling
+folder** (the link itself), or **full scan** (no drilling folder found). Terrain folders are listed
+after the model; other-topic folders are named but not entered.
+
+Stages and budgets (`stages` in `config/system.yaml`; seconds, within the 20-minute job limit):
+
+| Stage | Steps | Budget / reserve for later stages |
+|---|---|---|
+| A Drillhole discovery | locate + list drilling folder(s) | 420 / 300 |
+| B Collar and pXRF | read tables (collar, survey first) | 480 / 120 |
+| C Model publication | build + publish the drillhole model | — |
+| D Terrain discovery | list terrain folders, raster metadata | 150 + 90 |
+| E DEM / F Orthophoto | windows for the selected area | 120 / 90 |
+| G Collar elevations | DEM sampling, model update | — |
+
+A stage at its budget stops and the run is *Partial success* with the stage named (*Discovery &
+Processing → Performance by stage*). Terrain that did not finish: **Retry terrain**; another
+area: choose it in *Area* and **Load terrain** — the drillhole files are not read again. If the
+button says the context is gone (server restart or limit), generate the model again.
+
+Log lines (counts only) for each run:
+
+```
+stage diag=1a2b3c4d run=import key=A name=drillhole_discovery status=DONE seconds=41.2 requests=118
+    retries=0 rate_limited=0 backend_errors=0 retry_wait_s=0.0 throttle_wait_s=11.8 api_s=27.3
+    compute_s=2.1 folders=96 files=208 downloads=0 mb=0.0 peak_mb=180.5
+```
+
+For a slow or stopped import send the `stage diag=<ID>` and `run diag=<ID>` lines: `api_s` /
+`throttle_wait_s` / `retry_wait_s` (Google latency, pacing, retries) against `compute_s`
+(parsing, rasters, serialisation) show where the time goes.
+
 ## Terrain statuses (Discovery / Data Completeness tabs)
 
 | Raster status | Meaning / action |

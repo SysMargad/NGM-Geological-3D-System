@@ -70,7 +70,7 @@ def test_terrain_failure_keeps_the_drillhole_model(monkeypatch, caplog):
     assert res.terrain_report["status"] == "FAILED" and res.summary["terrain_status"] == "FAILED"
     assert res.summary["run_status"] == "PARTIAL_SUCCESS"
     d = res.diagnostic["terrain"]
-    assert d["exception_type"] == "RuntimeError" and d["stage"] == "terrain" and d["id"] == res.diagnostic["id"]
+    assert d["exception_type"] == "RuntimeError" and d["stage"].startswith("terrain") and d["id"] == res.diagnostic["id"]
     assert any("engine.py" in loc for loc in d["location"])
     assert f"diagnostic ID {d['id']}" in res.message
     steps = {s["key"]: s["state"] for s in res.discovery["steps"]}

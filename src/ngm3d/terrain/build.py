@@ -52,6 +52,11 @@ class TerrainResult:
     bytes_read: int = 0
     requests: int = 0
     seconds: float = 0.0
+    # v4.4 area-based loading: every collar group (terrain patch candidate) and whether its terrain
+    # was loaded in this session; per-phase time and bytes (inspection, DEM, orthophoto)
+    groups: list[dict[str, Any]] = field(default_factory=list)
+    phases: dict[str, dict[str, float]] = field(default_factory=dict)
+    incomplete: list[str] = field(default_factory=list)  # phases stopped by their time budget
 
     def report(self) -> dict[str, Any]:
         """Everything except the grids (for the terrain source report)."""
@@ -60,7 +65,8 @@ class TerrainResult:
                 "samples": self.samples, "filled": self.filled, "hints": self.hints,
                 "patches": [{k: v for k, v in p.items() if k not in ("z", "rgb", "a", "hs")} for p in self.patches],
                 "bytes_read_mb": round(self.bytes_read / 1048576, 1), "requests": self.requests,
-                "seconds": round(self.seconds, 1)}
+                "seconds": round(self.seconds, 1), "groups": self.groups, "phases": self.phases,
+                "incomplete": self.incomplete}
 
     def payload(self) -> dict[str, Any]:
         return {"status": self.status, "patches": self.patches}
@@ -183,8 +189,15 @@ def _decide_role(content: str, nrole: str | None, basis: str, override: str | No
 class _Builder:
     def __init__(self, connector, files: list[SourceFile], collars: pd.DataFrame, crs: dict[str, Any],
                  roles: dict[str, str], progress: Callable[[str], None] | None,
-                 cancelled: Callable[[], bool] | None):
+                 cancelled: Callable[[], bool] | None, area_holes: set[str] | None = None,
+                 phase: Callable[[str], None] | None = None, deadline: Callable[[str], float] | None = None):
         self.cfg = tcfg()
+        self.area_holes = set(area_holes) if area_holes else None
+        self.phase_cb = phase or (lambda name: None)
+        self.deadline_for = deadline
+        self._phase: str | None = None
+        self._phase_t0 = 0.0
+        self._phase_b0 = 0
         self.connector, self.files, self.collars, self.crs_info = connector, files, collars, crs or {}
         self.roles = roles or {}
         self.progress = progress or (lambda detail: None)
@@ -195,6 +208,25 @@ class _Builder:
         self.res = TerrainResult()
         self.meta: dict[str, dict[str, Any]] = {}  # file_id -> internal info (crs object, sidecars)
         self.n_groups = 0
+        self.t_end = self.budget.deadline  # the whole terrain read never runs past terrain.max_seconds
+
+    def phase(self, name: str | None) -> None:
+        """Switch the terrain phase: its own deadline (engine StageClock), time and bytes recorded."""
+        now = time.monotonic()
+        if self._phase:
+            p = self.res.phases.setdefault(self._phase, {"seconds": 0.0, "bytes": 0})
+            p["seconds"] = round(p["seconds"] + now - self._phase_t0, 3)
+            p["bytes"] += self.budget.used - self._phase_b0
+            if now > self.budget.deadline and self._phase not in self.res.incomplete:
+                self.res.incomplete.append(self._phase)
+        self._phase, self._phase_t0, self._phase_b0 = name, now, self.budget.used
+        if name:
+            self.budget.deadline = min(self.t_end, self.deadline_for(name)) if self.deadline_for else self.t_end
+            self.phase_cb(name)
+
+    def note_limit(self, code: str) -> None:
+        if code == "TIME_LIMIT" and self._phase and self._phase not in self.res.incomplete:
+            self.res.incomplete.append(self._phase)
 
     # .................................................................. inventory
     def inventory(self) -> list[SourceFile]:
@@ -234,6 +266,11 @@ class _Builder:
             "user_role": self.roles.get(f.file_id, ""), "status": "", "content": "", "role": "",
             "crs": None, "crs_source": "", "vertical_datum": None, "alignment": "", "collars_in_bounds": 0,
             "collars_valid": 0, "used_for": [], "note": ""}
+        if nrole == "derived" and self.roles.get(f.file_id) not in ("dem", "dsm", "ortho"):
+            # FeOx / spectral index / geophysics / classification by its name: never terrain - not opened
+            row.update(status="DERIVED_PRODUCT", note="thematic or derived product by its name (not elevation "
+                                                      "or orthophoto) - not opened")
+            return row
         why = unsupported_format(f)
         if why:
             row.update(status="DRIVER_UNAVAILABLE",
@@ -307,12 +344,14 @@ class _Builder:
         except ReadLimit as exc:
             if exc.code == "CANCELLED":
                 raise
+            self.note_limit(exc.code)
             row.update(status=exc.code, note="stopped by the terrain read limit")
         except Exception as exc:
             err = self.rio.error_of(f)
             if isinstance(err, ReadLimit):
                 if err.code == "CANCELLED":
                     raise err
+                self.note_limit(err.code)
                 row.update(status=err.code, note="stopped by the terrain read limit")
             elif err is not None and err.__class__.__name__ == "SourceAccessError":
                 # Google Drive refused or failed the ranged read: the actual code and reason, not "unreadable"
@@ -408,6 +447,7 @@ class _Builder:
             except ReadLimit as exc:
                 if exc.code == "CANCELLED":
                     raise
+                self.note_limit(exc.code)
                 notes.append(f"{name}: {exc.code}")
                 self.meta[fid]["row"]["note"] = (
                     f"{exc.code}: the area window needs more than the remaining read budget "
@@ -468,6 +508,7 @@ class _Builder:
             res.status = "NO_TERRAIN"
             res.message = "No DEM/DTM/DSM or orthophoto raster was found in the project folder."
             return self._done(t0)
+        self.phase("terrain_inspect")
         limit = int(self.cfg.get("max_rasters_inspected", 16))
         for k, f in enumerate(rasters):
             self.progress(f"{k + 1}/{len(rasters)}")
@@ -494,9 +535,14 @@ class _Builder:
             res.message = "No terrain raster both passed the content check and covers a collar in a known CRS."
             return self._done(t0)
 
+        self.phase("terrain_elevations")
         self._sample_collars(usable)
         self._patches(usable, pts, collar_crs)
-        if not res.patches:
+        self.phase(None)
+        if not res.patches and self.area_holes is not None and not any(g["selected"] for g in res.groups):
+            res.status = "NOT_ALIGNED"
+            res.message = "No collar of the selected area lies inside a terrain raster."
+        elif not res.patches:
             res.status = "NOT_ALIGNED"
             res.message = "Terrain rasters cover the collars, but no terrain could be read within the limits."
         else:
@@ -508,6 +554,10 @@ class _Builder:
                 for p in res.patches)
             if len(res.patches) < self.n_groups:
                 res.message += f"; {self.n_groups - len(res.patches)} collar group(s) without terrain"
+        later = [g for g in res.groups if not g["selected"]]
+        if later:
+            res.message += (f"; terrain of {len(later)} other collar group(s) is not loaded yet (Load terrain "
+                            "for another area)")
         return self._done(t0)
 
     def _dist(self, collar_crs) -> float:
@@ -568,12 +618,23 @@ class _Builder:
         res = self.res
         groups = _cluster([(p[0], p[1], p[2]) for p in pts], self._dist(collar_crs))
         max_p = int(self.cfg.get("max_patches", 6))
-        self.n_groups = min(len(groups), max_p)
+        covered = {h for r in usable for h in self.meta[r["file_id"]].get("valid", {})}
+        # area-based loading: only the selected area's collar group(s) are read now (default: the
+        # largest group); the others are listed and loaded on request ("Load terrain")
+        sel = set(self.area_holes) if self.area_holes is not None else None
+        for gi, g in enumerate(groups[:max_p]):
+            holes = sorted(pts[i][0] for i in g)
+            chosen = (gi == 0) if sel is None else bool(sel & set(holes))
+            res.groups.append({"id": f"T{gi + 1}", "holes": holes, "selected": chosen,
+                               "covered": sum(1 for h in holes if h in covered), "loaded": False})
+        self.n_groups = sum(1 for g in res.groups if g["selected"])
         unit = 1 / 111320.0 if collar_crs.is_geographic else 1.0
         total_cells = 400_000
         gmax = int(self.cfg.get("grid_max_cells", 320))
         gmax = max(64, min(gmax, int(math.sqrt(total_cells / max(1, min(len(groups), max_p))))))
         for gi, g in enumerate(groups[:max_p]):
+            if not res.groups[gi]["selected"]:
+                continue
             self.progress(f"patch {gi + 1}/{min(len(groups), max_p)}")
             members = [pts[i] for i in g]
             xs, ys = [p[1] for p in members], [p[2] for p in members]
@@ -605,10 +666,12 @@ class _Builder:
             dem_used: list[str] = []
             dem_c = covering(["dem", "dsm"])
             best_role = dem_c[0]["role"] if dem_c else None
+            self.phase("terrain_dem")
             z = self.mosaic([r["file_id"] for r in dem_c if r["role"] == best_role], aoi, transform, (ny, nx),
                             collar_crs, "z", dem_used, notes) if dem_c else None
             tex_used: list[str] = []
             tex_c = covering(["ortho"]) or covering(["hillshade"])
+            self.phase("terrain_ortho")
             rgb = self.mosaic([r["file_id"] for r in tex_c], aoi, transform, (ny, nx), collar_crs, "rgb",
                               tex_used, notes) if tex_c else None
             if z is None and rgb is None:
@@ -638,8 +701,10 @@ class _Builder:
                 patch["rgb"] = _b64(np.nan_to_num(np.moveaxis(rgb, 0, -1), nan=0).clip(0, 255).round())
                 patch["a"] = _b64(ok.astype("uint8") * 255)
             res.patches.append(patch)
+            res.groups[gi]["loaded"] = True
 
     def _done(self, t0: float) -> TerrainResult:
+        self.phase(None)
         self.res.bytes_read = self.budget.used
         self.res.requests = self.budget.requests
         self.res.seconds = time.monotonic() - t0
@@ -663,16 +728,24 @@ def _hillshade(z: np.ndarray, cell: float, azimuth: float = 315.0, altitude: flo
 
 def build_terrain(connector, files: list[SourceFile], collars: pd.DataFrame, crs: dict[str, Any],
                   roles: dict[str, str] | None = None, progress: Callable[[str], None] | None = None,
-                  cancelled: Callable[[], bool] | None = None) -> TerrainResult:
+                  cancelled: Callable[[], bool] | None = None, area_holes: set[str] | None = None,
+                  phase: Callable[[str], None] | None = None,
+                  deadline: Callable[[str], float] | None = None) -> TerrainResult:
     """Never raises for data problems (outcome in TerrainResult.status); re-raises a cancellation
-    as ReadLimit('CANCELLED')."""
+    as ReadLimit('CANCELLED').
+
+    Every raster's metadata is inspected (header + a small sample) and the DEM is sampled at every
+    collar it covers (DEM-derived elevations for the whole project), but DEM and orthophoto windows
+    are read only for the collar group(s) of `area_holes` (default: the largest group) - other
+    areas are loaded on request. `phase(name)` is called at terrain_inspect / terrain_elevations /
+    terrain_dem / terrain_ortho; `deadline(name)` gives each phase its own time limit (monotonic)."""
     if not tcfg().get("enabled", True):
         return TerrainResult(status="DISABLED", message="Terrain is disabled in the configuration.")
     try:
         import rasterio  # noqa: F401
     except ImportError:
         return TerrainResult(status="FAILED", message="Raster support (rasterio/GDAL) is not installed on the server.")
-    b = _Builder(connector, files, collars, crs, roles or {}, progress, cancelled)
+    b = _Builder(connector, files, collars, crs, roles or {}, progress, cancelled, area_holes, phase, deadline)
     try:
         with gdal_env():
             return b.build()
@@ -684,6 +757,8 @@ def build_terrain(connector, files: list[SourceFile], collars: pd.DataFrame, crs
         return b.res
     except Exception as exc:  # terrain must never break the drillhole model
         b.rio.close()
+        if exc.__class__.__name__ == "ProcessingError":  # cancellation from the engine's progress step
+            raise
         log.error("Terrain failed: %s", type(exc).__name__)  # no names or values in logs
         b.res.status, b.res.message = "FAILED", f"Terrain could not be built ({type(exc).__name__})."
         return b.res

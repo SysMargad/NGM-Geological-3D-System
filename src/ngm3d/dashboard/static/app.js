@@ -196,7 +196,8 @@
   async function run(path, body, isRefresh) {
     if (S.busy) return;
     setBusy(true, false);
-    setStatus("busy", t("processing"));
+    if (isRefresh === "terrain") showProgress(false); // the drillhole model stays usable while terrain is added
+    setStatus("busy", t(isRefresh === "terrain" ? "terrain_running" : "processing"));
     let res;
     try {
       res = await apiPost(path, Object.assign({}, body, { async: true }));
@@ -251,7 +252,7 @@
       if (!isRefresh) S.tab = "discovery"; // show what the run discovered first
       try { await loadModel(); }
       catch (e) { setStatus("error", t("model_load_failed")); return; }
-      const note = isRefresh ? (d.source_unchanged ? t("refreshed_unchanged") : t("refreshed")) : t("generated");
+      const note = isRefresh === "terrain" ? t("terrain_done") : isRefresh ? (d.source_unchanged ? t("refreshed_unchanged") : t("refreshed")) : t("generated");
       const partial = d.model && d.model.summary && d.model.summary.run_status === "PARTIAL_SUCCESS";
       const dg = d.diagnostic && d.diagnostic.terrain ? linkButton(t("diag_btn"), () => showHtml(t("diag_title"), diagHtml(d.diagnostic.terrain))) : null;
       setStatus(partial ? "warn" : "ok", `${note} ${d.message || ""}`, dg);
@@ -314,7 +315,38 @@
     let html = `<table class="grid diag">${rows.map(([k, v]) => `<tr><th>${esc(t(k))}</th><td>${esc(v)}</td></tr>`).join("")}</table>`;
     html += `<p class="muted small">${esc(t("diag_note"))}</p>`;
     if (dg.terrain) html += `<h4>${esc(t("diag_terrain"))}</h4>${diagHtml(dg.terrain)}`;
+    if ((dg.stages || []).length) html += `<h4>${esc(t("stages_title"))}</h4>${stagesHtml(dg.stages)}`;
     return html;
+  }
+  // Per-stage performance (A-G): where the time went - Drive requests, retry/throttle waits,
+  // processing - and what each stage read. Counts only.
+  const STG_CLASS = { DONE: "good", PARTIAL_TIME_BUDGET: "warning", SKIPPED_TIME_BUDGET: "warning", FAILED: "critical", CANCELLED: "warning" };
+  function stagesHtml(stages) {
+    const n = (v, d) => (v == null ? "—" : Number(v).toFixed(d == null ? 0 : d));
+    let html = `<table class="grid stages"><tr><th>${esc(t("stg_stage"))}</th><th>${esc(t("stg_status"))}</th><th>${esc(t("stg_seconds"))}</th>
+      <th>${esc(t("stg_api"))}</th><th>${esc(t("stg_waits"))}</th><th>${esc(t("stg_compute"))}</th><th>${esc(t("stg_requests"))}</th>
+      <th>${esc(t("stg_folders"))}</th><th>${esc(t("stg_files"))}</th><th>${esc(t("stg_downloads"))}</th><th>${esc(t("stg_mb"))}</th><th>${esc(t("stg_peak"))}</th></tr>`;
+    for (const p of stages) {
+      html += `<tr><td>${esc(tr("stg_" + String(p.key || "").toLowerCase(), p.name || p.key))}</td>
+        <td><span class="badge ${STG_CLASS[p.status] || ""}">${esc(tr("sts_" + String(p.status || "").toLowerCase(), p.status))}</span></td>
+        <td class="n">${esc(n(p.seconds, 1))}</td><td class="n">${esc(n(p.api_s, 1))}</td>
+        <td class="n">${esc(n((p.retry_wait_s || 0) + (p.throttle_wait_s || 0), 1))}${p.retries ? ` <span class="muted small">(${esc(p.retries)}×)</span>` : ""}</td>
+        <td class="n">${esc(n(p.compute_s, 1))}</td><td class="n">${esc(n(p.requests))}</td><td class="n">${esc(n(p.folders))}</td>
+        <td class="n">${esc(n(p.files))}</td><td class="n">${esc(n(p.downloads))}</td><td class="n">${esc(n((p.bytes || 0) / 1048576, 1))}</td>
+        <td class="n">${esc(n(p.peak_rss_mb))}</td></tr>`;
+    }
+    return html + `</table><p class="muted small">${esc(t("stages_note"))}</p>`;
+  }
+  function planHtml(D) {
+    const P = (D && D.plan) || {};
+    if (!P.mode) return "";
+    const TL = D.terrain_listing || {};
+    const list = (title, arr) => (arr && arr.length ? `<details><summary>${esc(title)} (${arr.length})</summary><ul>${arr.slice(0, 300).map((x) => `<li>${esc(x || "/")}</li>`).join("")}</ul></details>` : "");
+    return `<h3>${esc(t("ds_plan"))}</h3><p>${esc(t("plan_mode_" + P.mode))}</p>`
+      + list(t("plan_drilling"), P.drilling_folders) + list(t("plan_terrain"), P.terrain_folders)
+      + list(t("plan_other"), P.other_topics) + list(t("plan_unscanned"), P.unscanned_folders)
+      + list(t("plan_unlisted"), (D.unlisted_paths || []).concat(TL.unlisted_paths || []))
+      + list(t("plan_photo"), TL.photo_folders);
   }
   // ------------------------------------------------------------------ Google Drive connection test
   // Six independent minimal steps on the server (POST api/drive-test); the page shows which
@@ -1036,8 +1068,39 @@
       [t("ts_alignment"), r.message || "—"],
     ];
     $("terrainStatus").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+    renderTerrainActions(r);
     const has = S.T && (S.T.patches || []).length;
     ["tOn", "tOrtho", "tHs", "tOpacity", "tRes", "tCutAxis", "tCut"].forEach((id) => { $(id).disabled = !has; });
+  }
+
+  // Area-based terrain (v4.4): the initial import loads the terrain of one area (the largest collar
+  // group); "Load terrain" adds the area selected in the Area filter, "Retry terrain" repeats an
+  // incomplete terrain stage - both without re-reading the drillhole files.
+  function selectedArea() { return S.P && S.area !== "" ? S.P.areas[Number(S.area)] : null; }
+  function renderTerrainActions(r) {
+    const box = $("terrainActions");
+    if (!box) return;
+    const m = (S.session && S.session.model) || {};
+    const sm = m.summary || {};
+    const groups = r.groups || [];
+    const incomplete = (sm.incomplete_stages || []).some((k) => "DEFG".includes(k))
+      || ["FAILED", "CANCELLED", "NOT_STARTED"].includes(String(r.status || ""));
+    let html = groups.length ? `<div class="muted">${esc(t("terrain_groups"))}: ${groups.map((g) =>
+      `${esc(g.label || g.id)} (${esc((g.holes || []).length)}) ${g.loaded ? "✓ " + esc(t("terrain_loaded")) : esc(t("terrain_not_loaded"))}`).join(" · ")}</div>` : "";
+    if ((sm.incomplete_stages || []).length) html += `<div class="muted">${esc(t("incomplete_stages"))}: ${esc(sm.incomplete_stages.map((k) => tr("stg_" + k.toLowerCase(), k)).join(", "))}</div>`;
+    if (m.terrain_retry && !S.busy) {
+      const area = selectedArea();
+      html += `<button type="button" id="btnTerrain">${esc(t(incomplete ? "terrain_retry" : "terrain_load"))}</button>
+        <span class="muted">${esc(t("terrain_area"))}: ${esc(area || t("terrain_area_default"))}</span>`;
+    }
+    box.innerHTML = html;
+    const b = $("btnTerrain");
+    if (b) b.onclick = () => loadTerrain(selectedArea());
+  }
+  async function loadTerrain(area) {
+    if (S.busy) return;
+    setStatus("busy", t("terrain_running"));
+    await run("api/terrain", { area: area || null }, "terrain");
   }
 
   // ------------------------------------------------------------------ discovery & processing panel
@@ -1122,8 +1185,10 @@
         <td class="n">${esc(st.count ?? "")}</td><td>${st.detail ? esc(st.detail) : ""}${files ? `<div class="files">${files}${more}</div>` : (st.state === "missing" && !st.detail ? esc(t("ds_missing")) : "")}</td></tr>`;
     }
     html += "</table>";
+    html += planHtml(D);
+    if ((D.stages || []).length) html += `<h3>${esc(t("stages_title"))}</h3>${stagesHtml(D.stages)}`;
     html += accessHtml(D, false);
-    if (D.diagnostic && D.diagnostic.id) html += `<h3>${esc(t("diag_title"))}</h3>${diagHtml(D.diagnostic)}`;
+    if (D.diagnostic && D.diagnostic.id) html += `<h3>${esc(t("diag_title"))}</h3>${diagHtml(Object.assign({}, D.diagnostic, { stages: null }))}`;
     if ((D.table_failures || []).length) {
       html += `<h3>${esc(t("ds_table_failures"))}</h3><table class="grid"><tr><th>${esc(t("file"))}</th><th>${esc(t("tables"))}</th><th>${esc(t("diag_exception"))}</th></tr>${
         D.table_failures.map((f) => `<tr><td>${esc(f.file)}${f.sheet ? ` [${esc(f.sheet)}]` : ""}</td><td>${esc(f.kind || "")}</td><td>${esc(f.exception_type || "")}</td></tr>`).join("")}</table>`;
@@ -1554,7 +1619,7 @@
     $("btnMapping").onclick = () => openMapping(S.schema, S.session && Object.assign({}, S.session.request, { mapping: S.session.mapping }), S.manifest && S.manifest.discovery);
     $("mapApply").onclick = applyMapping;
     $("mapCancel").onclick = () => { $("mapModal").classList.remove("open"); MAP = null; };
-    $("cArea").onchange = (e) => { S.area = e.target.value; renderHoleList(); update(); };
+    $("cArea").onchange = (e) => { S.area = e.target.value; renderHoleList(); update(); renderTerrainStatus(); };
     $("hAll").onclick = () => { if (!S.P) return; S.P.holes.forEach((h, i) => { if (S.area === "" || String(h.area) === S.area) S.holes.add(i); }); renderHoleList(); update(); };
     $("hNone").onclick = () => { if (!S.P) return; S.P.holes.forEach((h, i) => { if (S.area === "" || String(h.area) === S.area) S.holes.delete(i); }); renderHoleList(); update(); };
     $("cElement").onchange = (e) => { S.element = e.target.value; setThresholdDefault(); update(); };

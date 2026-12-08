@@ -726,6 +726,74 @@ def _hillshade(z: np.ndarray, cell: float, azimuth: float = 315.0, altitude: flo
     return out.round()
 
 
+# v4.5: one outcome per terrain raster and per terrain category (DEM / orthophoto), so the report never
+# says "not found" when raster support was unavailable or the search did not finish
+OUTCOMES = ("NOT_SEARCHED", "SEARCH_INCOMPLETE", "NOT_FOUND", "FOUND", "UNSUPPORTED", "INCOMPATIBLE_CRS",
+            "OUTSIDE_COVERAGE", "RESOURCE_LIMIT", "UNREADABLE", "LOADED")
+_NOT_INSPECTED = ("RUNTIME_UNSUPPORTED", "NOT_INSPECTED_LIMIT", "DRIVER_UNAVAILABLE", "TIME_LIMIT",
+                  "READ_BUDGET_EXCEEDED", "WINDOW_TOO_LARGE", "UNREADABLE", "ACCESS_ERROR")
+
+
+def raster_role(row: dict[str, Any]) -> str:
+    """Role by content when the raster was inspected, by its name when it could not be opened."""
+    if row.get("role"):
+        return row["role"]
+    return (row.get("user_role") or row.get("name_role") or "") if row.get("status") in _NOT_INSPECTED else ""
+
+
+def raster_outcome(row: dict[str, Any]) -> str:
+    st, al = row.get("status") or "", row.get("alignment") or ""
+    if row.get("used_for"):
+        return "LOADED"
+    if st in ("RUNTIME_UNSUPPORTED", "DRIVER_UNAVAILABLE"):
+        return "UNSUPPORTED"
+    if st in ("TIME_LIMIT", "READ_BUDGET_EXCEEDED", "WINDOW_TOO_LARGE", "NOT_INSPECTED_LIMIT") \
+            or "WINDOW_TOO_LARGE" in (row.get("note") or ""):
+        return "RESOURCE_LIMIT"
+    if st in ("UNREADABLE", "ACCESS_ERROR"):
+        return "UNREADABLE"
+    if st == "NOT_GEOREFERENCED" or al in ("RASTER_CRS_MISSING", "COLLAR_CRS_UNKNOWN", "TRANSFORM_FAILED"):
+        return "INCOMPATIBLE_CRS"
+    if al == "NO_OVERLAP":
+        return "OUTSIDE_COVERAGE"
+    return "FOUND"
+
+
+_OUTCOME_ORDER = ("LOADED", "FOUND", "RESOURCE_LIMIT", "INCOMPATIBLE_CRS", "OUTSIDE_COVERAGE", "UNSUPPORTED",
+                  "UNREADABLE")
+
+
+def category_outcome(rows: list[dict[str, Any]], *, searched: bool, search_complete: bool) -> str:
+    """Outcome of one terrain category (rows = its rasters)."""
+    if not searched:
+        return "NOT_SEARCHED"
+    outs = {raster_outcome(r) for r in rows}
+    for o in _OUTCOME_ORDER:
+        if o in outs:
+            return o
+    return "NOT_FOUND" if search_complete else "SEARCH_INCOMPLETE"
+
+
+def _found_not_read(files: list[SourceFile], roles: dict[str, str], why: str) -> TerrainResult:
+    """Raster support is unavailable in this process: list the candidate rasters (by name only, never
+    opened) as FOUND - not 'not found' - and say exactly why none was read."""
+    res = TerrainResult(status="UNSUPPORTED_RUNTIME", message=why)
+    for f in files:
+        if is_raster(f):
+            nrole, basis = name_role(f)
+            res.rasters.append({"file_id": f.file_id, "name": f.name, "path": f.path,
+                                "size_mb": round((f.size or 0) / 1048576, 1), "name_role": nrole or "",
+                                "name_basis": basis, "user_role": roles.get(f.file_id, ""),
+                                "status": "RUNTIME_UNSUPPORTED", "role": "", "content": "", "alignment": "",
+                                "used_for": [], "sidecars": [], "note": why})
+        elif is_vector(f) or is_pointcloud(f):
+            res.other_files.append({"file_id": f.file_id, "name": f.name, "path": f.path,
+                                    "kind": "point_cloud" if is_pointcloud(f) else "vector",
+                                    "size_mb": round((f.size or 0) / 1048576, 1), "status": "LISTED_NOT_USED",
+                                    "note": ""})
+    return res
+
+
 def build_terrain(connector, files: list[SourceFile], collars: pd.DataFrame, crs: dict[str, Any],
                   roles: dict[str, str] | None = None, progress: Callable[[str], None] | None = None,
                   cancelled: Callable[[], bool] | None = None, area_holes: set[str] | None = None,
@@ -741,10 +809,12 @@ def build_terrain(connector, files: list[SourceFile], collars: pd.DataFrame, crs
     terrain_dem / terrain_ortho; `deadline(name)` gives each phase its own time limit (monotonic)."""
     if not tcfg().get("enabled", True):
         return TerrainResult(status="DISABLED", message="Terrain is disabled in the configuration.")
-    try:
-        import rasterio  # noqa: F401
-    except ImportError:
-        return TerrainResult(status="FAILED", message="Raster support (rasterio/GDAL) is not installed on the server.")
+    from .capability import log_line, probe, unavailable_message
+
+    cap = probe()
+    if not cap["terrain_enabled"]:
+        log.error("terrain capability %s", log_line(cap))  # exception class + library names, no data
+        return _found_not_read(files, roles or {}, unavailable_message(cap))
     b = _Builder(connector, files, collars, crs, roles or {}, progress, cancelled, area_holes, phase, deadline)
     try:
         with gdal_env():

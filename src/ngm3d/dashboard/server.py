@@ -378,8 +378,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not p:
                     return self._json(404, {"error": "plotly not installed"})
                 return self._send(200, p.read_bytes(), "text/javascript; charset=utf-8", "private, max-age=86400")
-            if path == "/healthz":
-                return self._json(200, {"ok": True, "template": TEMPLATE_ID})
+            if path == "/healthz":  # liveness + terrain runtime capability (versions and drivers only)
+                from ..terrain import capability
+
+                return self._json(200, {"ok": True, "template": TEMPLATE_ID, "engine_version": config.engine_version(),
+                                        "terrain": capability.startup(),
+                                        "terrain_in_process": capability.in_process()})
             if path == "/auth/login":
                 return self._login()
             if path == "/auth/callback":
@@ -889,6 +893,9 @@ def make_server(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str
 
 def serve(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str] | None = None) -> None:
     srv = make_server(host, port, env)
+    from ..terrain import capability
+
+    capability.check_at_startup_async()  # child process: raster support known before the first job
     mode = srv.app.mode
     note = "SYNTHETIC DEMO DATA ONLY" if mode == "demo" else f"auth={mode}, cloud={srv.app.cloud_env}"
     print(f"NGM | Geological 3D Dashboard on http://{host}:{srv.server_address[1]}  ({note})", flush=True)

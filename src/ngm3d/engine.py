@@ -54,6 +54,7 @@ from .normalization.areas import areas_from_paths, assign_areas, clean_folder_na
 from .normalization.overrides import TABLE_KINDS
 from .parsers.sample_id import _GENERIC_HOLE_RE, SampleIdParser, canon_hole_id
 from .terrain import TerrainResult, build_terrain
+from .terrain.build import category_outcome, raster_outcome, raster_role
 from .terrain.classify import OVERRIDE_ROLES, descend_folder, is_raster, keep_file
 from .terrain.drive_io import ReadLimit
 from .trajectory import build_trajectories, detect_dip_convention, locate, trace_polylines
@@ -82,7 +83,7 @@ STAGE_GROUPS = (("A", "drillhole_discovery", ("validate_url", "verify_access", "
                 ("F", "orthophoto", ("terrain_ortho",)),
                 ("G", "collar_elevations", ("terrain_elevations", "terrain_model")))
 STAGE_STATUSES = ("DONE", "PARTIAL_TIME_BUDGET", "SKIPPED_TIME_BUDGET", "NOT_NEEDED", "FAILED", "CANCELLED",
-                  "NOT_STARTED")
+                  "NOT_STARTED", "UNSUPPORTED_RUNTIME")
 ProgressFn = Callable[[str, "str | None"], None]
 STATUSES = ("MODEL_READY", "NEEDS_MAPPING", "NO_MODEL", "FAILED")
 
@@ -961,6 +962,8 @@ def _stage_report(step: _Progress, st: "_RunState", result: ModelResult, failed_
             status = "PARTIAL_TIME_BUDGET"
         elif key in "DEFG" and getattr(st, "terrain_status", None) in ("FAILED", "CANCELLED"):
             status = st.terrain_status
+        elif key in "EFG" and getattr(st, "terrain_status", None) == "UNSUPPORTED_RUNTIME":
+            status = "UNSUPPORTED_RUNTIME"  # D (the search) did its work; E-G could not read rasters
         else:
             status = "DONE"
         rec["status"] = status
@@ -1231,7 +1234,12 @@ def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict
 
     def rasters_with(roles):
         return [{"name": r["name"], "path": r["path"], "file_id": r["file_id"], "status": r["status"],
-                 "used": bool(r.get("used_for"))} for r in rasters if r.get("role") in roles]
+                 "outcome": raster_outcome(r), "used": bool(r.get("used_for"))}
+                for r in rasters if raster_role(r) in roles]
+
+    def outcome(roles):  # never "not found" while raster support is unavailable or the search is unfinished
+        return category_outcome([r for r in rasters if raster_role(r) in roles], searched=not pending,
+                                search_complete=not search_cut)
     crs = built["crs"]
     a = summary
     steps = [
@@ -1254,14 +1262,15 @@ def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict
          "count": len(files_of("survey")), "files": files_of("survey")},
         {"key": "dem", "state": "pending" if pending else "done" if a.get("terrain_dem_used") else "warning"
          if rasters_with(("dem", "dsm")) or search_cut else "missing", "count": len(rasters_with(("dem", "dsm"))),
-         "files": rasters_with(("dem", "dsm"))},
+         "files": rasters_with(("dem", "dsm")), "outcome": outcome(("dem", "dsm"))},
         {"key": "ortho", "state": "pending" if pending else "done" if a.get("terrain_texture_used") else "warning"
          if rasters_with(("ortho",)) or search_cut else "missing", "count": len(rasters_with(("ortho",))),
-         "files": rasters_with(("ortho",))},
+         "files": rasters_with(("ortho",)), "outcome": outcome(("ortho",))},
         {"key": "crs", "state": "done" if crs.get("status") in ("STATED_IN_SOURCE", "CONFIRMED_BY_USER") else "warning",
          "count": None, "detail": f"{crs.get('status')} {('EPSG:' + str(crs['epsg'])) if crs.get('epsg') else ''}".strip()},
         {"key": "terrain", "state": "pending" if terrain.status == "PENDING" else "done" if terrain.status == "READY" else "warning"
-         if terrain.status in ("PARTIAL", "FLAT_ONLY", "NOT_ALIGNED", "FAILED", "NOT_STARTED") or search_cut
+         if terrain.status in ("PARTIAL", "FLAT_ONLY", "NOT_ALIGNED", "FAILED", "NOT_STARTED", "UNSUPPORTED_RUNTIME")
+         or search_cut
          else "missing",
          "count": len(terrain.patches),
          "detail": terrain.message},

@@ -5,6 +5,7 @@
   check-source  verify read-only access to a Drive link (cloud only, service account)
   process       process a Drive link in memory and print COUNTS ONLY (cloud only) - used by the
                 real-data integration test; no values, coordinates, hole IDs or files are written
+  terrain-check raster support self-test (rasterio/GDAL, GeoTIFF/COG) on synthetic in-memory rasters
   scan-secrets  fail if credentials are found in the repository
   check-repo    fail if data files (spreadsheets, CSV, models, screenshots...) are in the repository
 """
@@ -167,6 +168,15 @@ def cmd_check_repo(a) -> int:
     return 0 if not bad else 1
 
 
+def cmd_terrain_check(a) -> int:
+    """Raster runtime self-test on SYNTHETIC rasters made in memory (used inside the Docker image)."""
+    from .terrain.capability import probe, smoke
+
+    out = smoke() if not a.quick else {"capability": probe(), "ok": probe()["terrain_enabled"]}
+    print(json.dumps(out, indent=1, default=str))
+    return 0 if out.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ngm3d", description="NGM live Google Drive pXRF 3D dashboard")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -192,6 +202,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--mapping-file", default="", help="optional YAML with schema confirmations")
     s.add_argument("--summary-file", default="")
     s.set_defaults(func=cmd_process)
+
+    s = sub.add_parser("terrain-check", help="raster support self-test on synthetic in-memory rasters")
+    s.add_argument("--quick", action="store_true", help="capability only (no raster reads)")
+    s.set_defaults(func=cmd_terrain_check)
 
     s = sub.add_parser("scan-secrets", help="fail if credentials are found in the repository")
     s.add_argument("--path", default=".")

@@ -348,7 +348,9 @@ def test_security_and_cache_headers(start):
     assert code == 200 and "immutable" in hdrs["Cache-Control"] and "private" in hdrs["Cache-Control"]
     code, _, body = b.req("/vendor/plotly.min.js")
     assert code == 200 and len(body) > 1_000_000
-    assert b.json("/healthz") == (200, {"ok": True, "template": "NGM-3D-v1"})
+    code, health = b.json("/healthz")
+    assert code == 200 and health["ok"] is True and health["template"] == "NGM-3D-v1"
+    assert set(health) == {"ok", "template", "engine_version", "terrain", "terrain_in_process"}  # nothing else
 
 
 def test_plain_http_cookie_not_secure(demo):

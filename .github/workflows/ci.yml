@@ -34,3 +34,32 @@ jobs:
         run: python -m ngm3d.cli scan-secrets --path .
       - name: No geological data, outputs or screenshots tracked
         run: python -m ngm3d.cli check-repo --path .
+
+  docker:
+    # The image Render deploys (same Dockerfile), tested as it runs there: raster support inside the
+    # container, synthetic in-memory rasters only, 512 MB memory limit like the Render free instance.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Build the deployment image
+        run: docker build -t ngm3d:ci .
+      - name: Raster runtime self-test inside the image (GeoTIFF, COG, windows, RGB, NoData, overviews, DEM sampling)
+        run: |
+          docker run --rm --memory=512m ngm3d:ci python -m ngm3d.cli terrain-check | tee terrain-check.json
+      - name: Server in the image reports terrain capability at /healthz
+        run: |
+          docker run -d --name ngm --memory=512m -p 8080:8080 -e NGM_AUTH_MODE=demo ngm3d:ci \
+            python -m ngm3d.cli demo --host 0.0.0.0 --port 8080
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8080/healthz > health.json 2>/dev/null && \
+              python3 -c "import json,sys; d=json.load(open('health.json')); sys.exit(0 if d.get('terrain') else 1)" && break
+            sleep 2
+          done
+          cat health.json; echo
+          docker logs ngm 2>&1 | grep -E "terrain capability|Dashboard on" || true
+          docker stats --no-stream --format "container memory: {{.MemUsage}}" ngm
+          python3 -c "import json,sys; d=json.load(open('health.json'))['terrain']; print(d); sys.exit(0 if d['terrain_enabled'] and d['GTiff_driver'] and d['COG_read_support'] else 1)"
+          docker rm -f ngm

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from ngm3d.engine import STAGE_GROUPS, STAGE_STATUSES, STAGES
+from ngm3d.terrain.build import OUTCOMES
 from ngm3d.normalization.overrides import TABLE_KINDS
 from ngm3d.visualization import decode_payload
 from ngm3d.visualization.model import correlation_log10
@@ -170,7 +171,8 @@ def test_i18n_covers_dynamic_keys():
                 | {f"auth_{c.lower()}" for c in auth_codes}
                 # v4.4: stage report (A-G and their statuses), discovery plan modes, terrain status
                 | {f"stg_{k.lower()}" for k, _, _ in STAGE_GROUPS} | {f"sts_{x.lower()}" for x in STAGE_STATUSES}
-                | {f"plan_mode_{m}" for m in ("targeted", "drilling_root", "full")} | {"tstat_not_started"})
+                | {f"plan_mode_{m}" for m in ("targeted", "drilling_root", "full")} | {"tstat_not_started"}
+                | {"tstat_unsupported_runtime"} | {f"tout_{o.lower()}" for o in OUTCOMES})
     assert expected - mn == set(), expected - mn
 
 

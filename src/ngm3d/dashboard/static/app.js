@@ -1179,10 +1179,12 @@
     if (!(D.steps || []).length) { $("discoveryBody").innerHTML = html + accessHtml(D, true); return; }
     html += `<table class="grid steps"><tr><th></th><th>${esc(t("step"))}</th><th>n</th><th>${esc(t("details"))}</th></tr>`;
     for (const st of D.steps || []) {
-      const files = (st.files || []).slice(0, 40).map((f) => `${driveLink(f)}${f.status ? ` <span class="muted">(${esc(f.status)}${f.used ? `, ${esc(t("used"))}` : ""})</span>` : ""}<span class="muted small"> ${esc(f.path || "")}</span>`).join("<br>");
+      const fst = (f) => f.outcome ? tr("tout_" + String(f.outcome).toLowerCase(), f.outcome) : f.status;
+      const files = (st.files || []).slice(0, 40).map((f) => `${driveLink(f)}${f.status ? ` <span class="muted">(${esc(fst(f))}${f.used ? `, ${esc(t("used"))}` : ""})</span>` : ""}<span class="muted small"> ${esc(f.path || "")}</span>`).join("<br>");
+      const outcome = st.outcome ? `<b>${esc(tr("tout_" + String(st.outcome).toLowerCase(), st.outcome))}</b>${st.detail || files ? " · " : ""}` : "";
       const more = (st.files || []).length > 40 ? `<br><span class="muted">+${(st.files || []).length - 40}</span>` : "";
       html += `<tr class="st-${esc(st.state)}"><td class="state">${icon[st.state] || ""}</td><td>${esc(t("ds_" + st.key))}</td>
-        <td class="n">${esc(st.count ?? "")}</td><td>${st.detail ? esc(st.detail) : ""}${files ? `<div class="files">${files}${more}</div>` : (st.state === "missing" && !st.detail ? esc(t("ds_missing")) : "")}</td></tr>`;
+        <td class="n">${esc(st.count ?? "")}</td><td>${outcome}${st.detail ? esc(st.detail) : ""}${files ? `<div class="files">${files}${more}</div>` : (st.state === "missing" && !st.detail && !st.outcome ? esc(t("ds_missing")) : "")}</td></tr>`;
     }
     html += "</table>";
     html += planHtml(D);

@@ -353,7 +353,7 @@ def test_security_and_cache_headers(start):
     assert set(health) == {"ok", "template", "engine_version", "terrain", "terrain_in_process", "server", "sessions",
                            "dem_repositories_configured", "memory"}  # nothing else (v4.7: process start, policy,
     # link count; v4.8: memory budget and use - numbers and state codes only)
-    assert all(v is None or isinstance(v, (int, float)) or k in ("state", "source")
+    assert all(v is None or isinstance(v, (int, float)) or k in ("state", "source", "budget_source")
                for k, v in health["memory"].items())
     assert set(health["server"]) == {"boot_id", "uptime_s", "started_at", "memory"} and health["sessions"]["persistent"] is False
     assert isinstance(health["dem_repositories_configured"], int)  # a count - never the links

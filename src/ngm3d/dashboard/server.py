@@ -588,7 +588,7 @@ class Handler(BaseHTTPRequestHandler):
     def _memory_health(self) -> dict[str, Any]:
         m = self.app.memory.snapshot()
         keys = ("state", "used_mb", "process_rss_mb", "process_peak_mb", "container_mb", "container_usage_mb",
-                "container_peak_mb", "container_limit_mb", "anon_mb", "file_cache_mb", "oom_kills", "source",
+                "container_peak_mb", "container_limit_mb", "anon_mb", "file_cache_mb", "oom_kills", "source", "budget_source",
                 "target_mb", "soft_mb", "hard_mb", "peak_since_start_mb", "running_jobs")
         return {k: m.get(k) for k in keys}
 

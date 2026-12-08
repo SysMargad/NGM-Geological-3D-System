@@ -160,6 +160,8 @@ def test_healthz_reports_the_memory_state(server):
     memory.set_probe(probe(390.0))
     code, h = Browser(server[1]).json("/healthz")
     assert code == 200 and h["memory"]["state"] == "SOFT_LIMIT" and h["memory"]["hard_mb"] == 420.0
+    # where the figure comes from (cgroup2 / cgroup1 / process) is not overwritten by the budget's origin
+    assert h["memory"]["source"] == "test" and h["memory"]["budget_source"] == "config"
 
 
 def test_refused_job_keeps_the_session_and_model(server):

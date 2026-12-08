@@ -52,6 +52,10 @@ class Sampler(threading.Thread):
     def stop(self) -> None:
         self._stop.set()
 
+    def first(self, step: str, key: str = "used_mb") -> float | None:
+        v = [s[key] for s in self.samples if s.get(key) is not None and s["step"] == step]
+        return v[0] if v else None
+
     def peak(self, step: str | None = None, key: str = "used_mb") -> float | None:
         v = [s[key] for s in self.samples if s.get(key) is not None and (step is None or s["step"] == step)]
         return max(v) if v else None
@@ -131,7 +135,7 @@ def main() -> int:
         s = session(page)
         m = (s.get("model") or {}).get("summary") or {}
         rec = {"step": name, "seconds": round(time.time() - t0, 1), "status": st["kind"],
-               "message": st["text"][:300], "peak_used_mb": smp.peak(name),
+               "message": st["text"][:300], "start_used_mb": smp.first(name), "peak_used_mb": smp.peak(name),
                "peak_container_mb": smp.peak(name, "container_mb"), "run_status": m.get("run_status"),
                "terrain_status": m.get("terrain_status"), "readings_total": m.get("readings_total"),
                "boot_id": (s.get("server") or {}).get("boot_id")}

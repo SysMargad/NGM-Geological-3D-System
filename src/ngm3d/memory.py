@@ -54,7 +54,7 @@ class Budget:
 
     def as_dict(self) -> dict[str, Any]:
         return {"target_mb": self.target_mb, "soft_mb": self.soft_mb, "hard_mb": self.hard_mb,
-                "container_limit_mb": self.container_limit_mb, "source": self.source}
+                "container_limit_mb": self.container_limit_mb, "budget_source": self.source}
 
 
 # ----------------------------------------------------------------------------- measuring

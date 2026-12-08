@@ -98,7 +98,7 @@ jobs:
         run: |
           docker run -d --name ngm --memory=512m --memory-swap=512m -p 8080:8080 \
             -v "$PWD/tests:/app/tests:ro" -v "$RUNNER_TEMP/ngm-bench:/bench:ro" -e PYTHONPATH=/app/src:/app \
-            ngm3d:ci python -m tests.bench.serve_workload --port 8080 --dem /bench/dem.tif --read-budget 20
+            ngm3d:ci python -m tests.bench.serve_workload --port 8080 --dem /bench/dem.tif --read-budget 8
           for i in $(seq 1 90); do curl -fsS http://127.0.0.1:8080/healthz > /dev/null 2>&1 && break; sleep 2; done
           curl -fsS http://127.0.0.1:8080/healthz | python3 -c "import json,sys; print(json.load(sys.stdin)['memory'])"
       - uses: actions/setup-python@v5
@@ -112,7 +112,7 @@ jobs:
       - name: Full workflow in Chrome, container memory sampled throughout
         run: |
           python -m tests.bench.browser_workflow http://127.0.0.1:8080 --channel chrome --container ngm \
-            --report "$RUNNER_TEMP/memory-report.json" --max-peak-mb 480
+            --report "$RUNNER_TEMP/memory-report.json" --max-peak-mb 480 --areas 3
       - name: Server log (memory state lines, stage and run diagnostics; synthetic data)
         if: always()
         run: |

@@ -122,6 +122,8 @@ Workspace policy) stops the run.
 | `EMPTY_SOURCE`, `NO_HOLES_MATCH_FILTER` | Wrong folder or filter |
 | `NEEDS_MAPPING` | Confirm the schema items, then the model is built |
 | `NO_MODEL` | Nothing placeable; *View findings* explains why |
+| `READ_INCOMPLETE` | The read stage stopped at its time budget before any model existed — **Continue processing** reads the remaining files (nothing twice) |
+| `NOTHING_TO_CONTINUE`, `NO_SESSION_CONTEXT` | Every selected file was already read / the session context is gone (restart or limit) — generate the model again |
 | `BUSY`, `SERVER_BUSY`, `SESSION_LIMIT` | Wait for the running job / retry in a minute |
 | `TOO_MANY_FILES`, `FILE_TOO_LARGE` | Limits in `config/system.yaml` (`discovery`, `google_drive`); a table over `max_file_mb` is skipped and reported (`SKIPPED_TOO_LARGE`), not fatal |
 | `CANCELLED` | The user stopped the job; nothing stored, previous model kept. Cancelled while terrain is read: the drillhole model is kept, terrain `CANCELLED` |
@@ -284,6 +286,32 @@ For a slow or stopped import send the `stage diag=<ID>` and `run diag=<ID>` line
 `throttle_wait_s` / `retry_wait_s` (Google latency, pacing, retries) against `compute_s`
 (parsing, rasters, serialisation) show where the time goes.
 
+## Source selection, Continue processing, raster support (v4.5)
+
+**Datasets.** Each table file is classified from its folder path and name before download
+(`discovery.provenance` keywords): *actual* field data of the **latest field year** (from year
+folders that hold actual tables — never configured) is the default model; *earlier years*,
+*planned*, *historical*, *processing / QA-QC* and files marked *delete / obsolete / old / backup*
+(`REVIEW_FLAGGED`, never imported) are listed with their reason in *Discovery & Processing →
+Datasets* and can be ticked under *Datasets* before Generate. Planned collars give hole IDs only.
+Equivalent exports (same name as .xlsx / Google Sheet / .csv in one folder) are read once.
+Integrated pXRF tables replace the original per-hole files only after validation (see the
+implementation report); option *raw files* reads every original.
+
+**Continue processing.** When stage B stops at its budget the files not read are listed
+(`NOT_READ_TIME_BUDGET`) and **Continue processing** reads only those and merges them into the
+model (the button shows how many are waiting). It does not raise any limit.
+
+**Raster support.** `GET /healthz` → `terrain`: `rasterio_available`, `rasterio_version`,
+`gdal_version`, `GTiff_driver`, `COG_read_support`, `ECW_read_support`, `terrain_enabled`,
+`import_error`. Inside the image: `python -m ngm3d.cli terrain-check` (synthetic rasters only).
+`import_error` naming a shared library (e.g. `libexpat.so.1`) means a system package is missing in
+the image, not that rasterio is absent.
+
+**Memory.** Terrain grids are sized from the measured process memory (`terrain.memory_limit_mb`,
+env `NGM_TERRAIN_MEMORY_LIMIT_MB`); the report's `memory` block gives RSS, limit, headroom and
+grid size. Table reading keeps its own guard (`discovery.limits.rss_soft_limit_mb`).
+
 ## Terrain statuses (Discovery / Data Completeness tabs)
 
 | Raster status | Meaning / action |
@@ -299,6 +327,12 @@ For a slow or stopped import send the `stage diag=<ID>` and `run diag=<ID>` line
 | `NOT_GEOREFERENCED`, `UNREADABLE` | No transform / file could not be opened |
 | `READ_BUDGET_EXCEEDED`, `TIME_LIMIT`, `WINDOW_TOO_LARGE` | The area window is too large to read without overviews — add internal overviews (COG) |
 | `NOT_INSPECTED_LIMIT` | More rasters than `terrain.max_rasters_inspected`; DEM/ortho names are inspected first |
+| `RUNTIME_UNSUPPORTED` (raster) / `UNSUPPORTED_RUNTIME` (terrain, stages E–G) | Raster support could not be loaded on the server — the rasters are listed by name, never reported as *not found*. Check `GET /healthz` → `terrain` |
+| `MEMORY_LIMIT` note / `RESOURCE_LIMIT` (terrain, stages E–F) | Not enough memory headroom for a terrain grid on this instance — the report gives RSS, limit and headroom; the drillhole model is complete. Retry terrain later; a larger instance needs approval |
+
+Each DEM / orthophoto step in *Discovery & Processing* also shows one outcome: `NOT_SEARCHED`,
+`SEARCH_INCOMPLETE`, `NOT_FOUND` (only after a complete search with raster support), `FOUND`,
+`UNSUPPORTED`, `INCOMPATIBLE_CRS`, `OUTSIDE_COVERAGE`, `RESOURCE_LIMIT`, `UNREADABLE`, `LOADED`.
 
 | Alignment | Meaning |
 |---|---|

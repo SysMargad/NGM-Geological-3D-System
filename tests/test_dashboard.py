@@ -172,7 +172,7 @@ def test_i18n_covers_dynamic_keys():
                 # v4.4: stage report (A-G and their statuses), discovery plan modes, terrain status
                 | {f"stg_{k.lower()}" for k, _, _ in STAGE_GROUPS} | {f"sts_{x.lower()}" for x in STAGE_STATUSES}
                 | {f"plan_mode_{m}" for m in ("targeted", "drilling_root", "full")} | {"tstat_not_started"}
-                | {"tstat_unsupported_runtime"} | {f"tout_{o.lower()}" for o in OUTCOMES})
+                | {"tstat_unsupported_runtime", "tstat_resource_limit"} | {f"tout_{o.lower()}" for o in OUTCOMES})
     assert expected - mn == set(), expected - mn
 
 

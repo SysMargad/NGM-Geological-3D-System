@@ -53,15 +53,21 @@ jobs:
       - name: Server in the image reports terrain capability at /healthz
         shell: bash
         run: |
-          docker run -d --name ngm --memory=512m -p 8080:8080 -e NGM_AUTH_MODE=demo ngm3d:ci \
-            python -m ngm3d.cli demo --host 0.0.0.0 --port 8080
+          # started exactly as on Render (image CMD, OAuth mode). The image holds no test fixtures, so demo
+          # mode cannot run in it; placeholder OAuth settings (not credentials) let the server start -
+          # nobody signs in, no Drive request is made, only /healthz is read.
+          docker run -d --name ngm --memory=512m -p 8080:8080 \
+            -e NGM_AUTH_MODE=oauth -e NGM_APPROVED_CLOUD_ENV=true -e NGM_PUBLIC_URL=http://localhost:8080 \
+            -e NGM_ALLOWED_DOMAINS=example.org -e GOOGLE_OAUTH_CLIENT_ID=ci-placeholder.apps.googleusercontent.com \
+            -e GOOGLE_OAUTH_CLIENT_SECRET=ci-placeholder-not-a-secret ngm3d:ci
+          touch health.json
           for i in $(seq 1 60); do
             curl -fsS http://127.0.0.1:8080/healthz > health.json 2>/dev/null && \
               python3 -c "import json,sys; d=json.load(open('health.json')); sys.exit(0 if d.get('terrain') else 1)" && break
             sleep 2
           done
           cat health.json; echo
-          docker logs ngm 2>&1 | grep -E "terrain capability|Dashboard on" || true
+          docker logs ngm 2>&1 | tail -n 20
           docker stats --no-stream --format "container memory: {{.MemUsage}}" ngm
           python3 -c "import json,sys; d=json.load(open('health.json'))['terrain']; print(d); sys.exit(0 if d['terrain_enabled'] and d['GTiff_driver'] and d['COG_read_support'] else 1)"
           docker rm -f ngm

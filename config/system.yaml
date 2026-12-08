@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 4.4.0
+engine_version: 4.5.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -107,6 +107,11 @@ discovery:
     max_total_cells: 8000000   # table cells kept by one run
     rss_soft_limit_mb: 400     # stop reading tables above this process memory (Linux hosts)
   csv_encodings: ["utf-8-sig", "utf-16", "cp1251", "latin-1"]
+  # Worksheets never read (by their name, whole words): charts, pivots, lookups, instructions. Reported
+  # per file as skipped sheets. A sheet whose header names no drillhole columns is not read further.
+  skip_sheet_keywords: ["chart", "charts", "graph", "graphs", "pivot", "pivots", "legend", "lookup", "lookups",
+                        "dropdown", "dropdowns", "instruction", "instructions", "readme", "read me", "validation lists",
+                        "lists", "template", "templates"]
   dem_keywords: ["dem", "dtm", "dsm", "topo", "lidar", "elevation model"]
   dem_extensions: [".tif", ".tiff", ".asc", ".grd", ".xyz"]
   # A master project link covers the whole project tree. Folders whose name contains one of
@@ -145,6 +150,26 @@ discovery:
     # a terrain-folder listing page that is at least this share photos/video (and has more pages)
     # is a photo folder: its remaining pages are not listed (reported with the photo count)
     photo_folder_share: 0.9
+  # Drilling data source selection (v4.5, discovery/provenance.py). Every listed table file gets a
+  # dataset class from its folder path and name before it is downloaded. The default model uses
+  # `actual` field acquisition of the latest field year that has data (year folders found in the
+  # path - never a configured year); the other datasets are listed and can be selected per run.
+  # Keywords are matched as whole words (case-insensitive).
+  provenance:
+    review_name_keywords: ["delete", "deleted", "to delete", "obsolete", "superseded", "deprecated", "outdated",
+                           "backup", "bak", "old", "trash", "junk", "do not use", "dont use", "don t use",
+                           "устгах", "устгасан", "хуучин", "ашиглахгүй"]
+    review_folder_keywords: ["delete", "deleted", "to delete", "obsolete", "superseded", "deprecated", "outdated",
+                             "backup", "backups", "old", "trash", "recycle", "junk", "устгах", "хуучин"]
+    planned_keywords: ["planning", "planned", "plan", "plans", "proposed", "proposal", "design", "designed",
+                       "төлөвлөгөө", "төлөвлөсөн", "төлөвлөлт"]
+    historical_keywords: ["historical", "historic", "history", "legacy", "previous", "archive", "archived",
+                          "түүхэн", "өмнөх", "архив"]
+    derived_folder_keywords: ["processing", "processed", "interpretation", "interpreted", "derived", "modelling",
+                              "modeling", "боловсруулалт", "боловсруулсан"]
+    # one table for many holes (validated against the original files before it replaces them)
+    integrated_keywords: ["integrated", "consolidated", "compiled", "compilation", "combined", "merged", "master",
+                          "all holes", "database", "нэгтгэсэн", "нэгдсэн"]
   # Other acquisition topics: listed (metadata) but only files relevant to drillholes or terrain
   # (relevant_file_keywords in the file or folder name) are read.
   other_acquisition_keywords: ["mapping", "map", "maps", "trench", "trenches", "trenching", "канава", "шурф", "pit",
@@ -218,6 +243,14 @@ terrain:
   chunk_kb: 512
   readahead_chunks: 4             # sequential reads fetch up to chunk x readahead per request
   grid_max_cells: 320            # longest side of one terrain patch grid (vertices)
+  # v4.5 memory budget (terrain/build.memory_plan): before terrain grids are allocated the process
+  # memory is measured; the grid is reduced to fit, or terrain is not read (RESOURCE_LIMIT, exact
+  # numbers reported) - never an out-of-memory kill of the 512 MB instance. Env override:
+  # NGM_TERRAIN_MEMORY_LIMIT_MB ("0" = off).
+  memory_limit_mb: 470
+  gdal_cache_mb: 64              # GDAL block cache (terrain/drive_io.gdal_env)
+  memory_reserve_mb: 24          # serialisation of the terrain payload
+  memory_min_headroom_mb: 16
   margin_m: 250                  # around the collars of a patch
   min_patch_size_m: 600
   cluster_distance_m: 3000       # collars closer than this share one terrain patch

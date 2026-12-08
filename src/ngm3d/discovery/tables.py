@@ -118,11 +118,72 @@ def _has_header(rows: list, matcher: SchemaMatcher) -> bool:
     return any(matcher.header_score(r) >= 2.0 for r in rows)  # the threshold locate_table uses
 
 
+_DRILL_ROLES = {"Hole_ID", "Sample_ID", "Measurement_ID", "Easting", "Northing", "Depth_m", "From_m"}
+_STOP_CHECK_ROWS = 2000
+
+
+def header_relevant(rows: list, matcher: SchemaMatcher) -> bool:
+    """Does the best header row of these first rows name drillhole columns (hole / sample / depth /
+    coordinates) or at least two element columns? A sheet without them can never become a collar,
+    survey, pXRF or interval table, so the rest of it is not read (v4.5: Stage B time)."""
+    best, score = None, 0.0
+    for r in rows:
+        s = matcher.header_score(r)
+        if s > score + 1e-9:
+            best, score = r, s
+    if best is None or score < 2.0:
+        return False
+    names = [str(c).strip() for c in best if not _is_blank(c)]
+    cmap, _, elements = matcher.map_columns(names)
+    return bool(set(cmap.values()) & _DRILL_ROLES) or sum(1 for e in elements if e.role == "value") >= 2
+
+
+def skip_sheet_name(title: str | None) -> bool:
+    """Chart / pivot / lookup / instruction sheets by name (config discovery.skip_sheet_keywords)."""
+    if not title:
+        return False
+    from ..terrain.classify import _has_keyword, _tokens
+
+    return _has_keyword(_tokens(title), config.system()["discovery"].get("skip_sheet_keywords", []))
+
+
+class _Timer:
+    """Adds elapsed seconds to timer[key] (no-op without a timer dict)."""
+
+    def __init__(self, timer: dict | None, key: str):
+        self.timer, self.key = timer, key
+
+    def __enter__(self):
+        import time
+
+        self.t = time.perf_counter()
+        return self
+
+    def __exit__(self, *exc):
+        if self.timer is not None:
+            import time
+
+            self.timer[self.key] = self.timer.get(self.key, 0.0) + time.perf_counter() - self.t
+        return False
+
+
+def timed(timer: dict | None, key: str) -> _Timer:
+    return _Timer(timer, key)
+
+
 def _collect(title: str | None, it: Iterator, hints: dict, matcher: SchemaMatcher | None, max_cells: int | None,
-             rss_limit_mb: float | None, trim: bool) -> tuple[str | None, list | None, dict]:
+             rss_limit_mb: float | None, trim: bool, stop: Callable[[], bool] | None = None,
+             timer: dict | None = None) -> tuple[str | None, list | None, dict]:
     """Rows of one sheet. A sheet with no table header in its first rows is not read further
-    (`no_header`); a sheet beyond the cell or memory budget is dropped whole with the limitation
-    (`limit`) - a table is either read completely or not used."""
+    (`no_header`), nor one whose header names no drillhole columns (`not_relevant`); a sheet beyond
+    the cell or memory budget is dropped whole with the limitation (`limit`) - a table is either
+    read completely or not used. `stop()` true (stage time budget) ends the sheet with limit
+    TIME_BUDGET: the caller drops the whole file (never a partly read table)."""
+    with timed(timer, "sheet_rows"):
+        return _collect_rows(title, it, hints, matcher, max_cells, rss_limit_mb, trim, stop)
+
+
+def _collect_rows(title, it, hints, matcher, max_cells, rss_limit_mb, trim, stop):
     scan = int(config.system()["discovery"].get("header_scan_rows", 40))
     rows: list = []
     cells = 0
@@ -130,8 +191,13 @@ def _collect(title: str | None, it: Iterator, hints: dict, matcher: SchemaMatche
         row = _trim(r) if trim else (r if isinstance(r, list) else list(r))
         rows.append(row)
         cells += len(row)
-        if matcher is not None and i + 1 == scan and not _has_header(rows, matcher):
-            return title, rows, {**hints, "no_header": True}
+        if matcher is not None and i + 1 == scan:
+            if not _has_header(rows, matcher):
+                return title, rows, {**hints, "no_header": True}
+            if not header_relevant(rows, matcher):
+                return title, None, {**hints, "not_relevant": True}
+        if stop is not None and i % _STOP_CHECK_ROWS == _STOP_CHECK_ROWS - 1 and stop():
+            return title, None, {**hints, "limit": "TIME_BUDGET", "rows_read": i + 1}
         if max_cells is not None and cells > max_cells:
             return title, None, {**hints, "limit": "SHEET_TOO_LARGE", "rows_read": i + 1, "cells_read": cells,
                                  "max_cells": max_cells}
@@ -144,22 +210,29 @@ def _collect(title: str | None, it: Iterator, hints: dict, matcher: SchemaMatche
 
 
 def iter_grids(sf: SourceFile, data: bytes, matcher: SchemaMatcher | None = None, max_cells: int | None = None,
-               rss_limit_mb: float | None = None) -> Iterator[tuple[str | None, list | None, dict]]:
+               rss_limit_mb: float | None = None, stop: Callable[[], bool] | None = None,
+               timer: dict | None = None) -> Iterator[tuple[str | None, list | None, dict]]:
     """Yield (sheet_name, rows, hints) one sheet at a time - only one sheet's rows are in memory.
-    rows is None when the sheet exceeded a limit (hints['limit'] says which)."""
+    rows is None when the sheet exceeded a limit (hints['limit'] says which) or was skipped
+    (hints['skipped']: a chart / pivot / lookup sheet by its name, or no drillhole columns)."""
     ext = sf.extension
     if ext in (".xlsx", ".xlsm", ".gsheet"):
         import openpyxl
 
         try:
-            wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+            with timed(timer, "open_workbook"):
+                wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         except Exception as exc:  # corrupt / not really xlsx
             raise UnsupportedFile(f"Cannot open workbook: {type(exc).__name__}") from None
         try:
             for ws in wb.worksheets:
+                if matcher is not None and skip_sheet_name(ws.title):
+                    yield ws.title, None, {"skipped": "sheet_name"}
+                    continue
                 if hasattr(ws, "reset_dimensions"):  # ignore a stored (possibly inflated) used range
                     ws.reset_dimensions()
-                yield _collect(ws.title, ws.iter_rows(values_only=True), {}, matcher, max_cells, rss_limit_mb, True)
+                yield _collect(ws.title, ws.iter_rows(values_only=True), {}, matcher, max_cells, rss_limit_mb, True,
+                               stop, timer)
         finally:
             wb.close()
         return
@@ -169,26 +242,32 @@ def iter_grids(sf: SourceFile, data: bytes, matcher: SchemaMatcher | None = None
         except ImportError:
             raise UnsupportedFile("xlrd not installed for legacy .xls") from None
         try:
-            book = xlrd.open_workbook(file_contents=data, on_demand=True)
+            with timed(timer, "open_workbook"):
+                book = xlrd.open_workbook(file_contents=data, on_demand=True)
         except Exception as exc:
             raise UnsupportedFile(f"Cannot open workbook: {type(exc).__name__}") from None
         try:
             for idx in range(book.nsheets):
                 sh = book.sheet_by_index(idx)
+                if matcher is not None and skip_sheet_name(sh.name):
+                    book.unload_sheet(idx)
+                    yield sh.name, None, {"skipped": "sheet_name"}
+                    continue
                 out = _collect(sh.name, (sh.row_values(i) for i in range(sh.nrows)), {}, matcher, max_cells,
-                               rss_limit_mb, False)
+                               rss_limit_mb, False, stop, timer)
                 book.unload_sheet(idx)
                 yield out
         finally:
             book.release_resources()
         return
     if ext in (".csv", ".tsv", ".txt"):
-        enc = _encoding(data)
-        delim = "\t" if ext == ".tsv" else _sniff_delimiter(data[:65536].decode(enc, errors="replace"))
+        with timed(timer, "open_workbook"):
+            enc = _encoding(data)
+            delim = "\t" if ext == ".tsv" else _sniff_delimiter(data[:65536].decode(enc, errors="replace"))
         text = io.TextIOWrapper(io.BytesIO(data), encoding=enc, errors="replace", newline="")
         try:
             yield _collect(None, csv.reader(text, delimiter=delim), {"decimal_comma": delim == ";"}, matcher,
-                           max_cells, rss_limit_mb, False)
+                           max_cells, rss_limit_mb, False, stop, timer)
         finally:
             text.detach()
         return

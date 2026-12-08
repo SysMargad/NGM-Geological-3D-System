@@ -38,6 +38,14 @@ stays the single source of truth; this repository holds source code only.
   without re-reading drillhole files). Every stage has its own time budget and reports what it
   did not finish. / Өрөмдлөгийн фолдерыг эхэлж уншиж 3D загварыг харуулаад, газрын гадаргыг
   сонгосон талбайгаар дараа нь ачаална.
+- **Measured field data by default (v4.5).** The model is built from actual field acquisition of
+  the latest field year; planned holes, earlier years, historical compilations, processing / QA-QC
+  products and files marked for deletion are listed with their reason and can be selected
+  separately — never mixed in silently. Stage B can be resumed with *Continue processing* (files
+  already read are not read again). Raster support on the server is checked at start-up
+  (`/healthz`) and terrain is never reported "not found" when it could not be searched or read.
+  / Бодит хээрийн хамгийн сүүлийн оны өгөгдлийг үндсэн загварт ашиглана; төлөвлөсөн, түүхэн,
+  боловсруулсан, устгах гэж тэмдэглэсэн файлыг тусад нь жагсаана.
 - **Google Drive connection test (v4.3).** *Test Google Drive connection* runs six minimal,
   independent requests for the link and names the one that fails (HTTP status, Google reason,
   request ID). Folders are listed one per request with explicit fallbacks and a circuit breaker;
@@ -53,6 +61,8 @@ stays the single source of truth; this repository holds source code only.
 Master link ─▶ validate ─▶ verify access ─▶ list the project tree (batched, paginated, shortcuts,
   drilling/drone/raw-data folders first, other acquisition folders only for relevant files,
   budget/admin folders and photos skipped; per-item Drive errors recorded, not fatal) ─▶ read tables (XLSX/XLS/CSV/Google Sheets/ZIP)
+  ─▶ select sources (actual field data of the latest year; planned / historical / processing /
+  marked-for-deletion listed, not read; equivalent exports once; validated integrated tables)
   ─▶ normalise (collar, survey, pXRF, units, LOD, QC, duplicates) ─▶ CRS ─▶ terrain (windowed
   ranged reads of GeoTIFF/COG DEM + orthophoto, clipped to the drillhole areas) ─▶ QA/QC + XYZ
   ─▶ drillhole audit ─▶ model (template NGM-3D-v1) ─▶ this user's session ─▶ browser
@@ -99,7 +109,7 @@ vertical offset, ortho only, FeOx/index/magnetics never elevation, reprojection,
 no overlap, ECW, read budget, striped rasters, overrides, mosaics), master-tree listing, Google
 Drive error classification (rate limit vs permission vs OAuth scope vs shared drive vs unknown 403),
 retries/backoff/Retry-After, listing-mode fallback, shortcuts and resource keys, partial success
-through the real connector over a fake Drive service, scan scope, service (sessions, isolation, clear, expiry, CSRF, headers, OAuth and IAP with mocked
+through the real connector over a fake Drive service, scan scope, v4.5 source selection (actual vs planned / earlier year / historical / processing / marked for deletion, pXRF false positives, collar priority, integrated vs original pXRF files, Continue processing without re-reading, Stage B breakdown), raster runtime (import-error diagnosis, GeoTIFF/COG smoke test, terrain outcomes, terrain memory budget; the CI `docker` job runs the smoke test inside the Render image at 512 MB), service (sessions, isolation, clear, expiry, CSRF, headers, OAuth and IAP with mocked
 Google), security and no-persistence tests run on **synthetic** in-memory fixtures.
 `tests/test_real_drive.py` reads real Drive folders and runs only in the cloud with credentials
 (workflow *Real-data integration test*); otherwise it is skipped, never reported as passed.

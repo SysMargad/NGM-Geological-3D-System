@@ -22,12 +22,17 @@ Exclusion reasons (stable codes, also used by the dashboard):
     no_valid_pxrf_measurements  no pXRF reading, or none passed QA/QC
     filtered_out_by_ui          excluded by the hole filter entered in the dashboard
     planned_hole_only           only in a planned/design collar table (not drilled)
+    other_dataset_only          only in a dataset not selected for this model (historical, an earlier
+                                field year, processing products) - select that dataset to include it
 
 Elevation_Source: SURVEY_MEASURED (collar table), DEM_DERIVED (project DEM, verified against
 measured collars - see terrain), DTM:<file> (user-confirmed ASCII DTM) or empty. A measured
 elevation is never replaced; its difference to the DEM is reported (DEM_Discrepancy_m).
 Hole_Status: DRILLED_WITH_PXRF, DRILLED_NO_PXRF, PXRF_ONLY_NO_COLLAR (an ID the collar table
 does not know - check for a typo), PLANNED_NOT_DRILLED, MENTIONED_ONLY.
+Hole_Class (v4.5, from the source provenance): VERIFIED_DRILLED (collar in actual field data),
+PLANNED, HISTORICAL (only in historical data or an earlier field year), UNVERIFIED (no actual
+collar). Duplicate_ID: several collar records / spellings for the one hole ID (resolved and flagged).
 """
 
 from __future__ import annotations
@@ -38,7 +43,7 @@ import pandas as pd
 
 from ..parsers.sample_id import _GENERIC_HOLE_RE, SampleIdParser, canon_hole_id, hole_prefix
 
-REASONS = ("filtered_out_by_ui", "planned_hole_only", "missing_collar_coordinates", "missing_elevation",
+REASONS = ("filtered_out_by_ui", "planned_hole_only", "other_dataset_only", "missing_collar_coordinates", "missing_elevation",
            "missing_azimuth", "missing_dip", "missing_eoh", "invalid_depths_only", "no_valid_pxrf_measurements")
 NOTES = ("eoh_unknown_trace_to_deepest_reading", "straight_trajectory_assumed", "elevation_dem_derived",
          "dem_vertical_not_verified", "id_not_in_collar_table")
@@ -46,7 +51,7 @@ _DEPTH_REASONS = {"UNKNOWN_DEPTH", "NEGATIVE_DEPTH", "DEPTH_GT_EOH"}
 AUDIT_COLUMNS = ["Hole_ID", "Area", "Discovered_From", "pXRF_File_Found", "Collar_Easting_Found",
                  "Collar_Northing_Found", "Collar_Elevation_Found", "Azimuth_Found", "Dip_Found", "EOH_Found",
                  "Downhole_Survey_Found", "Included_Absolute_3D", "Relative_Preview_Only", "Exclusion_Reason",
-                 "Notes", "Hole_Status", "Possible_Typo_Of", "pXRF_Readings", "Valid_Readings", "Trajectory_Method",
+                 "Notes", "Hole_Status", "Hole_Class", "Duplicate_ID", "Possible_Typo_Of", "pXRF_Readings", "Valid_Readings", "Trajectory_Method",
                  "Coordinate_Mode", "Easting", "Northing", "Elevation", "Elevation_Source", "Measured_Elevation",
                  "DEM_Elevation", "DEM_Discrepancy_m", "DEM_File", "DEM_Vertical_Status"]
 
@@ -94,7 +99,9 @@ def hole_audit(*, discovered: dict[str, set[str]], filtered_out: set[str], colla
                surveys_all: pd.DataFrame, readings: pd.DataFrame, pxrf_found: set[str],
                trajectories: dict, traces: pd.DataFrame, areas: dict[str, tuple[str, str]],
                collars_final: pd.DataFrame | None = None, dem_samples: dict[str, dict] | None = None,
-               planned: set[str] | None = None) -> pd.DataFrame:
+               planned: set[str] | None = None, hole_datasets: dict[str, set[str]] | None = None,
+               collar_datasets: dict[str, str] | None = None,
+               duplicates: dict[str, dict] | None = None) -> pd.DataFrame:
     """One row per discovered hole (see module docstring). `readings` are the located readings of
     the processed holes (unmatched hole-like IDs in Hole_Candidate); `pxrf_found` are the holes
     named by any pXRF table (before the hole filter) or by a pXRF file's name."""
@@ -103,6 +110,7 @@ def hole_audit(*, discovered: dict[str, set[str]], filtered_out: set[str], colla
              if collars_final is not None and len(collars_final) else pd.DataFrame())
     dem_samples = dem_samples or {}
     planned = planned or set()
+    hole_datasets, collar_datasets, duplicates = hole_datasets or {}, collar_datasets or {}, duplicates or {}
     known_collars = set(collar.index)
     stations = surveys_all.groupby("Hole_ID").size().to_dict() if len(surveys_all) else {}
     drawn = set(traces["Hole_ID"]) if len(traces) else set()
@@ -138,8 +146,11 @@ def hole_audit(*, discovered: dict[str, set[str]], filtered_out: set[str], colla
         if h in filtered_out:
             blocking.append("filtered_out_by_ui")
         else:
-            if c is None and h in planned:
+            ds = hole_datasets.get(h, set())
+            if c is None and (h in planned or ("planned" in ds and not n_read and not ds & {"actual"})):
                 blocking.append("planned_hole_only")
+            elif c is None and not n_read and ds and not ds & {"actual", "planned"}:
+                blocking.append("other_dataset_only")
             elif not (has["Easting"] and has["Northing"]) or mode == "NONE":
                 blocking.append("missing_collar_coordinates")
             else:
@@ -172,13 +183,25 @@ def hole_audit(*, discovered: dict[str, set[str]], filtered_out: set[str], colla
         if c is None and n_read:
             notes.append("id_not_in_collar_table")
         excl = blocking + ([] if shown else pxrf)
-        if "planned_hole_only" in blocking:
+        if "planned_hole_only" in blocking or "other_dataset_only" in blocking:
             excl = blocking
         notes = (pxrf if shown else []) + notes
         status = ("PLANNED_NOT_DRILLED" if c is None and h in planned and not n_read else
                   "PXRF_ONLY_NO_COLLAR" if c is None and n_read else
                   "DRILLED_WITH_PXRF" if c is not None and n_read else
                   "DRILLED_NO_PXRF" if c is not None else "MENTIONED_ONLY")
+        ds = hole_datasets.get(h, set())
+        cds = collar_datasets.get(h)
+        if c is not None:
+            hclass = "HISTORICAL" if cds in ("historical", "actual_earlier") else \
+                "PLANNED" if cds == "planned" else "VERIFIED_DRILLED" if cds in (None, "actual") else "UNVERIFIED"
+        elif h in planned or ("planned" in ds and not n_read and not ds & {"actual"}):
+            hclass = "PLANNED"
+        elif not n_read and ds & {"historical", "actual_earlier"} and not ds & {"actual"}:
+            hclass = "HISTORICAL"
+        else:
+            hclass = "UNVERIFIED"
+        d = duplicates.get(h) or {}
         rows.append({
             "Hole_ID": h,
             "Area": areas.get(h, ("", ""))[0],
@@ -191,6 +214,10 @@ def hole_audit(*, discovered: dict[str, set[str]], filtered_out: set[str], colla
             "Exclusion_Reason": "; ".join(sorted(set(excl), key=REASONS.index)),
             "Notes": "; ".join(dict.fromkeys(notes)),
             "Hole_Status": status,
+            "Hole_Class": hclass,
+            "Duplicate_ID": (f"{d['records']} records" + (f" ({', '.join(d['spellings'])})" if len(d.get('spellings') or [])
+                                                           > 1 else "") + ("; conflict: " + ", ".join(d["conflict"])
+                                                                          if d.get("conflict") else "")) if d else "",
             "Possible_Typo_Of": ", ".join(_near_ids(h, known_collars)) if c is None and h not in planned else "",
             "pXRF_Readings": n_read, "Valid_Readings": n_valid,
             "Trajectory_Method": method, "Coordinate_Mode": mode,
@@ -215,7 +242,11 @@ def audit_summary(audit: pd.DataFrame) -> dict[str, Any]:
     for v in (audit["Exclusion_Reason"] if n else []):
         for code in filter(None, (x.strip() for x in str(v).split(";"))):
             by_reason[code] = by_reason.get(code, 0) + 1
+    cls = audit["Hole_Class"].value_counts().to_dict() if n else {}
     return {"holes_discovered": n, "holes_absolute_3d": absolute, "holes_relative_only": relative,
+            "holes_verified_drilled": int(cls.get("VERIFIED_DRILLED", 0)), "holes_planned": int(cls.get("PLANNED", 0)),
+            "holes_historical": int(cls.get("HISTORICAL", 0)), "holes_unverified": int(cls.get("UNVERIFIED", 0)),
+            "holes_duplicate_ids": int((audit["Duplicate_ID"] != "").sum()) if n else 0,
             "holes_excluded": n - absolute - relative,
             "holes_filtered_out": by_reason.get("filtered_out_by_ui", 0),
             "holes_by_exclusion_reason": {k: v for k, v in by_reason.items() if v}}

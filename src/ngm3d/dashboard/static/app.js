@@ -126,6 +126,7 @@
     S.busy = on;
     ["btnGenerate", "btnRefresh", "btnClear", "btnNew", "mapApply"].forEach((id) => { $(id).disabled = on; });
     $("btnCancel").hidden = !on;
+    if (on) $("btnContinue").hidden = true;
     showProgress(on);
     if (on && poll !== false) { S.poll = setInterval(pollProgress, 700); pollProgress(); }
     else if (S.poll) { clearInterval(S.poll); S.poll = null; }
@@ -153,7 +154,9 @@
       $("fUrl").value = req.source_url || "";
       $("fHoles").value = (req.holes || []).join(",");
       $("fProject").value = req.project_name || "";
+      document.querySelectorAll('input[name="ds"]').forEach((c) => { c.checked = (req.datasets || []).includes(c.value); });
     }
+    renderContinue();
     renderDemoList();
   }
   function renderDemoList() {
@@ -175,7 +178,22 @@
 
   // ------------------------------------------------------------------ actions
   function currentInputs() {
-    return { source_url: $("fUrl").value.trim(), holes: $("fHoles").value.trim(), project_name: $("fProject").value.trim() };
+    const datasets = [...document.querySelectorAll('input[name="ds"]:checked')].map((c) => c.value);
+    return { source_url: $("fUrl").value.trim(), holes: $("fHoles").value.trim(), project_name: $("fProject").value.trim(),
+      datasets: datasets.length ? datasets : null };
+  }
+  // Continue processing (v4.5): the selected files the last run did not reach, read in this session
+  // without repeating the files already read
+  async function continueRun() {
+    if (S.busy) return;
+    setStatus("busy", t("continue_running"));
+    await run("api/continue", {}, "continue");
+  }
+  function renderContinue() {
+    const m = (S.session && S.session.model) || {};
+    const n = (S.session && S.session.pending_files_waiting) || m.files_waiting || 0;
+    $("btnContinue").hidden = !(n > 0) || S.busy;
+    $("btnContinue").title = n > 0 ? `${n} ${t("continue_hint")}` : "";
   }
   async function generate(mapping) {
     const inp = currentInputs();
@@ -196,8 +214,8 @@
   async function run(path, body, isRefresh) {
     if (S.busy) return;
     setBusy(true, false);
-    if (isRefresh === "terrain") showProgress(false); // the drillhole model stays usable while terrain is added
-    setStatus("busy", t(isRefresh === "terrain" ? "terrain_running" : "processing"));
+    if (isRefresh === "terrain" || isRefresh === "continue") showProgress(false); // the model stays usable meanwhile
+    setStatus("busy", t(isRefresh === "terrain" ? "terrain_running" : isRefresh === "continue" ? "continue_running" : "processing"));
     let res;
     try {
       res = await apiPost(path, Object.assign({}, body, { async: true }));
@@ -252,7 +270,8 @@
       if (!isRefresh) S.tab = "discovery"; // show what the run discovered first
       try { await loadModel(); }
       catch (e) { setStatus("error", t("model_load_failed")); return; }
-      const note = isRefresh === "terrain" ? t("terrain_done") : isRefresh ? (d.source_unchanged ? t("refreshed_unchanged") : t("refreshed")) : t("generated");
+      const note = isRefresh === "terrain" ? t("terrain_done") : isRefresh === "continue" ? t("continue_done")
+        : isRefresh ? (d.source_unchanged ? t("refreshed_unchanged") : t("refreshed")) : t("generated");
       const partial = d.model && d.model.summary && d.model.summary.run_status === "PARTIAL_SUCCESS";
       const dg = d.diagnostic && d.diagnostic.terrain ? linkButton(t("diag_btn"), () => showHtml(t("diag_title"), diagHtml(d.diagnostic.terrain))) : null;
       setStatus(partial ? "warn" : "ok", `${note} ${d.message || ""}`, dg);
@@ -286,6 +305,9 @@
       S.candidate = d;
       setStatus("warn", `${d.message}${kept}`, linkButton(t("open_mapping"), () => openMapping(d.schema, d.candidate.request, d.discovery)));
       openMapping(d.schema, d.candidate.request, d.discovery);
+    } else if (code === "READ_INCOMPLETE" && d.files_waiting > 0) { // read stage stopped before a model existed
+      S.lastFailure = d;
+      setStatus("warn", `${d.message}${kept}`, linkButton(t("btn_continue"), continueRun));
     } else if (code === "NO_MODEL" || code === "NO_HOLES_MATCH_FILTER" || code === "EMPTY_SOURCE") {
       S.lastFailure = d;
       setStatus("error", `${d.message}${kept}`, d.report ? linkButton(t("view_findings"), () => showText(t("validation_report"), d.report)) : null);
@@ -335,7 +357,33 @@
         <td class="n">${esc(n(p.files))}</td><td class="n">${esc(n(p.downloads))}</td><td class="n">${esc(n((p.bytes || 0) / 1048576, 1))}</td>
         <td class="n">${esc(n(p.peak_rss_mb))}</td></tr>`;
     }
-    return html + `</table><p class="muted small">${esc(t("stages_note"))}</p>`;
+    html += `</table><p class="muted small">${esc(t("stages_note"))}</p>`;
+    const b = (stages.find((p) => p.key === "B") || {}).breakdown_s;
+    if (b && Object.keys(b).length) {
+      const keys = ["download", "open_workbook", "sheet_rows", "header_detection", "classification", "normalisation",
+        "qaqc_dedupe", "coordinates", "serialisation"].filter((k) => b[k] != null);
+      html += `<h4>${esc(t("b_breakdown"))}</h4><table class="grid stages"><tr>${keys.map((k) => `<th>${esc(tr("bk_" + k, k))}</th>`).join("")}</tr>
+        <tr>${keys.map((k) => `<td class="n">${esc(n(b[k], 1))}</td>`).join("")}</tr></table>`;
+    }
+    return html;
+  }
+  // Source datasets (v4.5): what the model read by default and what it listed but did not read
+  function datasetsHtml(D) {
+    const P = D && D.provenance;
+    if (!P) return "";
+    const cnt = P.files_by_dataset || {};
+    let html = `<h3>${esc(t("datasets_title"))}</h3><p class="muted small">${esc(t("datasets_note"))}</p><ul>`;
+    for (const k of ["actual", "actual_earlier", "planned", "historical", "derived", "review"]) {
+      if (!cnt[k]) continue;
+      html += `<li>${esc(tr("dset_" + k, k))}: <b class="num">${esc(cnt[k])}</b>${k === "actual" && P.latest_year ? ` · ${esc(t("latest_year"))} ${esc(P.latest_year)}` : ""}</li>`;
+    }
+    if ((P.equivalent_exports || []).length) html += `<li>${esc(t("dset_equivalent_exports"))}: <b class="num">${esc(P.equivalent_exports.length)}</b></li>`;
+    html += "</ul>";
+    for (const [k, arr] of Object.entries(P.excluded || {})) {
+      html += `<details><summary>${esc(tr("dset_" + k, k))} (${arr.length})</summary><table class="grid"><tr><th>${esc(t("file"))}</th><th>${esc(t("status"))}</th></tr>${
+        arr.map((f) => `<tr><td>${driveLink(f)}<span class="muted small"> ${esc(f.path || "")}</span></td><td>${esc(f.status)}<div class="muted small">${esc(f.reason || "")}</div></td></tr>`).join("")}</table></details>`;
+    }
+    return html;
   }
   function planHtml(D) {
     const P = (D && D.plan) || {};
@@ -1188,6 +1236,7 @@
     }
     html += "</table>";
     html += planHtml(D);
+    html += datasetsHtml(D);
     if ((D.stages || []).length) html += `<h3>${esc(t("stages_title"))}</h3>${stagesHtml(D.stages)}`;
     html += accessHtml(D, false);
     if (D.diagnostic && D.diagnostic.id) html += `<h3>${esc(t("diag_title"))}</h3>${diagHtml(Object.assign({}, D.diagnostic, { stages: null }))}`;
@@ -1214,7 +1263,13 @@
       <span class="badge warning">${esc(t("h_relative"))}: <b class="num">${esc(a.holes_relative_only ?? 0)}</b></span>
       <span class="badge critical">${esc(t("h_excluded"))}: <b class="num">${esc(a.holes_excluded ?? 0)}</b></span>
       <span class="badge">${esc(t("h_filtered"))}: <b class="num">${esc(a.holes_filtered_out ?? 0)}</b></span>
-      <span class="badge">${esc(t("h_dem_derived"))}: <b class="num">${esc(a.collars_dem_derived ?? 0)}</b></span></div>`;
+      <span class="badge">${esc(t("h_dem_derived"))}: <b class="num">${esc(a.collars_dem_derived ?? 0)}</b></span></div>
+      <div class="badges">
+      <span class="badge good">${esc(t("h_verified"))}: <b class="num">${esc(a.holes_verified_drilled ?? 0)}</b></span>
+      <span class="badge">${esc(t("h_planned"))}: <b class="num">${esc(a.holes_planned ?? 0)}</b></span>
+      <span class="badge">${esc(t("h_historical"))}: <b class="num">${esc(a.holes_historical ?? 0)}</b></span>
+      <span class="badge warning">${esc(t("h_unverified"))}: <b class="num">${esc(a.holes_unverified ?? 0)}</b></span>
+      <span class="badge warning">${esc(t("h_duplicates"))}: <b class="num">${esc(a.holes_duplicate_ids ?? 0)}</b></span></div>`;
     // data completeness: how many discovered holes have each input
     const fields = [["pXRF_File_Found", "c_pxrf"], ["Collar_Easting_Found", "c_e"], ["Collar_Northing_Found", "c_n"],
       ["Collar_Elevation_Found", "c_z"], ["Azimuth_Found", "c_az"], ["Dip_Found", "c_dip"], ["EOH_Found", "c_eoh"], ["Downhole_Survey_Found", "c_survey"]];
@@ -1222,11 +1277,11 @@
       .map(([f]) => `<td class="n">${holes.filter((h) => h[f]).length} / ${holes.length}</td>`).join("")}</tr></table>`;
     // inclusion report, with a live column for holes hidden by the current filters
     const idxOf = new Map((S.P ? S.P.holes : []).map((h, i) => [h.id, i]));
-    const cols = [["Hole_ID", "c_hole"], ["Area", "area"], ["Hole_Status", "c_status"], ["pXRF_File_Found", "c_pxrf"],
+    const cols = [["Hole_ID", "c_hole"], ["Area", "area"], ["Hole_Class", "c_class"], ["Hole_Status", "c_status"], ["pXRF_File_Found", "c_pxrf"],
       ["Collar_Easting_Found", "c_e"], ["Collar_Northing_Found", "c_n"], ["Collar_Elevation_Found", "c_z"], ["Azimuth_Found", "c_az"],
       ["Dip_Found", "c_dip"], ["EOH_Found", "c_eoh"], ["Downhole_Survey_Found", "c_survey"], ["Included_Absolute_3D", "c_abs"],
       ["Relative_Preview_Only", "c_rel"], ["Elevation_Source", "c_zsrc"], ["Measured_Elevation", "c_zmeas"], ["DEM_Elevation", "c_zdem"],
-      ["DEM_Discrepancy_m", "c_dz"], ["Exclusion_Reason", "c_reason"], ["Notes", "c_notes"]];
+      ["DEM_Discrepancy_m", "c_dz"], ["Exclusion_Reason", "c_reason"], ["Notes", "c_notes"], ["Duplicate_ID", "c_dup"]];
     html += `<h2>${esc(t("inclusion_report"))} (${holes.length})</h2><div class="muted small">${esc(t("inclusion_help"))}</div>
       <table class="grid audit"><tr>${cols.map(([, k]) => `<th>${esc(t(k))}</th>`).join("")}<th>${esc(t("c_hidden"))}</th></tr>`;
     for (const h of holes) {
@@ -1239,6 +1294,7 @@
         let v = h[f];
         if (f === "Exclusion_Reason" || f === "Notes") v = reasonText(v) + (f === "Notes" && h.Possible_Typo_Of ? `${v ? "; " : ""}${t("typo_of")} ${h.Possible_Typo_Of}` : "");
         else if (f === "Hole_Status") v = v ? t("hs_" + String(v).toLowerCase()) : "";
+        else if (f === "Hole_Class") v = v ? tr("hc_" + String(v).toLowerCase(), v) : "";
         else if (typeof v === "number") v = fmt(v);
         return `<td>${esc(yes(v))}</td>`;
       }).join("")}<td>${esc(hidden)}</td></tr>`;
@@ -1472,8 +1528,9 @@
   // Every file the run looked at, with its status - and, for a table beyond this server's limits,
   // the exact limitation (nothing of such a table is used: never silently truncated).
   function filesTable(files) {
-    const notes = (f) => [f.limit, ...(f.limits || []).map((l) => (typeof l === "string" ? l : l.message)),
-      ...(f.sheet_errors || []).map((e) => `${e.sheet || ""}: ${e.error}`)].filter(Boolean)
+    const notes = (f) => [f.limit, f.reason, ...(f.limits || []).map((l) => (typeof l === "string" ? l : l.message)),
+      ...(f.sheet_errors || []).map((e) => `${e.sheet || ""}: ${e.error}`),
+      ...(f.skipped_sheets || []).map((s) => `${t("skipped_sheets")}: ${s.sheet || ""} (${s.reason})`)].filter(Boolean)
       .map((x) => `<div class="muted small">${esc(x)}</div>`).join("");
     const tables = (f) => (Array.isArray(f.tables) ? f.tables.map((x) => `${x.kind}${x.sheet ? "@" + x.sheet : ""} (${x.rows})`).join(", ") : f.tables ?? "");
     return `<table class="grid"><tr><th>${esc(t("file"))}</th><th>${esc(t("status"))}</th><th>${esc(t("tables"))}</th></tr>${files.slice(0, 2000)
@@ -1616,6 +1673,7 @@
     $("btnSignOut").onclick = signOut;
     $("btnNew").onclick = loadNew;
     $("btnRefresh").onclick = refresh;
+    $("btnContinue").onclick = continueRun;
     $("btnClear").onclick = clearSession;
     $("btnDriveTest").onclick = driveTest;
     $("btnMapping").onclick = () => openMapping(S.schema, S.session && Object.assign({}, S.session.request, { mapping: S.session.mapping }), S.manifest && S.manifest.discovery);

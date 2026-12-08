@@ -107,12 +107,24 @@ def test_qc_not_in_statistics(alpha_result):
 
 # ------------------------------------------------------------------ duplicates vs repeats
 def test_export_duplicates_removed_once(alpha_result):
+    # v4.5 default: the equivalent .csv / Google Sheet exports are not read at all (one copy)
     r = readings(alpha_result)
+    assert (r["Hole_ID"] == "FXDH2602").sum() == 41
+    assert len(alpha_result.table("pxrf_duplicates")) == 0
+    # when every equivalent export is read on request, reading-level dedupe still keeps one copy
+    from ngm3d.connectors import InMemoryConnector
+    from tests.conftest import run
+    from tests.fixtures import synthetic as syn
+
+    allx = run(InMemoryConnector(syn.ALPHA_FOLDER_ID, syn.ALPHA_NAME, syn.alpha_files()), syn.ALPHA_URL,
+               datasets=["actual", "equivalent_exports"])
+    r = readings(allx)
     assert (r["Hole_ID"] == "FXDH2602").sum() == 41  # one copy kept from xlsx/csv/Google Sheet
-    d = alpha_result.table("pxrf_duplicates")
+    d = allx.table("pxrf_duplicates")
     assert len(d) == 82 and d["Duplicate_Of"].notna().all()
     kept = set(r["Reading_UID"])
     assert set(d["Duplicate_Of"]) <= kept and not (set(d["Reading_UID"]) & kept)
+    assert allx.summary["repeat_readings"] == alpha_result.summary["repeat_readings"] == 22  # repeats kept
 
 
 def test_true_repeats_kept_and_flagged(alpha_result):

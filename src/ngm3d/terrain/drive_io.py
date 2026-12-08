@@ -269,6 +269,9 @@ def gdal_env():
     """GDAL settings for remote, read-only, low-memory access."""
     import rasterio
 
-    return rasterio.Env(GDAL_NUM_THREADS="1", GDAL_CACHEMAX=64 * 1024 * 1024, GDAL_DISABLE_READDIR_ON_OPEN="FALSE",
+    from .classify import tcfg
+
+    cache_mb = int(float(tcfg().get("gdal_cache_mb", 64)))  # counted by build.memory_plan
+    return rasterio.Env(GDAL_NUM_THREADS="1", GDAL_CACHEMAX=cache_mb * 1024 * 1024, GDAL_DISABLE_READDIR_ON_OPEN="FALSE",
                         GDAL_PAM_ENABLED="YES", GTIFF_REPORT_COMPD_CS="YES", CPL_VSIL_CURL_USE_HEAD="NO",
                         VSI_CACHE="FALSE", CHECK_DISK_FREE_SPACE="FALSE")

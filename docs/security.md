@@ -14,6 +14,7 @@ code only.
 | Server memory, one session | Processed model, QA/QC report, source summary, drillhole audit, terrain patches (decimated grids), schema confirmations, raster role overrides, the user's Drive token |
 | Server memory, one run | Raster byte ranges in a bounded LRU chunk cache (`terrain.cache_mb`) and GDAL's block cache — dropped when the run ends | Seconds–minutes | Until **Clear Session**, sign-out, a successful replacement, 30 min idle, 8 h absolute, or instance stop |
 | Server memory, one session (v4.4) | Packed normalised drillhole tables of the loaded model, for *Retry terrain* / *Load terrain* (no file bytes) — at most `server.max_terrain_contexts` sessions per server, `terrain_context_max_mb` each | Dropped with the model, on Clear Session, sign-out, expiry, or when a newer session needs the slot |
+| Server memory, one session (v4.5) | The packed context of an import whose read stage stopped before a model existed (`READ_INCOMPLETE`), for *Continue processing* — same limits as above | Replaced by the next import; dropped on Clear Session, sign-out or expiry |
 | Browser memory, one tab | The model being viewed | Until the tab is closed, **Clear Session** or a new model |
 | Browser `localStorage` | Display preferences only (language, colour scale, point size) | — |
 | Browser `sessionStorage` | The page address to return to after sign-in (removed on return) | Tab |

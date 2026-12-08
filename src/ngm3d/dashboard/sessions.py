@@ -41,6 +41,10 @@ class Session:
     # packed normalised drillhole tables of the loaded model, for terrain retry / another area
     # (engine.terrain_update) - memory only, dropped with the model; at most a few sessions keep one
     terrain_ctx: Any = field(default=None, repr=False)
+    # v4.5: context of an import whose read stage stopped before any model existed (READ_INCOMPLETE)
+    # - Continue processing resumes it; memory only, replaced by the next import, dropped with the data
+    pending_ctx: Any = field(default=None, repr=False)
+    pending_request: dict[str, Any] | None = field(default=None, repr=False)
     busy: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
@@ -50,6 +54,8 @@ class Session:
     def clear_data(self) -> None:
         self.model = None
         self.terrain_ctx = None
+        self.pending_ctx = None
+        self.pending_request = None
         self.request = None
         self.progress = {}
         self.job = None

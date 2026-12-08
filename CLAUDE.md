@@ -45,6 +45,12 @@
   topics not entered); `engine.StageClock` (stage budgets A–G, config `stages`) and
   `engine.terrain_update` (terrain retry from packed tables in the session — never pickle, never
   disk). A stage that stops reports what it did not do; never report an unlisted folder as empty.
+- v4.5: `discovery/provenance.py` (dataset class per table file; default = actual field data of the
+  latest year folder; planned / historical / derived / review listed, never silently dropped);
+  `terrain/capability.py` (raster runtime probe + synthetic smoke, `/healthz` → `terrain`,
+  `cli terrain-check`, CI job `docker`); `engine.continue_update` (Continue processing: unread files
+  only, never twice); `terrain.build.memory_plan` (terrain grid fitted to measured memory). Never
+  report terrain "not found" when raster support is missing or the search was incomplete.
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

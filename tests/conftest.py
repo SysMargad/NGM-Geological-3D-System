@@ -13,6 +13,7 @@ import pytest
 # the 512 MB cloud instance; a long test session must not trip it by accident. The guard itself is
 # tested with explicit limits (tests/test_memory_bounds.py).
 os.environ.setdefault("NGM_RSS_SOFT_LIMIT_MB", "0")
+os.environ.setdefault("NGM_TERRAIN_MEMORY_LIMIT_MB", "0")  # same for the terrain memory plan
 
 from ngm3d.connectors import InMemoryConnector
 from ngm3d.engine import ModelResult, ProcessRequest, process

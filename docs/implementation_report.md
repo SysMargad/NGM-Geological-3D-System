@@ -1,5 +1,91 @@
 # Implementation report
 
+## v4.5 — Raster support on the server, drilling source selection, Stage B and memory (2026-12-08, engine 4.5.0)
+
+**Production evidence (v4.4, signed-in import of the acquisition folder on Render).** Stage A
+199.5 s; Stage B 676.4 s (427.1 s processing) and stopped at its budget with 257 table files not
+read; C 16.5 s; D 17.2 s and G 22.4 s failed; peak memory 440.1 MB; 0 Drive errors. Terrain
+reported *Raster support (rasterio/GDAL) is not installed on the server*.
+
+**Root cause of the terrain error (confirmed on the live service).** rasterio *was* installed:
+`/healthz` on Render returned `ImportError: libexpat.so.1: cannot open shared object file`. The
+rasterio 1.5.2 manylinux wheel bundles GDAL 3.12.2, which links the system Expat library; the
+current `python:3.12-slim` image no longer ships it. The engine turned every ImportError into
+"not installed", which hid the cause.
+
+**Changes.**
+- *Raster runtime* — `Dockerfile` installs `libexpat1` and the image build fails unless
+  `import rasterio` works. `terrain/capability.py` probes raster support in a child process at
+  start-up (GDAL is not loaded into the server before a job) and reports `rasterio_available`,
+  `rasterio_version`, `gdal_version`, `GTiff_driver`, `COG_read_support`, `ECW_read_support`,
+  `terrain_enabled` and the exact import error (paths removed) in `GET /healthz`. A failed import
+  is now reported as *installed but could not be loaded: <error>*, never as *not installed*.
+  `python -m ngm3d.cli terrain-check` runs a smoke test on synthetic in-memory rasters: GeoTIFF and
+  COG metadata, CRS, window read, NoData, overviews, RGB, and a DEM read through the Drive
+  range-reader path with a DEM-derived collar elevation. CI job **docker** builds the Render image,
+  runs `terrain-check` inside it with `--memory=512m`, starts the server in the container and
+  checks `/healthz`.
+- *Terrain outcomes* — every raster and the DEM / orthophoto categories carry one outcome:
+  `NOT_SEARCHED`, `SEARCH_INCOMPLETE`, `NOT_FOUND` (only after a complete search with raster support),
+  `FOUND`, `UNSUPPORTED`, `INCOMPATIBLE_CRS`, `OUTSIDE_COVERAGE`, `RESOURCE_LIMIT`, `UNREADABLE`,
+  `LOADED`. Without raster support the rasters are listed by name (`RUNTIME_UNSUPPORTED`), and stages
+  E–G report `UNSUPPORTED_RUNTIME`.
+- *Drilling source selection* (`discovery/provenance.py`, keywords in `discovery.provenance`):
+  before download each table file gets a dataset class from its folder path and name: `actual`,
+  `actual_earlier` (an earlier field year than the latest year folder that has actual table files —
+  derived from the folders, never configured), `planned`, `historical`, `derived` (processing /
+  QA-QC / interpretation), `review` (delete / obsolete / superseded / old / backup — flagged, never
+  imported). The default model reads `actual`; other datasets are listed with their reason
+  (`NOT_SELECTED_DATASET`, `REVIEW_FLAGGED`) and can be selected per run. Planned collar tables are
+  read for hole IDs only (`collar_planned`); a planned survey is `survey_planned`, never a downhole
+  measurement. Equivalent exports (same folder and name as .xlsx / Google Sheet / .xls / .csv) are
+  read once (`EQUIVALENT_EXPORT`); option *equivalent exports* reads them all (reading-level dedupe
+  keeps one copy; repeats are kept).
+- *Collar priority* — collar register (one table for several holes, outside hole folders) before a
+  measured collar survey (hole or collar-survey folder) before other collar tables; conflicts are
+  reported (`COLLAR_CONFLICT`, audit `Duplicate_ID`).
+- *Hole audit* — `Hole_Class`: `VERIFIED_DRILLED` / `PLANNED` / `HISTORICAL` / `UNVERIFIED`, plus
+  `Duplicate_ID` and the reason `other_dataset_only`. Source files are never changed or deleted.
+- *pXRF classification* — element columns are not enough: a pXRF table needs measured values
+  (≥ 2 numeric element values in a row) and a hole / sample / depth reference, and is not a geology
+  log or sampling sheet without instrument evidence (pXRF name, instrument profile, instrument
+  columns, error / LOD columns). The reason is shown per sheet (`not_pxrf`). Measured values
+  without a recognised reference column stay a schema-mapping question (missing Hole_ID / Depth_m).
+- *Integrated pXRF tables* (names like integrated / consolidated / compiled / master) are read first.
+  They replace the original per-hole files only when **validated**: one original file per covered
+  hole (up to `integrated_sample_files`) is read and every reading must be in the integrated table
+  (hole, depth, element values ±1 %). Then the other originals of covered holes are listed as
+  `COVERED_BY_INTEGRATED`, not read. If any sampled reading is missing, every original is read.
+  Holes the integrated table does not cover are always read. Option *raw files* disables this.
+- *Stage B* — time is measured per part (download, open workbook, sheet rows, header detection,
+  classification, normalisation, QA/QC + dedupe, coordinates, serialisation) and shown in
+  *Performance by stage* and a `stage … key=B breakdown` log line. Chart / pivot / lookup /
+  instruction sheets and sheets without drillhole columns are skipped and listed. A time-budget stop
+  inside a file drops that file's partial tables (the file is `NOT_READ_TIME_BUDGET`, read whole
+  later). Raw table grids are released right after normalisation (before terrain).
+- *Continue processing* (`POST /api/continue`, button in the page) reads only the selected files a
+  run did not reach (time or memory budget) and merges them into the session's model; files already
+  read are never read again; the session's packed tables are used (memory only). It also works when
+  the read stage stopped before any model existed (`READ_INCOMPLETE`, no misleading "confirm the
+  schema").
+- *Terrain memory budget* (`terrain.memory_limit_mb` 470, GDAL cache 64 MB and a 24 MB reserve
+  counted): before terrain grids are allocated the process memory is measured; the grid is reduced
+  to fit the headroom, or terrain is not read and the exact numbers are reported (`RESOURCE_LIMIT`)
+  instead of an out-of-memory kill that would also lose the drillhole model.
+- Unchanged: Drive connector request shape, OAuth read-only scope, zero persistence, renderer,
+  single URL, job limit 20 min, Render plan (no upgrade).
+
+**Verified.** Local test suite (synthetic data only, small batches) — see *Tests* below; CI and the
+Render deployment are listed in the delivery report of this version. **Not verified:** a signed-in
+production import with real terrain on the server. The real terrain model is not claimed complete
+until that import displays it.
+
+**Remaining real-data blockers.** (1) A signed-in import of the acquisition folder must be run on the
+deployed 4.5.0 service to confirm that DEM / orthophoto are found, read and displayed, how many of
+the files Stage B previously did not read are now excluded by selection, and the peak memory with
+terrain. (2) The `NGM_CONFIDENTIAL_TERMS` CI secret is still missing, so the confidential-term check
+is skipped in CI.
+
 ## v4.4 — Targeted discovery, progressive loading, stage budgets (2026-12-08, engine 4.4.0)
 
 **Production evidence.** v4.3 imported the drilling folder signed in on Render (295 folders,

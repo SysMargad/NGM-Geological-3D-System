@@ -43,8 +43,9 @@ from .. import TEMPLATE_ID, config
 from ..cloud_guard import require_cloud
 from ..connectors.base import SourceAccessError, SourceConnector
 from ..connectors.urls import InvalidSourceURL, parse_drive_url
-from ..engine import (RESOLUTIONS, STAGES, ModelResult, ProcessRequest, code_location, process, public_diagnostic,
-                      sanitize_mapping, terrain_update)
+from ..discovery.provenance import DATASETS
+from ..engine import (RESOLUTIONS, STAGES, ModelResult, ProcessRequest, code_location, continue_update, files_waiting,
+                      process, public_diagnostic, sanitize_mapping, terrain_update)
 from ..util import scrub_secrets
 from .auth import DRIVE_READONLY, WRITE_SCOPES, AuthError, AuthSettings, ConfigError, GoogleOAuth, iap_identity
 from .sessions import Session, SessionLimitError, SessionStore
@@ -453,6 +454,8 @@ class Handler(BaseHTTPRequestHandler):
                 "user": s.user if s and s.authenticated else None,
                 "demo": app.mode == "demo", "demo_sources": app.demo_sources if app.mode == "demo" else [],
                 "busy": bool(s and s.busy.locked()), "model": self._model_info(s),
+                # v4.5: an import that stopped reading before any model existed can be continued
+                "pending_files_waiting": files_waiting(s.pending_ctx) if s and s.pending_ctx else 0,
                 "request": ({k: (s.request or {}).get(k) for k in ("source_url", "holes", "project_name")}
                             if s and s.request else None),
                 "mapping": (s.request or {}).get("mapping") if s and s.request else None,
@@ -472,7 +475,9 @@ class Handler(BaseHTTPRequestHandler):
                 "phase": m.phase, "model_version": s.model_version if s else 0,
                 "diagnostic_id": (m.diagnostic or {}).get("id"),
                 # terrain can be retried / loaded for another area without re-reading the drillholes
-                "terrain_retry": bool(getattr(s, "terrain_ctx", None)) and m.phase == "complete"}
+                "terrain_retry": bool(getattr(s, "terrain_ctx", None)) and m.phase == "complete",
+                # v4.5: selected files not read yet (time / memory budget) that Continue processing reads
+                "files_waiting": files_waiting(getattr(s, "terrain_ctx", None)) if m.phase == "complete" else 0}
 
     # ------------------------------------------------------------------ OAuth
     def _login(self) -> None:
@@ -574,6 +579,24 @@ class Handler(BaseHTTPRequestHandler):
                 area = _clean(body.get("area"), 200) or None
                 return self._run_job(s, dict(s.request or {}), refresh=False, background=body.get("async") is True,
                                      kind="terrain", area=area)
+            if path == "/api/continue":  # v4.5: read the files the last run did not reach, nothing twice
+                if getattr(s, "pending_ctx", None) and files_waiting(s.pending_ctx):
+                    # the last import stopped reading before any model existed (READ_INCOMPLETE)
+                    return self._run_job(s, dict(s.pending_request or {}), refresh=False,
+                                         background=body.get("async") is True, kind="continue")
+                if not s.model or not s.model.ok:
+                    return self._json(409, {"ok": False, "error_code": "NOTHING_LOADED",
+                                            "message": "No drillhole model is loaded; generate a model first."})
+                if not getattr(s, "terrain_ctx", None):
+                    return self._json(409, {"ok": False, "error_code": "NO_SESSION_CONTEXT",
+                                            "message": "The processing context of this model is no longer held in "
+                                                       "server memory (server limit or restart). Generate the model "
+                                                       "again."})
+                if not files_waiting(s.terrain_ctx):
+                    return self._json(409, {"ok": False, "error_code": "NOTHING_TO_CONTINUE",
+                                            "message": "Every selected file of this model was already read."})
+                return self._run_job(s, dict(s.request or {}), refresh=False, background=body.get("async") is True,
+                                     kind="continue")
             if path == "/api/cancel":
                 running = s.busy.locked()
                 s.cancel_requested = running
@@ -611,9 +634,14 @@ class Handler(BaseHTTPRequestHandler):
         url = _clean(body.get("source_url"), 2000)
         parse_drive_url(url)  # raises InvalidSourceURL with a readable message
         mapping = body.get("mapping")
+        ds = body.get("datasets")
+        if ds is not None and (not isinstance(ds, list) or len(ds) > 10):
+            raise ValueError("datasets must be a list")
+        extra = [d for d in (ds or []) if isinstance(d, str) and (d in DATASETS or d == "equivalent_exports")]
         return {"source_url": url, "holes": parse_holes(body.get("holes")),
                 "project_name": _clean(body.get("project_name"), 120) or None,
-                "mapping": sanitize_mapping(mapping, s.user or "") if mapping else None}
+                "mapping": sanitize_mapping(mapping, s.user or "") if mapping else None,
+                "datasets": sorted(set(["actual"] + extra)) if extra else None}
 
     def _drive_test(self, body: dict, s: Session) -> None:
         """Google Drive connection test for the signed-in user (connectors/drive_check.py). Bounded,
@@ -710,11 +738,12 @@ class Job:
         self.deadline = self.started + app.cfg.max_job_seconds
         self.timed_out = False
         self.phase: str | None = None
+        self.from_pending = False  # a Continue of an import that had no model yet
         self.previous_fp = s.model.manifest.get("fingerprint") if s.model else None
         s.cancel_requested = False
         s.job = {"id": self.id, "state": "running", "phase": None, "http_status": None, "result": None,
                  "started": self.started, "finished": None, "background": background, "kind": kind}
-        self.progress(STAGES[0] if kind == "import" else "terrain_search", None)
+        self.progress({"import": STAGES[0], "continue": "read_tables"}.get(kind, "terrain_search"), None)
 
     # ------------------------------------------------------------------ callbacks from the engine
     def current(self) -> bool:
@@ -754,6 +783,11 @@ class Job:
             if self.kind == "terrain":
                 result = terrain_update(self.connector, self.s.terrain_ctx, self.area, self.progress,
                                         cancelled=self.cancelled, deadline=self.deadline)
+            elif self.kind == "continue":
+                pending = self.s.pending_ctx if self.s.pending_ctx and files_waiting(self.s.pending_ctx) else None
+                self.from_pending = pending is not None
+                result = continue_update(self.connector, pending or self.s.terrain_ctx, self.progress,
+                                         cancelled=self.cancelled, deadline=self.deadline)
             else:
                 result = process(self.connector, ProcessRequest(**self.req), self.progress, cancelled=self.cancelled,
                                  on_model=self.on_model if self.background else None, deadline=self.deadline,
@@ -815,16 +849,27 @@ class Job:
             s.model_version += 1
             if ctx is not None or self.kind == "import":
                 self.app.keep_context(s, ctx)  # a new import replaces (or drops) the terrain context
-        elif result.status in ("NEEDS_MAPPING", "NO_MODEL"):
-            failure_extra = {"schema": result.schema, "report": result.report_md,
-                             "discovery": result.manifest.get("discovery", []),
-                             "discovery_steps": result.discovery, "audit": result.audit,
-                             "terrain_report": result.terrain_report,
-                             "candidate": {"source": {k: result.source.get(k) for k in ("name", "url", "id")},
-                                           "summary": result.summary, "request": {k: req.get(k) for k in (
-                                               "source_url", "holes", "project_name", "mapping")}}}
-        elif result.discovery:  # FAILED: what the run reached, read and refused, and where it stopped
-            failure_extra = {"discovery_steps": result.discovery}
+            if self.kind == "import" or self.from_pending:
+                s.pending_ctx = s.pending_request = None
+        else:
+            pending = result.retained if result.error_code == "READ_INCOMPLETE" else None
+            result.retained = None
+            if self.kind == "import" or self.from_pending:
+                # a new import replaces an earlier pending one; the loaded model (if any) is unchanged
+                keep = pending is not None and self.app.cfg.max_terrain_contexts > 0
+                s.pending_ctx, s.pending_request = (pending, req) if keep else (None, None)
+            if result.status in ("NEEDS_MAPPING", "NO_MODEL"):
+                failure_extra = {"schema": result.schema, "report": result.report_md,
+                                 "discovery": result.manifest.get("discovery", []),
+                                 "discovery_steps": result.discovery, "audit": result.audit,
+                                 "terrain_report": result.terrain_report,
+                                 "candidate": {"source": {k: result.source.get(k) for k in ("name", "url", "id")},
+                                               "summary": result.summary, "request": {k: req.get(k) for k in (
+                                                   "source_url", "holes", "project_name", "mapping")}}}
+            elif result.discovery:  # FAILED: what the run reached, read and refused, and where it stopped
+                failure_extra = {"discovery_steps": result.discovery}
+            # v4.5: files Continue processing can still read for a run that has no model yet
+            failure_extra["files_waiting"] = files_waiting(s.pending_ctx) if s.pending_ctx else 0
         s.progress = {"running": False, "stage": "done" if result.ok else "failed", "detail": result.error_code,
                       "stages": list(STAGES), "started": self.started, "finished": time.time(), "job_id": self.id,
                       "phase": "complete", "model_version": s.model_version}

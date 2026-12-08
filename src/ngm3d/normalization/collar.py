@@ -72,6 +72,7 @@ def normalize_collars(tables: list[RawTable], ov: Overrides) -> tuple[pd.DataFra
                                 "(schema mapping: coordinate order / column roles).", source=t.label))
         holes, areas, crs = col("Hole_ID"), col("Area"), col("CRS")
         z, az, dip, td = col("Elevation"), col("Azimuth"), col("Dip"), col("Total_Depth")
+        rank = 0 if "collar_register" in t.notes else 1 if "collar_survey" in t.notes else 2
         for i in range(len(f)):
             hid = canon_hole_id(holes.iloc[i])
             if not hid:
@@ -96,6 +97,7 @@ def normalize_collars(tables: list[RawTable], ov: Overrides) -> tuple[pd.DataFra
                 "Source_Sheet": t.sheet,
                 "Source_Row": int(f["__row__"].iloc[i]),
                 "Source_Modified": t.source.modified_time or "",
+                "_rank": rank,
             })
             if zero_xy:
                 issues.append(Issue("ERROR", "INVALID_COORDINATES", "Collar easting/northing is 0",
@@ -105,25 +107,30 @@ def normalize_collars(tables: list[RawTable], ov: Overrides) -> tuple[pd.DataFra
 
     df = pd.DataFrame(rows)
     df["Elevation_Source"] = np.where(df["Elevation"].notna(), "SURVEY_MEASURED", None)
-    # Resolve duplicates: identical -> keep one; conflicting -> most recent source wins, flagged.
+    # Resolve duplicates: identical -> keep one; conflicting -> the collar register wins, then a
+    # measured collar survey file, then the most recent source - always flagged.
     out = []
+    dup: dict[str, dict] = {}  # hole -> {"records", "files", "spellings", "conflict"} (Duplicate IDs audit)
     key_cols = ["Easting", "Northing", "Elevation", "Azimuth", "Dip", "Total_Depth"]
     for hid, g in df.groupby("Hole_ID", sort=True):
         if len(g) == 1:
-            out.append(g.iloc[0])
+            out.append(g.iloc[0].drop(labels=["_rank"]))
             continue
         vals = g[key_cols].astype(float).round(2)
         distinct = vals.drop_duplicates()
         g_sorted = g.assign(_n=g[key_cols].notna().sum(axis=1)).sort_values(
-            ["Source_Modified", "_n"], ascending=[False, False])
-        best = g_sorted.iloc[0].drop(labels=["_n"])
+            ["_rank", "Source_Modified", "_n"], ascending=[True, False, False])
+        best = g_sorted.iloc[0].drop(labels=["_n", "_rank"])
+        why = {0: "collar register", 1: "measured collar survey"}.get(int(g_sorted.iloc[0]["_rank"]), "most recent")
+        conflict_cols = [c for c in key_cols if vals[c].dropna().nunique() > 1] if len(distinct) > 1 else []
+        dup[hid] = {"records": int(len(g)), "files": int(g["Source_File_ID"].nunique()),
+                    "spellings": sorted({str(s) for s in g["Hole_ID_Source"]})[:5], "conflict": conflict_cols}
         if len(distinct) > 1:
             # A value is a conflict only if two sources give different non-empty numbers.
-            conflict_cols = [c for c in key_cols if vals[c].dropna().nunique() > 1]
             if conflict_cols:
                 issues.append(Issue("WARNING", "COLLAR_CONFLICT",
                                     f"{len(g)} collar records disagree on {', '.join(conflict_cols)}; "
-                                    f"using {best['Source_File_Name']} (most recent).", hole_id=hid))
+                                    f"using {best['Source_File_Name']} ({why}).", hole_id=hid))
             # Fill gaps of the chosen record from the other records (no conflict on those fields).
             for c in key_cols:
                 if pd.isna(best[c]) and vals[c].dropna().nunique() == 1:
@@ -136,6 +143,8 @@ def normalize_collars(tables: list[RawTable], ov: Overrides) -> tuple[pd.DataFra
     for c in key_cols:
         res[c] = pd.to_numeric(res[c], errors="coerce")
     res["Source_Row"] = res["Source_Row"].astype("Int64")
+    res = res[COLLAR_COLUMNS].copy()
+    res.attrs["duplicates"] = dup
 
     for _, r in res.iterrows():
         missing = [c for c in config.qaqc()["completeness"]["required_collar_fields"] if pd.isna(r[c])]
@@ -146,4 +155,4 @@ def normalize_collars(tables: list[RawTable], ov: Overrides) -> tuple[pd.DataFra
             issues.append(Issue("ERROR", "AZIMUTH_OUT_OF_RANGE", f"Azimuth {r['Azimuth']}", hole_id=r["Hole_ID"]))
         if pd.notna(r["Dip"]) and not (-90 <= r["Dip"] <= 90):
             issues.append(Issue("ERROR", "DIP_OUT_OF_RANGE", f"Dip {r['Dip']}", hole_id=r["Hole_ID"]))
-    return res[COLLAR_COLUMNS], issues
+    return res, issues

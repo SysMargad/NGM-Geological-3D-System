@@ -45,6 +45,7 @@ from .connectors.drive_errors import RESOLUTION, drive_link
 from .connectors.urls import InvalidSourceURL, parse_drive_url
 from .discovery import DiscoveryResult, discover, file_matches
 from .discovery.scope import TIER_PRIORITY, relevant_file
+from .discovery.tables import timed
 from .discovery.targeted import Plan, TargetedScope, TerrainScope, is_terrain_file
 from .discovery.targeted import locate as locate_drilling
 from .models import Issue, SourceFile
@@ -58,7 +59,11 @@ from .terrain.build import category_outcome, raster_outcome, raster_role
 from .terrain.classify import OVERRIDE_ROLES, descend_folder, is_raster, keep_file
 from .terrain.drive_io import ReadLimit
 from .trajectory import build_trajectories, detect_dip_convention, locate, trace_polylines
-from .util import fingerprint, memory_mb, scrub_secrets, utcnow
+from .discovery.classify import KW as _CLASSIFY_KW
+from .discovery.provenance import DATASETS, is_integrated, select_sources
+
+PXRF_KW = _CLASSIFY_KW["pxrf"]
+from .util import fingerprint, memory_mb, release_memory, scrub_secrets, utcnow
 from .validation.audit import audit_summary, hole_audit, holes_in_paths
 from .validation.completeness import completeness
 from .validation.qaqc import apply_qaqc
@@ -83,7 +88,7 @@ STAGE_GROUPS = (("A", "drillhole_discovery", ("validate_url", "verify_access", "
                 ("F", "orthophoto", ("terrain_ortho",)),
                 ("G", "collar_elevations", ("terrain_elevations", "terrain_model")))
 STAGE_STATUSES = ("DONE", "PARTIAL_TIME_BUDGET", "SKIPPED_TIME_BUDGET", "NOT_NEEDED", "FAILED", "CANCELLED",
-                  "NOT_STARTED", "UNSUPPORTED_RUNTIME")
+                  "NOT_STARTED", "UNSUPPORTED_RUNTIME", "RESOURCE_LIMIT")
 ProgressFn = Callable[[str, "str | None"], None]
 STATUSES = ("MODEL_READY", "NEEDS_MAPPING", "NO_MODEL", "FAILED")
 
@@ -118,6 +123,9 @@ class ProcessRequest:
     holes: list[str] | None = None  # optional subset: exact IDs or globs ("ABDH*")
     project_name: str | None = None  # display label only
     mapping: dict[str, Any] | None = None  # session-scoped user confirmations (Overrides schema)
+    # datasets read for the model (discovery.provenance): default actual field data of the latest
+    # field year; optional actual_earlier, historical, derived, planned, equivalent_exports
+    datasets: list[str] | None = None
 
 
 # ----------------------------------------------------------------------------- derived tables
@@ -288,6 +296,137 @@ def _collars_first(files: list[SourceFile]) -> list[SourceFile]:
     return sorted(files, key=first)
 
 
+def _collar_named(sf: SourceFile) -> bool:
+    name = (sf.name or "").lower()
+    return any(t in name for t in ("collar", "коллар"))
+
+
+_NOT_READ_BY_SELECTION = ("NOT_SELECTED_DATASET", "REVIEW_FLAGGED", "EQUIVALENT_EXPORT", "COVERED_BY_INTEGRATED")
+
+
+def _report_selection(disc: DiscoveryResult, sel, read_anyway: set[str]) -> None:
+    """Every listed table file appears in the file report with its dataset - the files of other
+    datasets as not selected (never silently dropped), files marked for deletion as flagged."""
+    for r in disc.file_reports:
+        r.setdefault("dataset", sel.classes.get(r["file_id"], ""))
+        if r["file_id"] in read_anyway:
+            r["reason"] = "planned collar table: hole IDs only (never measured drilling)"
+    for e in sel.excluded:
+        f = e["file"]
+        if f.file_id in read_anyway:
+            continue
+        disc.file_reports.append({"file_id": f.file_id, "path": f.full_path, "mime_type": f.mime_type,
+                                  "status": e["status"], "dataset": e["dataset"], "reason": e["reason"],
+                                  "tables": []})
+
+
+def _merge_disc(parts: list[DiscoveryResult]) -> DiscoveryResult:
+    out = DiscoveryResult()
+    for d in parts:
+        out.tables += d.tables
+        out.file_reports += d.file_reports
+        out.content_sha256.update(d.content_sha256)
+        out.access_issues += d.access_issues
+        out.not_read += d.not_read
+    return out
+
+
+def _reading_sets(t: dict[str, Any]) -> dict[str, dict[float, list[dict[str, float]]]]:
+    """hole -> depth -> [element -> value] of the normalised, non-QC readings in `t`."""
+    r, v = t["readings"], t["values"]
+    if not len(r) or not len(v):
+        return {}
+    r = r[r["Hole_ID"].notna() & r["Depth_m"].notna() & (r["QC_Flag"].fillna("") == "")] \
+        if "QC_Flag" in r.columns else r[r["Hole_ID"].notna() & r["Depth_m"].notna()]
+    val = v["Normalized_Value_ppm"].where(v["Normalized_Value_ppm"].notna(),
+                                          pd.to_numeric(v["Original_Value"], errors="coerce"))
+    vv = v.assign(_v=val)[["Reading_UID", "Element", "_v"]].dropna()
+    by_uid: dict[str, dict[str, float]] = {}
+    for uid, el, x in vv.itertuples(index=False):
+        by_uid.setdefault(uid, {})[el] = float(x)
+    out: dict[str, dict[float, list[dict[str, float]]]] = {}
+    for uid, h, d in r[["Reading_UID", "Hole_ID", "Depth_m"]].itertuples(index=False):
+        out.setdefault(h, {}).setdefault(round(float(d), 2), []).append(by_uid.get(uid, {}))
+    return out
+
+
+def _contained(raw: dict, integ: dict, rel_tol: float = 0.01) -> tuple[bool, int, int]:
+    """Is every raw reading in the integrated table (same hole, depth and element values)?"""
+    n = ok = 0
+    for h, depths in raw.items():
+        for d, readings in depths.items():
+            cands = integ.get(h, {}).get(d, [])
+            for vals in readings:
+                n += 1
+                for c in cands:
+                    common = set(vals) & set(c)
+                    if set(vals) <= set(c) and common and all(
+                            abs(vals[e] - c[e]) <= rel_tol * max(abs(vals[e]), abs(c[e]), 1e-9) for e in common):
+                        ok += 1
+                        break
+    return n > 0 and ok == n, ok, n
+
+
+def _read_with_integrated(read: Callable[[list[SourceFile]], DiscoveryResult], to_read: list[SourceFile],
+                          files: list[SourceFile], ov: Overrides, connector,
+                          datasets: list[str] | None) -> tuple[DiscoveryResult, dict | None]:
+    """Stage B reading with integrated pXRF tables (v4.5). An integrated / consolidated table is read
+    first (with the collar and survey tables). It replaces the original per-hole files only when it
+    is VALIDATED: a sample of those files (one per hole, up to `sample_files`) is read and every one
+    of its readings - hole, depth and element values - must be in the integrated table. Then the
+    other original files of the holes it covers are listed as COVERED_BY_INTEGRATED, not read. If any
+    sampled reading is missing, every file is read (equivalent readings are removed once, repeats are
+    kept). Holes the integrated table does not cover are always read from their own files."""
+    tabular = set(config.system()["discovery"].get("tabular_extensions", [])) | {".gsheet"}
+    integ = [f for f in to_read if f.extension in tabular and is_integrated(f)]
+    if not integ or "raw_files" in (datasets or ()):
+        return read(to_read), None
+    first_ids = {f.file_id for f in integ} | {f.file_id for f in to_read if _collar_named(f)
+                                              or any(t in f.name.lower() for t in ("survey", "surveys"))}
+    d1 = read([f for f in to_read if f.file_id in first_ids])
+    info: dict[str, Any] = {"files": [f.name for f in integ], "status": "NO_COVERAGE", "holes_covered": 0,
+                            "sample_files": [], "readings_checked": 0, "readings_found": 0, "covered_files": 0}
+    rest = [f for f in to_read if f.file_id not in first_ids]
+    if d1.not_read:
+        return _merge_disc([d1, read(rest)]), info
+    t1 = _normalise_tables(d1, files, ov, None, connector)
+    known = set(t1["collars_all"]["Hole_ID"]) if len(t1["collars_all"]) else set()
+    integ_ids = {f.file_id for f in integ}
+    ri = t1["readings"]
+    sub = {**t1, "readings": ri[ri["Source_File_ID"].isin(integ_ids)] if len(ri) else ri}
+    cover = _reading_sets(sub)
+    info["holes_covered"] = len(cover)
+    if not cover:
+        return _merge_disc([d1, read(rest)]), info
+    per_hole: dict[str, list[SourceFile]] = {}
+    for f in rest:
+        if f.extension not in tabular or not re.search(PXRF_KW, f.full_path, re.I):
+            continue  # only pXRF files (by name / folder) can be covered - never logs or other tables
+        hs = holes_in_paths([f.full_path], known | set(cover))
+        if len(hs) == 1 and next(iter(hs)) in cover:
+            per_hole.setdefault(next(iter(hs)), []).append(f)
+    if not per_hole:
+        return _merge_disc([d1, read(rest)]), info
+    n_sample = int(config.system()["discovery"].get("integrated_sample_files", 2))
+    sample = [sorted(fs, key=lambda f: f.full_path)[0] for _, fs in sorted(per_hole.items())][:n_sample]
+    info["sample_files"] = [f.name for f in sample]
+    d2 = read(sample)
+    t2 = _normalise_tables(d2, files, ov, None, connector, known_extra=known | set(cover))
+    ok, found, n = _contained(_reading_sets(t2), cover)
+    info.update(readings_checked=n, readings_found=found, status="VALIDATED" if ok else "NOT_VALIDATED")
+    sampled = {f.file_id for f in sample}
+    covered = {f.file_id for fs in per_hole.values() for f in fs} - sampled if ok else set()
+    info["covered_files"] = len(covered)
+    d3 = read([f for f in rest if f.file_id not in sampled and f.file_id not in covered])
+    for f in rest:
+        if f.file_id in covered:
+            d3.file_reports.append({"file_id": f.file_id, "path": f.full_path, "mime_type": f.mime_type,
+                                    "status": "COVERED_BY_INTEGRATED", "tables": [],
+                                    "reason": f"all readings of this hole are in the validated integrated table "
+                                              f"({found}/{n} sampled readings found); not read again"})
+    return _merge_disc([d1, d2, d3]), info
+
+
 def stage_budgets() -> dict[str, Any]:
     """Stage time budgets (config `stages`); a function so that tests can replace it."""
     return dict(config.system().get("stages") or {})
@@ -375,6 +514,10 @@ class _RunState:
         self.skipped_stages: list[str] = []  # stages not started (job time limit too close)
         self.terrain_status: str | None = None
         self.terrain_phases: dict = {}
+        self.selection = None  # discovery.provenance.Selection (dataset of every table file)
+        # stage B / C time split (v4.5): download, workbook open, sheet rows, header detection,
+        # classification, normalisation, QA/QC + dedupe, coordinates, serialisation - seconds
+        self.read_timer: dict[str, float] = {}
 
 
 def _diagnostic(diag_id: str, category: str, step: _Progress, st: _RunState, exc: BaseException | None,
@@ -614,23 +757,45 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
     if listing.get("unlisted_paths") or plan.stopped:
         incomplete.append("A")
 
+    # source selection (v4.5): actual field acquisition of the latest field year by default; planning,
+    # processing / QA-QC products, historical data and files marked for deletion are listed, not read
+    sel = select_sources(files, req.datasets)
+    st.selection = sel
+    planned_ids_files = {e["file"].file_id for e in sel.excluded
+                         if e["dataset"] == "planned" and _collar_named(e["file"])}  # planned hole IDs only
+    to_read = sel.selected + [e["file"] for e in sel.excluded if e["file"].file_id in planned_ids_files]
+
+    def kind_for(sf: SourceFile, sheet: str | None) -> str | None:
+        return "collar_planned" if sf.file_id in planned_ids_files else ov.kind_for(sf, sheet)
+
     # B: collar / survey / pXRF tables, one file at a time (bounded, in memory)
-    step("read_tables", f"0/{len(files)}")
+    step("read_tables", f"0/{len(to_read)}")
     clock.start("read_tables")
 
     def on_file(i: int, n: int, sf: SourceFile) -> None:
         st.item, st.files_read = sf.full_path, i - 1
         step("read_tables", f"{i}/{n}")
-    disc = discover(_collars_first(files), connector.fetch, exclude=ov.is_excluded, column_map=ov.column_map_for,
-                    kind_for=ov.kind_for, on_file=on_file, stop=clock.expired)
+    def read(batch: list[SourceFile]) -> DiscoveryResult:
+        return discover(_collars_first(batch), connector.fetch, exclude=ov.is_excluded, column_map=ov.column_map_for,
+                        kind_for=kind_for, on_file=on_file, stop=clock.expired, timer=st.read_timer)
+    disc, integrated = _read_with_integrated(read, to_read, files, ov, connector, req.datasets)
+    if integrated:
+        sel.integrated = integrated
+    _report_selection(disc, sel, planned_ids_files)
     st.disc, st.item, st.files_read = disc, None, len(disc.file_reports)
     if disc.not_read:
         incomplete.append("B")
     gc.collect()  # file bytes and raw grids of the read phase are released here
 
     step("normalise")
-    tables = _normalise_tables(disc, files, ov, filt, connector)
+    with timed(st.read_timer, "normalisation"):
+        tables = _normalise_tables(disc, files, ov, filt, connector, file_classes=sel.classes)
+    disc = _light_disc(disc)  # raw table grids are not needed after normalisation: release them now
+    st.disc = disc
+    release_memory()
     ctx = {"root": root, "req": req, "ov": ov, "filt": filt, "files": files, "manifest_files": manifest_files,
+           "provenance": sel.report(), "file_classes": dict(sel.classes), "timer": st.read_timer,
+           "planned_id_files": sorted(planned_ids_files),
            "listing": listing, "file_tiers": file_tiers, "disc": disc, "other_paths": listing.pop("paths", []),
            "source_fp": fingerprint([(f["file_id"], f["checksum"] or f["modified_time"] or f["size"])
                                      for f in manifest_files] + [sorted(req.holes or []), ov.raw]),
@@ -652,7 +817,7 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
     if not candidates:  # nothing to search for: the drillhole model is the final model
         final = result if result is not None else _assemble(ctx, built)
         final.phase = "complete"
-        if retain and final.ok:
+        if retain and _retainable(final):
             final.retained = _retain(connector, tables, ctx, final)
         return final
 
@@ -754,7 +919,7 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
             out.retained = _retain(connector, tables, ctx, out, previous)
         return out
     final.phase = "complete"
-    if retain and final.ok:
+    if retain and _retainable(final):
         final.retained = _retain(connector, tables, ctx, final, terrain)
     return final
 
@@ -853,6 +1018,11 @@ def _packed_size(p: dict[str, Any]) -> int:
     return sum(len(c[3]) + 16 * len(c[4] or ()) for c in p["cols"])
 
 
+def _retainable(res: ModelResult) -> bool:
+    """A model, or a run whose read stage stopped before any model existed (Continue processing)."""
+    return res.ok or res.error_code == "READ_INCOMPLETE"
+
+
 def _light_disc(disc: DiscoveryResult) -> DiscoveryResult:
     """The discovery result without table contents (headers and row counts only)."""
     out = DiscoveryResult(file_reports=disc.file_reports, content_sha256=dict(disc.content_sha256),
@@ -893,6 +1063,140 @@ def _retain(connector, tables: dict, ctx: dict, result: ModelResult,
 def _restore(retained: dict[str, Any]) -> tuple[dict, dict]:
     tables = {k: (_unpack_frame(v) if kind == "frame" else v) for k, (kind, v) in retained["tables"].items()}
     return tables, dict(retained["ctx"])
+
+
+_CONTINUE_STATUSES = ("NOT_READ_TIME_BUDGET", "SKIPPED_MEMORY_BUDGET")
+
+
+def files_waiting(retained: dict[str, Any] | None) -> int:
+    """Selected table files of the session's model not read yet (time / memory budget)."""
+    if not retained:
+        return 0
+    disc = (retained.get("ctx") or {}).get("disc")
+    return sum(1 for r in (disc.file_reports if disc is not None else []) if r.get("status") in _CONTINUE_STATUSES)
+
+
+def continue_update(connector: SourceConnector, retained: dict[str, Any], progress: ProgressFn | None = None,
+                    cancelled: Callable[[], bool] | None = None, deadline: float | None = None) -> ModelResult:
+    """Continue processing (v4.5): read the selected files a previous run did not reach (time or
+    memory budget) and merge them into the session's model. Files already read are never read
+    again; the normalised tables come from `retained` (session memory only)."""
+    return _run("continue", connector, progress, cancelled, deadline,
+                lambda step, st, clock, diag_id, t0: _continue(connector, retained, step, st, diag_id, t0, clock))
+
+
+def _merge_tables(old: dict[str, Any], new: dict[str, Any], filt) -> dict[str, Any]:
+    """The session's normalised tables plus those of newly read files. Collars already in the model
+    keep their record (a differing new record is flagged, never silently swapped)."""
+    out = dict(old)
+    issues = list(old["issues"])
+    known = set(old["collars_all"]["Hole_ID"]) if len(old["collars_all"]) else set()
+    nc = new["collars_all"]
+    if len(nc):
+        dup = dict(old["collars_all"].attrs.get("duplicates") or {})
+        for h in sorted(set(nc["Hole_ID"]) & known):
+            o = old["collars_all"].loc[old["collars_all"]["Hole_ID"] == h].iloc[0]
+            n = nc.loc[nc["Hole_ID"] == h].iloc[0]
+            diff = [c for c in ("Easting", "Northing", "Elevation") if pd.notna(o[c]) and pd.notna(n[c])
+                    and abs(float(o[c]) - float(n[c])) > 0.01]
+            d = dup.setdefault(h, {"records": 1, "files": 1, "spellings": [str(o["Hole_ID_Source"])], "conflict": []})
+            d["records"] += 1
+            d["conflict"] = sorted(set(d["conflict"]) | set(diff))
+            if diff:
+                issues.append(Issue("WARNING", "COLLAR_CONFLICT", f"a later file disagrees on {', '.join(diff)}; "
+                                    f"keeping {o['Source_File_Name']} (read first)", hole_id=h))
+        add = nc[~nc["Hole_ID"].isin(known)]
+        ca = pd.concat([old["collars_all"], add], ignore_index=True)
+        ca.attrs["duplicates"] = dup
+        out["collars_all"] = ca
+        add_f = add[add["Hole_ID"].map(filt)] if filt and len(add) else add
+        out["collars"] = pd.concat([old["collars"], add_f], ignore_index=True)
+    for k in ("surveys_all", "surveys", "readings", "values", "assay_r", "assay_v", "geology", "geotech"):
+        if isinstance(new.get(k), pd.DataFrame) and len(new[k]):
+            out[k] = pd.concat([old[k], new[k]], ignore_index=True) if len(old[k]) else new[k]
+    for k in ("surveys_all", "surveys"):
+        if len(out[k]) and {"Hole_ID", "Depth_m"} <= set(out[k].columns):
+            out[k] = out[k].drop_duplicates(["Hole_ID", "Depth_m"], keep="first").reset_index(drop=True)
+    out["pxrf_holes_all"] = set(old["pxrf_holes_all"]) | set(new["pxrf_holes_all"])
+    out["planned_ids"] = set(old["planned_ids"]) | set(new["planned_ids"])
+    out["planned"] = old["planned"] + new["planned"]
+    issues += [i for i in new["issues"] if i.code != "NO_COLLAR_TABLE" and not i.code.startswith("CRS_")]
+    out["issues"] = issues
+    out["failures"] = list(old["failures"]) + list(new["failures"])
+    if old["crs"].get("status") in ("UNKNOWN", None) and new["crs"].get("status") not in ("UNKNOWN", None):
+        out["crs"] = new["crs"]
+    all_known = set(out["collars_all"]["Hole_ID"]) if len(out["collars_all"]) else set()
+    out["parser"] = SampleIdParser(all_known)
+    return out
+
+
+def _continue(connector, retained: dict[str, Any], step: _Progress, st: _RunState, diag_id: str, t0: float,
+              clock: StageClock) -> ModelResult:
+    step("verify_access")
+    tables, ctx = _restore(retained)
+    req: ProcessRequest = ctx["req"]
+    ov, filt = Overrides.from_dict(req.mapping), _hole_filter(req.holes)
+    ctx["ov"], ctx["filt"] = ov, filt
+    previous = ctx.pop("terrain", None)
+    rk = ctx.pop("rkeys", {}) or {}
+    if hasattr(connector, "_rkeys"):
+        connector._rkeys.update(rk)
+    st.root, st.files, st.listing = ctx["root"], ctx["files"], ctx["listing"]
+    st.terrain_roots = ctx.get("terrain_roots") or []
+    old: DiscoveryResult = ctx["disc"]
+    by_id = {f.file_id: f for f in ctx["files"]}
+    todo = [by_id[r["file_id"]] for r in old.file_reports
+            if r.get("status") in _CONTINUE_STATUSES and r["file_id"] in by_id]
+    if not todo:
+        raise ProcessingError("NOTHING_TO_CONTINUE", "Every selected file of this model was already read; nothing "
+                                                     "is waiting.")
+    planned_ids_files = set(ctx.get("planned_id_files") or ())
+
+    def kind_for(sf: SourceFile, sheet: str | None) -> str | None:
+        return "collar_planned" if sf.file_id in planned_ids_files else ov.kind_for(sf, sheet)
+
+    def on_file(i: int, n: int, sf: SourceFile) -> None:
+        st.item, st.files_read = sf.full_path, i - 1
+        step("read_tables", f"{i}/{n}")
+    step("read_tables", f"0/{len(todo)}")
+    clock.start("read_tables")
+    new_disc = discover(_collars_first(todo), connector.fetch, exclude=ov.is_excluded, column_map=ov.column_map_for,
+                        kind_for=kind_for, on_file=on_file, stop=clock.expired, timer=st.read_timer)
+    classes = ctx.get("file_classes") or {}
+    for r in new_disc.file_reports:
+        r.setdefault("dataset", classes.get(r["file_id"], ""))
+    step("normalise")
+    known = set(tables["collars_all"]["Hole_ID"]) if len(tables["collars_all"]) else set()
+    with timed(st.read_timer, "normalisation"):
+        new = _normalise_tables(new_disc, ctx["files"], ov, filt, connector, file_classes=classes, known_extra=known)
+        merged = _merge_tables(tables, new, filt)
+    done = {r["file_id"] for r in new_disc.file_reports}
+    light = _light_disc(new_disc)
+    reports = [r for r in old.file_reports if r["file_id"] not in done] + light.file_reports
+    disc = DiscoveryResult(file_reports=reports, content_sha256={**old.content_sha256, **light.content_sha256},
+                           access_issues=list(old.access_issues) + list(light.access_issues),
+                           not_read=sum(1 for r in reports if r.get("status") == "NOT_READ_TIME_BUDGET"))
+    disc.tables = list(old.tables) + list(light.tables)
+    del new_disc, new
+    release_memory()
+    ctx["disc"], st.disc = disc, disc
+    ctx["timer"] = st.read_timer
+    ctx["continued"] = int(ctx.get("continued") or 0) + 1
+    was = list(ctx.get("incomplete") or [])
+    ctx["incomplete"] = [x for x in was if x == "A"] + (["B"] if disc.not_read else [])
+    step("qaqc_xyz")
+    new_collars = (set(merged["collars_all"]["Hole_ID"]) if len(merged["collars_all"]) else set()) - known
+    if previous is not None and previous.status not in ("PENDING", "NOT_STARTED") and not new_collars:
+        # no new collar: the terrain already read for this model stays valid - not read again
+        ctx["incomplete"] += [x for x in was if x in "DEFG"]
+        final = _assemble(ctx, _finish(merged, previous, ctx))
+        final.phase = "complete"
+        if _retainable(final):
+            final.retained = _retain(connector, merged, ctx, final, previous)
+        return final
+    built = _finish(merged, TerrainResult(status="PENDING"), ctx)
+    return _terrain_stages(connector, merged, ctx, built, None, step, st, clock, diag_id, t0, None, True,
+                           previous=previous)
 
 
 def _terrain_retry(connector, retained: dict[str, Any], area: str | None, step: _Progress, st: _RunState, diag_id: str,
@@ -947,12 +1251,19 @@ def _stage_report(step: _Progress, st: "_RunState", result: ModelResult, failed_
         if key == "A":
             rec["folders"], rec["files"] = listing.get("folders"), len(st.files)
         elif key == "B" and disc is not None:
-            rec["files"] = sum(1 for r in disc.file_reports if r.get("status") not in ("NOT_READ_TIME_BUDGET",))
+            rec["files"] = sum(1 for r in disc.file_reports
+                               if r.get("status") not in ("NOT_READ_TIME_BUDGET",) + _NOT_READ_BY_SELECTION)
+            if st.read_timer:
+                rec["breakdown_s"] = {k: round(v, 2) for k, v in st.read_timer.items()}
         elif key == "D":
             rec["folders"] = tl.get("folders")
             rec["files"] = tl.get("kept")
         if key in (getattr(st, "skipped_stages", None) or []):
             status = "SKIPPED_TIME_BUDGET"
+        elif key in "EFG" and result.ok and getattr(st, "terrain_status", None) == "UNSUPPORTED_RUNTIME":
+            status = "UNSUPPORTED_RUNTIME"  # D (the search) did its work; E-G could not read rasters
+        elif key in "EF" and result.ok and getattr(st, "terrain_status", None) == "RESOURCE_LIMIT":
+            status = "RESOURCE_LIMIT"  # no memory headroom for a terrain grid (exact numbers in the report)
         elif not ran:
             status = ("SKIPPED_TIME_BUDGET" if key in (getattr(st, "skipped_stages", None) or []) else
                       "NOT_NEEDED" if key in "DEFG" and result.ok else "NOT_STARTED")
@@ -962,8 +1273,6 @@ def _stage_report(step: _Progress, st: "_RunState", result: ModelResult, failed_
             status = "PARTIAL_TIME_BUDGET"
         elif key in "DEFG" and getattr(st, "terrain_status", None) in ("FAILED", "CANCELLED"):
             status = st.terrain_status
-        elif key in "EFG" and getattr(st, "terrain_status", None) == "UNSUPPORTED_RUNTIME":
-            status = "UNSUPPORTED_RUNTIME"  # D (the search) did its work; E-G could not read rasters
         else:
             status = "DONE"
         rec["status"] = status
@@ -982,6 +1291,9 @@ def _log_stages(kind: str, diag_id: str | None, perf: list[dict]) -> None:
                  p["throttle_wait_s"], p["api_s"], p["compute_s"], p["folders"] if p["folders"] is not None else "-",
                  p["files"] if p["files"] is not None else "-", p["downloads"], round(p["bytes"] / 1048576, 1),
                  p["peak_rss_mb"] if p["peak_rss_mb"] is not None else "-")
+        if p.get("breakdown_s"):  # v4.5: where the read stage spends its time (seconds only)
+            log.info("stage diag=%s run=%s key=%s breakdown %s", diag_id or "-", kind, p["key"],
+                     " ".join(f"{k}={v}" for k, v in sorted(p["breakdown_s"].items())))
 
 
 # table files this server could not hold (memory / size / cell budget): reported, never truncated
@@ -1053,7 +1365,14 @@ def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
         status = "NEEDS_MAPPING" if schema["needs_confirmation"] else "NO_MODEL"
         code = status
         message = "No 3D model could be built: " + "; ".join(_no_model_reasons(disc, built, summary)) + "."
-        if status == "NEEDS_MAPPING":
+        if disc.not_read:
+            # the read stage stopped at its budget before the needed tables were read: not missing
+            # data and not a schema question - Continue processing reads the rest (nothing twice)
+            status, code = "NO_MODEL", "READ_INCOMPLETE"
+            message = (f"No 3D model yet: {disc.not_read} selected file(s) were not read within the read-stage "
+                       f"time budget (not treated as missing). Use Continue processing to read them - files "
+                       f"already read are not read again.")
+        elif status == "NEEDS_MAPPING":
             message += " Confirm the schema mapping to continue."
     problems = len(access) + summary["tables_not_processed"] + len(limited) + len(incomplete)
     run_status = ("FAILED" if status != "MODEL_READY" and not placeable else
@@ -1072,7 +1391,9 @@ def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
         if incomplete:
             parts.append(f"stage(s) {', '.join(incomplete)} stopped at their time budget "
                          f"({summary['folders_not_listed_time_budget']} folder(s) not listed, "
-                         f"{disc.not_read} file(s) not read)" if set(incomplete) & {"A", "B"} else
+                         f"{disc.not_read} file(s) not read"
+                         + ("; 'Continue processing' reads them" if disc.not_read else "") + ")"
+                         if set(incomplete) & {"A", "B"} else
                          "terrain was not started: the job time limit was too close (Retry terrain)"
                          if terrain.status == "NOT_STARTED" else
                          f"terrain stage(s) {', '.join(incomplete)} stopped at their time budget (Retry terrain)")
@@ -1089,12 +1410,13 @@ def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
             "assay_readings": built["assay_readings"], "assay_values": built["assay_values"]}
     payload = payload_gz = cfg = None
     if status == "MODEL_READY":
-        payload = build_payload(base, {k: meta[k] for k in ("project_name", "source_name", "source_id",
-                                                             "processed_at", "engine_version", "crs",
-                                                             "dip_convention", "status", "hole_filter",
-                                                             "synthetic", "terrain_status")})
-        payload_gz = encode_payload(payload)
-        cfg = build_model_config(payload, hashlib.sha256(payload_gz).hexdigest())
+        with timed(ctx.get("timer"), "serialisation"):
+            payload = build_payload(base, {k: meta[k] for k in ("project_name", "source_name", "source_id",
+                                                                 "processed_at", "engine_version", "crs",
+                                                                 "dip_convention", "status", "hole_filter",
+                                                                 "synthetic", "terrain_status")})
+            payload_gz = encode_payload(payload)
+            cfg = build_model_config(payload, hashlib.sha256(payload_gz).hexdigest())
 
     readings = built["readings"]
     qaqc_report = {"summary": summary, "issues": [i.as_dict() for i in built["issues"]],
@@ -1127,6 +1449,19 @@ def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
             "detail": f"{pl.get('mode')}: drilling {', '.join(pl.get('drilling_folders') or []) or '-'}; terrain "
                       f"{', '.join(pl.get('terrain_folders') or []) or '-'}; "
                       f"{len(pl.get('other_topics') or [])} other-topic folder(s) not entered"})
+    prov = ctx.get("provenance")
+    if prov:
+        discovery["provenance"] = prov
+        keys = [stp.get("key") for stp in discovery["steps"]]
+        n = prov.get("files_by_dataset") or {}
+        other = {k: v for k, v in n.items() if k != "actual" and v}
+        discovery["steps"].insert(keys.index("collar_files") if "collar_files" in keys else len(keys), {
+            "key": "datasets", "state": "done" if n.get("actual") else "warning", "count": n.get("actual", 0),
+            "detail": (f"actual field data{' ' + str(prov['latest_year']) if prov.get('latest_year') else ''}: "
+                       f"{n.get('actual', 0)} table file(s) selected"
+                       + (f"; not selected: {', '.join(f'{k} {v}' for k, v in other.items())}" if other else "")
+                       + (f"; {len(prov.get('equivalent_exports') or [])} equivalent export(s) read once"
+                          if prov.get("equivalent_exports") else ""))})
     if built.get("table_failures"):
         discovery["table_failures"] = built["table_failures"]
     if limited:
@@ -1269,7 +1604,8 @@ def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict
         {"key": "crs", "state": "done" if crs.get("status") in ("STATED_IN_SOURCE", "CONFIRMED_BY_USER") else "warning",
          "count": None, "detail": f"{crs.get('status')} {('EPSG:' + str(crs['epsg'])) if crs.get('epsg') else ''}".strip()},
         {"key": "terrain", "state": "pending" if terrain.status == "PENDING" else "done" if terrain.status == "READY" else "warning"
-         if terrain.status in ("PARTIAL", "FLAT_ONLY", "NOT_ALIGNED", "FAILED", "NOT_STARTED", "UNSUPPORTED_RUNTIME")
+         if terrain.status in ("PARTIAL", "FLAT_ONLY", "NOT_ALIGNED", "FAILED", "NOT_STARTED", "UNSUPPORTED_RUNTIME",
+                               "RESOURCE_LIMIT")
          or search_cut
          else "missing",
          "count": len(terrain.patches),
@@ -1352,11 +1688,32 @@ def _per_table(fn: Callable, tables: list, failures: list[dict], issues: list[Is
     return fn(good, *args, **kw)
 
 
+def _tag_collar_sources(tables: list) -> None:
+    """Collar source priority (v4.5): an authoritative collar REGISTER (one table for several holes,
+    not inside a hole folder) before measured collar SURVEY files (per hole / collar-survey folder),
+    before other collar tables. normalize_collars resolves conflicts in this order."""
+    for t in tables:
+        t.notes = [n for n in t.notes if n not in ("collar_register", "collar_survey")]
+        col = t.std_col("Hole_ID")
+        n_holes = t.frame[col].map(canon_hole_id).dropna().nunique() if col and len(t.frame) else 0
+        segs = [p for p in t.source.path.split("/") if p]
+        in_hole_folder = any(_GENERIC_HOLE_RE.fullmatch(re.sub(r"^\s*\d{1,3}\s*[.)_\-]\s*", "", s).strip())
+                             for s in segs)
+        survey_folder = any(re.search(r"collar\s*survey|site\s*setup|survey", s, re.I) for s in segs[-2:])
+        if n_holes >= 2 and not in_hole_folder and not survey_folder:
+            t.notes.append("collar_register")
+        elif in_hole_folder or survey_folder:
+            t.notes.append("collar_survey")
+
+
 def _normalise_tables(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, filt,
-                      connector: SourceConnector) -> dict[str, Any]:
-    """Collar, survey, pXRF, assay and interval tables -> normalised frames (no terrain yet)."""
+                      connector: SourceConnector, file_classes: dict[str, str] | None = None,
+                      known_extra: set[str] | None = None) -> dict[str, Any]:
+    """Collar, survey, pXRF, assay and interval tables -> normalised frames (no terrain yet).
+    `known_extra`: hole IDs already known from the session (Continue processing)."""
     issues: list[Issue] = []
     failures: list[dict] = []
+    _tag_collar_sources(disc.by_kind("collar"))
     collars, ci = _per_table(normalize_collars, disc.by_kind("collar"), failures, issues, ov)
     issues += ci
     planned = disc.by_kind("collar_planned")
@@ -1371,13 +1728,13 @@ def _normalise_tables(disc: DiscoveryResult, files: list[SourceFile], ov: Overri
             planned_ids = set()
         issues.append(Issue("INFO", "PLANNED_COLLARS_IGNORED", "Planned/design collar tables are not used for "
                             "the model", count=len(planned)))
-    if collars.empty:
+    if collars.empty and not known_extra:
         issues.append(Issue("ERROR", "NO_COLLAR_TABLE", "No collar table found: readings cannot be placed in 3D"))
     collars_all = collars  # before the hole filter: the audit reports every hole, filtered or not
     if filt:
         collars = collars[collars["Hole_ID"].map(filt)].reset_index(drop=True)
 
-    known = {h for h in collars_all["Hole_ID"] if isinstance(h, str) and h}
+    known = {h for h in collars_all["Hole_ID"] if isinstance(h, str) and h} | set(known_extra or ())
     if not known:  # no collars: still identify holes (for the QA/QC report) from names/columns
         for t in disc.by_kind("pxrf"):
             for m in _GENERIC_HOLE_RE.finditer(t.source.full_path):
@@ -1432,12 +1789,16 @@ def _finish(t: dict[str, Any], terrain: TerrainResult, ctx: dict[str, Any]) -> d
     if conv_status == "AMBIGUOUS_MIXED_SIGNS":
         issues.append(Issue("WARNING", "DIP_CONVENTION_AMBIGUOUS", "Dips have mixed signs; holes treated as "
                             "downward. Confirm the dip convention in the schema mapping."))
-    trajs, ti = build_trajectories(collars, surveys, convention)
+    tm = ctx.get("timer")
+    with timed(tm, "coordinates"):
+        trajs, ti = build_trajectories(collars, surveys, convention)
     issues += ti
 
-    qa = apply_qaqc(t["readings"], t["values"], collars, trajs)
+    with timed(tm, "qaqc_dedupe"):
+        qa = apply_qaqc(t["readings"], t["values"], collars, trajs)
     issues += qa.issues
-    located = locate(qa.readings, trajs)
+    with timed(tm, "coordinates"):
+        located = locate(qa.readings, trajs)
 
     all_paths = [f.full_path for f in files]
     path_area = areas_from_paths(all_paths, parser)
@@ -1472,10 +1833,26 @@ def _finish(t: dict[str, Any], terrain: TerrainResult, ctx: dict[str, Any]) -> d
     filtered_out = {h for h in discovered if filt and not filt(h)}
     collar_area_all = {h: a for h, a in zip(collars_all["Hole_ID"], collars_all["Area"]) if isinstance(a, str) and a}
     audit_areas = {**assign_areas(sorted(discovered), collar_area_all, path_area, ov.areas), **areas}
+    # provenance of every hole ID (v4.5): the datasets whose files name it, and the collar's dataset
+    classes = ctx.get("file_classes") or {}
+    hole_ds: dict[str, set[str]] = {}
+    if classes:
+        by_ds: dict[str, list[str]] = {}
+        for f in files:
+            if f.file_id in classes:
+                by_ds.setdefault(classes[f.file_id], []).append(f.full_path)
+        for dsn, paths in by_ds.items():
+            for h in holes_in_paths(paths, discovered):
+                hole_ds.setdefault(h, set()).add(dsn)
+        for h in t["pxrf_holes_all"]:
+            hole_ds.setdefault(h, set()).add("actual")
+    collar_ds = {h: classes.get(fid, "actual") for h, fid in zip(collars_all["Hole_ID"], collars_all["Source_File_ID"])
+                 } if classes and len(collars_all) else {}
     audit = hole_audit(discovered=discovered, filtered_out=filtered_out, collars_all=collars_all,
                        surveys_all=surveys_all, readings=located, pxrf_found=pxrf_found, trajectories=trajs,
                        traces=traces, areas=audit_areas, collars_final=collars, dem_samples=terrain.samples,
-                       planned=t["planned_ids"])
+                       planned=t["planned_ids"], hole_datasets=hole_ds, collar_datasets=collar_ds,
+                       duplicates=collars_all.attrs.get("duplicates") or {})
     shown_abs = set(audit.loc[audit["Included_Absolute_3D"], "Hole_ID"]) if len(audit) else set()
     if len(comp):
         comp["In_3D_Model"] = comp["Hole_ID"].isin(shown_abs)
@@ -1596,7 +1973,13 @@ def schema_report(disc: DiscoveryResult, built: dict) -> dict[str, Any]:
 
     v, r = built["values"], built["readings"]
     for t in disc.tables:
-        if t.kind == "unknown":
+        if t.kind == "unknown" and "not_pxrf:no_sample_or_depth_reference" in t.notes:
+            # element values were measured but no hole / sample / depth column was recognised
+            mapped = set(t.column_map.values())
+            missing = ([] if {"Hole_ID", "Sample_ID"} & mapped else ["Hole_ID"]) + (
+                [] if {"Depth_m", "From_m"} & mapped else ["Depth_m"])
+            items.append(table_item(t, "unplaced_readings", missing))
+        elif t.kind == "unknown":
             items.append(table_item(t, "unknown_table"))
         elif t.kind == "collar":
             missing = [f for f in ("Hole_ID", "Easting", "Northing") if f not in set(t.column_map.values())]

@@ -30,10 +30,18 @@
   <button id="btnClear" type="button" data-i18n="clear">Clear Session</button>
   <button id="btnDriveTest" type="button" data-i18n="drive_test">Test Google Drive connection</button>
   <button id="btnCancel" type="button" class="warn" hidden data-i18n="cancel_run">Cancel</button>
+  <button id="btnContinue" type="button" hidden data-i18n="btn_continue">Continue processing</button>
   <details class="opts"><summary data-i18n="options">Options</summary>
     <div class="opts-pop">
       <div class="optrow"><label for="fHoles" data-i18n="holes_filter">Hole filter</label><input id="fHoles" type="text" spellcheck="false" data-i18n-ph="holes_ph"></div>
       <div class="optrow"><label for="fProject" data-i18n="project_label">Project label</label><input id="fProject" type="text" data-i18n-ph="auto_detect"></div>
+      <fieldset class="optrow datasets"><legend data-i18n="f_datasets">Also include datasets</legend>
+        <label><input type="checkbox" name="ds" value="actual_earlier"> <span data-i18n="dset_actual_earlier">Earlier field years</span></label>
+        <label><input type="checkbox" name="ds" value="historical"> <span data-i18n="dset_historical">Historical data</span></label>
+        <label><input type="checkbox" name="ds" value="derived"> <span data-i18n="dset_derived">Processing / QA-QC products</span></label>
+        <label><input type="checkbox" name="ds" value="equivalent_exports"> <span data-i18n="dset_equivalent_exports">Equivalent exports</span></label>
+      </fieldset>
+      <div class="muted small" data-i18n="datasets_note"></div>
       <div class="muted small" data-i18n="advanced_note"></div>
     </div>
   </details>

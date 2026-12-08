@@ -121,3 +121,71 @@ def test_dockerfile_installs_the_gdal_system_library_and_checks_the_import():
     assert "rasterio" in req
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "docker build" in ci and "terrain-check" in ci and "--memory=512m" in ci
+
+
+# ----------------------------------------------------------------------------- memory budget (v4.5)
+def test_memory_plan_fits_the_grid_to_the_headroom(monkeypatch):
+    from ngm3d.terrain.build import memory_plan
+
+    monkeypatch.delenv("NGM_TERRAIN_MEMORY_LIMIT_MB", raising=False)
+
+    cfg = {"grid_max_cells": 320, "memory_limit_mb": 470, "gdal_cache_mb": 64, "memory_reserve_mb": 24}
+    ok = memory_plan(cfg, 1, rss_mb=200.0)
+    assert ok["status"] == "OK" and ok["grid"] == 320 and ok["headroom_mb"] == 182.0
+    tight = memory_plan(cfg, 6, rss_mb=362.0)  # 20 MB headroom for 6 patches
+    assert tight["status"] == "REDUCED" and 64 <= tight["grid"] < tight["grid_requested"]
+    full = memory_plan(cfg, 1, rss_mb=440.0)  # the v4.4 production peak: no room for a grid
+    assert full["status"] == "RESOURCE_LIMIT" and full["grid"] == 0 and full["headroom_mb"] < 0
+    assert memory_plan(cfg, 1, rss_mb=None)["status"] == "NOT_MEASURED"  # never guessed
+    assert memory_plan({**cfg, "memory_limit_mb": 0}, 1, rss_mb=999.0)["status"] == "NOT_MEASURED"
+
+
+def test_memory_limit_env_override(monkeypatch):
+    from ngm3d.terrain.build import memory_limit_mb
+
+    monkeypatch.setenv("NGM_TERRAIN_MEMORY_LIMIT_MB", "300")
+    assert memory_limit_mb({"memory_limit_mb": 470}) == 300.0
+    monkeypatch.setenv("NGM_TERRAIN_MEMORY_LIMIT_MB", "0")
+    assert memory_limit_mb({"memory_limit_mb": 470}) is None
+
+
+@pytest.mark.skipif(not capability.probe()["rasterio_available"], reason="rasterio not available here")
+@pytest.mark.parametrize("rss, expect", [(440.0, "RESOURCE_LIMIT"), (362.0, "READY")])
+def test_terrain_memory_limit_is_reported_not_an_oom(monkeypatch, rss, expect):
+    import ngm3d.terrain.build as tb
+    from ngm3d import config
+    from tests.test_terrain_audit import _collars, _con, geotiff, surface
+
+    big = {**config.system()["terrain"], "grid_max_cells": 600}  # 20 MB headroom fits ~467 x 467 vertices
+    monkeypatch.setattr("ngm3d.terrain.build.tcfg", lambda: big)
+    monkeypatch.setenv("NGM_TERRAIN_MEMORY_LIMIT_MB", "470")
+    monkeypatch.setattr(tb, "memory_mb", lambda: (rss, rss))
+    con, files = _con({"dem.tif": geotiff(surface())})
+    r = tb.build_terrain(con, files, _collars(), {"status": "STATED_IN_SOURCE", "epsg": 32648})
+    assert r.status == expect and r.memory["rss_mb"] == rss and r.memory["limit_mb"] == 470.0
+    if expect == "RESOURCE_LIMIT":
+        assert not r.patches and "470 MB" in r.message and "440.0 MB" in r.message
+        row = next(x for x in r.rasters if x["name"] == "dem.tif")
+        assert "MEMORY_LIMIT" in row["note"] and tb.raster_outcome(row) == "RESOURCE_LIMIT"
+        assert tb.category_outcome([row], searched=True, search_complete=True) == "RESOURCE_LIMIT"
+        assert r.filled is not None  # DEM sampling of collar elevations is a few pixels, done before grids
+    else:  # small headroom: a coarser real DEM grid, never a fake surface
+        assert r.memory["status"] == "REDUCED" and r.patches
+        assert max(r.patches[0]["nx"], r.patches[0]["ny"]) <= r.memory["grid"] + 1
+        assert any("reduced" in h for h in r.hints)
+
+
+@pytest.mark.skipif(not capability.probe()["rasterio_available"], reason="rasterio not available here")
+def test_engine_keeps_drillholes_when_terrain_memory_is_short(monkeypatch):
+    import ngm3d.terrain.build as tb
+    from tests.test_terrain_audit import DRONE, alpha_with, geotiff, run, surface
+
+    monkeypatch.setenv("NGM_TERRAIN_MEMORY_LIMIT_MB", "470")
+    monkeypatch.setattr(tb, "memory_mb", lambda: (450.0, 450.0))
+    res = run(alpha_with({f"{DRONE}/dem.tif": geotiff(surface(), nodata=-9999.0)}))
+    assert res.ok and res.summary["holes_absolute_3d"] >= 5 and res.summary["terrain_status"] == "RESOURCE_LIMIT"
+    rep = {s["key"]: s["status"] for s in res.diagnostic["stages"]}
+    assert rep["E"] == "RESOURCE_LIMIT" and rep["B"] == "DONE"
+    dem = next(s for s in res.discovery["steps"] if s["key"] == "dem")
+    assert dem["outcome"] == "RESOURCE_LIMIT"
+    assert res.terrain_report["memory"]["status"] == "RESOURCE_LIMIT"

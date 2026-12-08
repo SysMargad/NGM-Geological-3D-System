@@ -13,7 +13,7 @@ from ..models import RawTable, SourceFile
 from .classify import classify_table
 from .schema import SchemaMatcher, default_matcher
 from ..util import release_memory
-from .tables import TableLimits, UnsupportedFile, expand_zip, iter_grids, locate_table, memory_over
+from .tables import TableLimits, UnsupportedFile, expand_zip, iter_grids, locate_table, memory_over, timed
 
 log = logging.getLogger(__name__)
 
@@ -89,7 +89,8 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
              column_map: Callable[[SourceFile], dict[str, str]] | None = None,
              kind_for: Callable[[SourceFile, str | None], str | None] | None = None,
              on_file: Callable[[int, int, SourceFile], None] | None = None,
-             limits: TableLimits | None = None, stop: Callable[[], bool] | None = None) -> DiscoveryResult:
+             limits: TableLimits | None = None, stop: Callable[[], bool] | None = None,
+             timer: dict[str, float] | None = None) -> DiscoveryResult:
     """Read every tabular file in memory and locate its tables - one file and one sheet at a time.
 
     column_map / kind_for apply user-confirmed column roles and table kinds (schema mapping);
@@ -97,7 +98,10 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
     beyond the limits (TableLimits) is reported with the exact limitation, never truncated; a
     sheet that cannot be parsed is reported and the other sheets and files are still read.
     `stop()` true (stage time budget): the files not read yet are reported as
-    NOT_READ_TIME_BUDGET (listed, never silently dropped) and the tables read so far are used."""
+    NOT_READ_TIME_BUDGET (listed, never silently dropped) and the tables read so far are used; it is
+    also checked inside a large sheet (the file being read is then dropped whole and reported).
+    `timer` receives seconds per step: download, open_workbook, sheet_rows, header_detection,
+    classification."""
     from ..parsers.pxrf_adapters import select_adapter
 
     matcher = matcher or default_matcher()
@@ -113,14 +117,20 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
     # an entry is (file, None) - fetched from the source - or (archive member, loader)
     queue: list[tuple[SourceFile, Callable[[], bytes] | bytes | None]] = [(f, None) for f in files]
     done = 0
+
+    def not_read(sf: SourceFile, report: dict | None = None) -> None:
+        r = report if report is not None else {"file_id": sf.file_id, "path": sf.full_path,
+                                               "mime_type": sf.mime_type}
+        r.update(status="NOT_READ_TIME_BUDGET", tables=[],
+                 limit="Not read: the stage time budget was reached ('Continue processing' reads it without "
+                       "repeating the files already read).")
+        if report is None:
+            result.file_reports.append(r)
+        result.not_read += 1
     while queue:
         if stop is not None and stop():
             for sf, _ in queue:
-                result.file_reports.append({"file_id": sf.file_id, "path": sf.full_path, "mime_type": sf.mime_type,
-                                            "status": "NOT_READ_TIME_BUDGET", "tables": [],
-                                            "limit": "Not read: the stage time budget was reached (retry with a "
-                                                     "narrower link or the hole filter)."})
-            result.not_read += len(queue)
+                not_read(sf)
             queue.clear()
             break
         sf, data = queue.pop(0)
@@ -164,10 +174,11 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
             log.warning("table file skipped: memory budget (rss_mb=%s)", rss)  # no names in logs
             continue
         try:
-            if data is None:
-                data = fetch(sf)
-            elif callable(data):
-                data = data()
+            with timed(timer, "download"):
+                if data is None:
+                    data = fetch(sf)
+                elif callable(data):
+                    data = data()
             result.content_sha256[sf.file_id] = hashlib.sha256(data).hexdigest()
             if ext in archives:
                 members = expand_zip(sf, data)
@@ -175,7 +186,14 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
                 report["status"] = f"ARCHIVE_EXPANDED ({len(members)} members)"
                 continue
             found, limited, failed = _read_tables(sf, data, matcher, lim, lim.max_total_cells - cells_kept, report,
-                                                  result, column_map, kind_for, select_adapter)
+                                                  result, column_map, kind_for, select_adapter, stop, timer)
+        except _StopFile:  # the stage budget ended inside this file: nothing of it is used
+            data = None
+            not_read(sf, report)
+            for qsf, _ in queue:
+                not_read(qsf)
+            queue.clear()
+            break
         except UnsupportedFile as exc:
             report["status"] = f"UNSUPPORTED: {exc}"
             continue
@@ -210,13 +228,27 @@ def discover(files: list[SourceFile], fetch: Callable[[SourceFile], bytes],
     return result
 
 
+class _StopFile(Exception):
+    """The stage time budget ended while a file was being read."""
+
+
 def _read_tables(sf, data, matcher, lim, cells_left, report, result, column_map, kind_for,
-                 select_adapter) -> tuple[int, int, int]:
+                 select_adapter, stop=None, timer=None) -> tuple[int, int, int]:
     """Locate, map and classify the tables of one file, one sheet at a time. Returns (tables
-    found, sheets over a limit, sheets that failed)."""
+    found, sheets over a limit, sheets that failed). The file's tables are added to `result` only
+    when the whole file was read (a time-budget stop inside it raises _StopFile)."""
     found = limited = failed = 0
     max_cells = max(0, min(lim.max_sheet_cells, cells_left))
-    for sheet, rows, hints in iter_grids(sf, data, matcher, max_cells, lim.rss_soft_limit_mb):
+    tables_of_file: list[RawTable] = []
+    for sheet, rows, hints in iter_grids(sf, data, matcher, max_cells, lim.rss_soft_limit_mb, stop, timer):
+        if hints.get("limit") == "TIME_BUDGET":
+            report["tables"] = []
+            raise _StopFile()
+        if rows is None and (hints.get("skipped") or hints.get("not_relevant")):
+            report.setdefault("skipped_sheets", []).append(
+                {"sheet": sheet, "reason": "sheet name (chart / pivot / lookup / instructions)"
+                 if hints.get("skipped") else "no drillhole columns (hole, sample, depth, coordinates, elements)"})
+            continue
         if rows is None:
             limited += 1
             if max_cells < lim.max_sheet_cells and hints.get("limit") == "SHEET_TOO_LARGE":
@@ -227,7 +259,8 @@ def _read_tables(sf, data, matcher, lim, cells_left, report, result, column_map,
             log.warning("table sheet not read: %s", hints.get("limit"))  # code only - no names
             continue
         try:
-            table = locate_table(sf, sheet, rows, matcher, hints)
+            with timed(timer, "header_detection"):
+                table = locate_table(sf, sheet, rows, matcher, hints)
         except MemoryError:
             raise
         except Exception as exc:  # one malformed sheet must not stop the file or the import
@@ -240,11 +273,12 @@ def _read_tables(sf, data, matcher, lim, cells_left, report, result, column_map,
         if table is None:
             continue
         try:
-            if column_map:
-                table.apply_column_map(column_map(sf))
-            if len(table.value_elements()) >= 2:
-                select_adapter(table)
-            classify_table(table)
+            with timed(timer, "classification"):
+                if column_map:
+                    table.apply_column_map(column_map(sf))
+                if len(table.value_elements()) >= 2:
+                    select_adapter(table)
+                classify_table(table)
         except Exception as exc:
             failed += 1
             report.setdefault("sheet_errors", []).append({"sheet": sheet, "error": type(exc).__name__})
@@ -262,10 +296,13 @@ def _read_tables(sf, data, matcher, lim, cells_left, report, result, column_map,
             "columns": headers[:MAX_REPORTED_COLUMNS], "columns_all": headers,
             "mapped": {c: s for c, s in table.column_map.items() if c in headers[:MAX_REPORTED_COLUMNS]},
             "elements": sorted({e.analyte for e in table.value_elements()}),
+            **({"not_pxrf": [n.split(":", 1)[1] for n in table.notes if n.startswith("not_pxrf:")][0]}
+               if any(n.startswith("not_pxrf:") for n in table.notes) else {}),
         })
-        result.tables.append(table)
+        tables_of_file.append(table)
         found += 1
         cells_left -= int(len(table.frame)) * len(headers)
+    result.tables.extend(tables_of_file)
     return found, limited, failed
 
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -27,6 +28,7 @@ import numpy as np
 import pandas as pd
 
 from ..models import SourceFile
+from ..util import memory_mb, release_memory
 from .classify import (is_pointcloud, is_raster, is_vector, name_role, siblings, tcfg, unsupported_format)
 from .drive_io import DriveRasterIO, ReadBudget, ReadLimit, gdal_env
 
@@ -57,6 +59,7 @@ class TerrainResult:
     groups: list[dict[str, Any]] = field(default_factory=list)
     phases: dict[str, dict[str, float]] = field(default_factory=dict)
     incomplete: list[str] = field(default_factory=list)  # phases stopped by their time budget
+    memory: dict[str, Any] = field(default_factory=dict)  # v4.5 terrain memory plan (memory_plan)
 
     def report(self) -> dict[str, Any]:
         """Everything except the grids (for the terrain source report)."""
@@ -66,7 +69,7 @@ class TerrainResult:
                 "patches": [{k: v for k, v in p.items() if k not in ("z", "rgb", "a", "hs")} for p in self.patches],
                 "bytes_read_mb": round(self.bytes_read / 1048576, 1), "requests": self.requests,
                 "seconds": round(self.seconds, 1), "groups": self.groups, "phases": self.phases,
-                "incomplete": self.incomplete}
+                "incomplete": self.incomplete, "memory": self.memory}
 
     def payload(self) -> dict[str, Any]:
         return {"status": self.status, "patches": self.patches}
@@ -542,6 +545,9 @@ class _Builder:
         if not res.patches and self.area_holes is not None and not any(g["selected"] for g in res.groups):
             res.status = "NOT_ALIGNED"
             res.message = "No collar of the selected area lies inside a terrain raster."
+        elif not res.patches and res.memory.get("status") == "RESOURCE_LIMIT":
+            res.status = "RESOURCE_LIMIT"
+            res.message = f"Terrain rasters cover the collars but were not read: {memory_text(res.memory)}."
         elif not res.patches:
             res.status = "NOT_ALIGNED"
             res.message = "Terrain rasters cover the collars, but no terrain could be read within the limits."
@@ -629,12 +635,26 @@ class _Builder:
                                "covered": sum(1 for h in holes if h in covered), "loaded": False})
         self.n_groups = sum(1 for g in res.groups if g["selected"])
         unit = 1 / 111320.0 if collar_crs.is_geographic else 1.0
-        total_cells = 400_000
-        gmax = int(self.cfg.get("grid_max_cells", 320))
-        gmax = max(64, min(gmax, int(math.sqrt(total_cells / max(1, min(len(groups), max_p))))))
+        release_memory()  # inspection buffers go before the grids are allocated
+        plan = memory_plan(self.cfg, max(1, self.n_groups), memory_mb()[0])
+        res.memory = plan
+        if plan["status"] == "RESOURCE_LIMIT":
+            self._memory_stop(usable, plan)
+            return
+        if plan["status"] == "REDUCED":
+            res.hints.append(f"Terrain grid reduced to {plan['grid']} x {plan['grid']} vertices (requested "
+                             f"{plan['grid_requested']}) to stay within memory: {memory_text(plan)}.")
+        gmax = plan["grid"]
         for gi, g in enumerate(groups[:max_p]):
             if not res.groups[gi]["selected"]:
                 continue
+            rss = memory_mb()[0]
+            lim = plan["limit_mb"]
+            if lim is not None and rss is not None and rss > lim - plan["gdal_cache_mb"]:
+                plan.update(status="RESOURCE_LIMIT_PARTIAL", rss_mb=rss)
+                res.groups[gi]["note"] = f"MEMORY_LIMIT: {memory_text(plan)}"
+                res.hints.append(f"Terrain of the remaining collar group(s) was not read: {memory_text(plan)}.")
+                break
             self.progress(f"patch {gi + 1}/{min(len(groups), max_p)}")
             members = [pts[i] for i in g]
             xs, ys = [p[1] for p in members], [p[2] for p in members]
@@ -703,6 +723,15 @@ class _Builder:
             res.patches.append(patch)
             res.groups[gi]["loaded"] = True
 
+    def _memory_stop(self, usable: list[dict], plan: dict[str, Any]) -> None:
+        """Not enough memory for any terrain grid: report it on every usable raster (RESOURCE_LIMIT)."""
+        txt = memory_text(plan)
+        for r in usable:
+            r["note"] = f"MEMORY_LIMIT: not read - {txt}"
+        self.res.hints.append(f"Terrain was not read to protect the drillhole model from running out of memory "
+                              f"({txt}). The drillhole model is complete; retry terrain later (Load terrain) or "
+                              f"use a larger instance (only with approval).")
+
     def _done(self, t0: float) -> TerrainResult:
         self.phase(None)
         self.res.bytes_read = self.budget.used
@@ -726,6 +755,59 @@ def _hillshade(z: np.ndarray, cell: float, azimuth: float = 315.0, altitude: flo
     return out.round()
 
 
+# v4.5 terrain memory budget. Terrain grids are allocated after the drillhole model exists, so the
+# process already holds the session's tables: before any DEM / orthophoto window is decoded the
+# process memory (RSS) is measured and the grid resolution is chosen to fit the headroom under the
+# instance limit (GDAL block cache and a serialisation reserve counted). Too little headroom: no
+# terrain grid is read and the exact numbers are reported (RESOURCE_LIMIT) - never an out-of-memory
+# kill that would also lose the drillhole model. A smaller grid is a coarser terrain, never a fake one.
+GRID_BYTES_PER_CELL = 96  # z + RGB float32 grids, reprojection sources, mask, hillshade, payload lists
+MIN_GRID = 64
+
+
+def memory_limit_mb(cfg: dict[str, Any] | None = None) -> float | None:
+    """The process memory the terrain stage may grow to (None: not enforced)."""
+    cfg = cfg if cfg is not None else tcfg()
+    v: Any = cfg.get("memory_limit_mb", 470)
+    env = os.environ.get("NGM_TERRAIN_MEMORY_LIMIT_MB", "").strip()  # host tuning; "0" = off
+    if env:
+        try:
+            v = float(env)
+        except ValueError:
+            pass
+    return float(v) if v else None
+
+
+def memory_plan(cfg: dict[str, Any], n_patches: int, rss_mb: float | None = None) -> dict[str, Any]:
+    """Grid side (vertices) for `n_patches` terrain patches within the memory headroom."""
+    gmax = int(cfg.get("grid_max_cells", 320))
+    gmax = max(MIN_GRID, min(gmax, int(math.sqrt(400_000 / max(1, n_patches)))))
+    limit = memory_limit_mb(cfg)
+    cache = float(cfg.get("gdal_cache_mb", 64))
+    reserve = float(cfg.get("memory_reserve_mb", 24))
+    plan: dict[str, Any] = {"limit_mb": limit, "rss_mb": rss_mb, "gdal_cache_mb": cache, "reserve_mb": reserve,
+                            "patches": n_patches, "grid_requested": gmax, "grid": gmax, "headroom_mb": None,
+                            "status": "NOT_MEASURED" if limit is None or rss_mb is None else "OK"}
+    if plan["status"] == "NOT_MEASURED":
+        return plan
+    headroom = limit - rss_mb - cache - reserve
+    plan["headroom_mb"] = round(headroom, 1)
+    per_cell = GRID_BYTES_PER_CELL * max(1, n_patches)
+    if headroom * 1048576 < per_cell * MIN_GRID * MIN_GRID or headroom < float(cfg.get("memory_min_headroom_mb", 16)):
+        plan.update(status="RESOURCE_LIMIT", grid=0)
+        return plan
+    fit = int(math.sqrt(headroom * 1048576 / per_cell))
+    if fit < gmax:
+        plan.update(status="REDUCED", grid=max(MIN_GRID, fit))
+    return plan
+
+
+def memory_text(plan: dict[str, Any]) -> str:
+    return (f"server memory {plan['rss_mb']} MB in use, terrain limit {plan['limit_mb']:.0f} MB (GDAL cache "
+            f"{plan['gdal_cache_mb']:.0f} MB and {plan['reserve_mb']:.0f} MB reserve counted): headroom "
+            f"{plan['headroom_mb']} MB")
+
+
 # v4.5: one outcome per terrain raster and per terrain category (DEM / orthophoto), so the report never
 # says "not found" when raster support was unavailable or the search did not finish
 OUTCOMES = ("NOT_SEARCHED", "SEARCH_INCOMPLETE", "NOT_FOUND", "FOUND", "UNSUPPORTED", "INCOMPATIBLE_CRS",
@@ -743,12 +825,14 @@ def raster_role(row: dict[str, Any]) -> str:
 
 def raster_outcome(row: dict[str, Any]) -> str:
     st, al = row.get("status") or "", row.get("alignment") or ""
+    if "MEMORY_LIMIT" in (row.get("note") or "") and not any(u.startswith("terrain") for u in row.get("used_for") or []):
+        return "RESOURCE_LIMIT"  # sampled for collar elevations at most; no terrain grid was read
     if row.get("used_for"):
         return "LOADED"
     if st in ("RUNTIME_UNSUPPORTED", "DRIVER_UNAVAILABLE"):
         return "UNSUPPORTED"
     if st in ("TIME_LIMIT", "READ_BUDGET_EXCEEDED", "WINDOW_TOO_LARGE", "NOT_INSPECTED_LIMIT") \
-            or "WINDOW_TOO_LARGE" in (row.get("note") or ""):
+            or any(c in (row.get("note") or "") for c in ("WINDOW_TOO_LARGE", "MEMORY_LIMIT")):
         return "RESOURCE_LIMIT"
     if st in ("UNREADABLE", "ACCESS_ERROR"):
         return "UNREADABLE"

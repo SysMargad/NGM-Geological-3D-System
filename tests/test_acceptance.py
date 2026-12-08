@@ -47,7 +47,13 @@ def test_A_initial_dataset(isolated_tempdir, tmp_path, monkeypatch):
     assert s["source_files"] == 12 and s["holes_collar"] == 6 and s["holes_in_3d"] == 5
     assert s["readings_total"] == 220
     assert (s["readings_valid"], s["readings_relative_only"], s["readings_qc"], s["readings_excluded"]) == (179, 34, 3, 4)
-    assert s["export_duplicates_removed"] == 82 and s["repeat_readings"] == 22
+    # v4.5: the .csv and Google Sheet copies of FXDH2602's .xlsx export are equivalent exports - read
+    # once (listed as EQUIVALENT_EXPORT), so no reading-level duplicates remain to remove
+    assert s["export_duplicates_removed"] == 0 and s["repeat_readings"] == 22
+    eq = [r for r in res.manifest["discovery"] if r.get("status") == "EQUIVALENT_EXPORT"]
+    assert len(eq) == 2 and sum(r["path"].endswith(".csv") for r in eq) == 1
+    assert sum(r["mime_type"] == "application/vnd.google-apps.spreadsheet" for r in eq) == 1  # the Google Sheet copy
+    assert all("FXDH2602_Core_pXRF_Vanta-(0-40m)" in r["path"] and "equivalent export" in r["reason"] for r in eq)
     assert s["values_unit_unknown"] == 40
     assert s["areas"] == ["Alpha North", "Alpha South", "FXDH"]
 

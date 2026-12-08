@@ -34,9 +34,11 @@ class InMemoryConnector(SourceConnector):
     source_type = "memory_fixture"
 
     def __init__(self, folder_id: str, folder_name: str, files: dict[str, bytes],
-                 accessible: bool = True, modified_time: str = "2026-01-01T00:00:00Z"):
+                 accessible: bool = True, modified_time: str = "2026-01-01T00:00:00Z",
+                 parents: list[str] | None = None):
         self.folder_id = folder_id
         self.folder_name = folder_name
+        self.parents = list(parents or [])  # names of the folders above (nearest first)
         self.files = dict(files)
         self.accessible = accessible
         self.modified_time = modified_time
@@ -55,6 +57,9 @@ class InMemoryConnector(SourceConnector):
 
     def metrics(self) -> dict:
         return dict(self.counters)
+
+    def folder_ancestors(self, root: SourceRoot, levels: int = 3) -> list[str]:
+        return self.parents[:levels]
 
     def list_files(self, root: SourceRoot) -> list[SourceFile]:
         self.list_calls += 1

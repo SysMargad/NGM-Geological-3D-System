@@ -284,14 +284,16 @@ def test_terrain_windows_are_read_for_the_selected_area_only():
     crs = {"status": "STATED_IN_SOURCE", "epsg": 32648}
     con, listed = _con(files)
     r = build_terrain(con, listed, collars, crs)
-    assert [g["selected"] for g in r.groups] == [True, False] and len(r.patches) == 1
-    assert sorted(r.patches[0].get("holes") or r.groups[0]["holes"]) == sorted(r.groups[0]["holes"])
+    area = [p for p in r.patches if not p.get("overview")]
+    assert [g["selected"] for g in r.groups] == [True, False] and len(area) == 1
+    assert sorted(area[0].get("holes") or r.groups[0]["holes"]) == sorted(r.groups[0]["holes"])
     assert set(r.groups[1]["holes"]) == {"B0", "B1", "B2"}
     default_bytes = con.range_bytes
     con2, listed2 = _con(files)
     r2 = build_terrain(con2, listed2, collars, crs, area_holes={"B0", "B1", "B2"})
-    assert [g["selected"] for g in r2.groups] == [False, True] and len(r2.patches) == 1
-    assert r2.patches[0]["dem"] == ["dem.tif"] and default_bytes > 0
+    area2 = [p for p in r2.patches if not p.get("overview")]
+    assert [g["selected"] for g in r2.groups] == [False, True] and len(area2) == 1
+    assert area2[0]["dem"] == ["dem.tif"] and default_bytes > 0
     # DEM sampling covers the whole project in both cases (collar elevations of every area)
     assert set(r.samples) == set(r2.samples) and {"B0", "B1"} <= set(r.samples)
 

@@ -577,8 +577,22 @@ class Handler(BaseHTTPRequestHandler):
                                                        "server memory (server limit or restart). Generate the model "
                                                        "again to load terrain."})
                 area = _clean(body.get("area"), 200) or None
+                # v4.6: collar CRS confirmed by the signed-in user / DEM chosen for an ambiguous project match
+                extra: dict[str, Any] = {}
+                if body.get("crs_epsg") not in (None, ""):
+                    try:
+                        crs = sanitize_mapping({"crs": {"epsg": body.get("crs_epsg")}}, s.user or "")["crs"]
+                    except ValueError as exc:
+                        return self._json(400, {"ok": False, "error_code": "INVALID_INPUT", "message": str(exc)})
+                    extra["crs"] = crs
+                dem = _clean(body.get("dem"), 200)
+                if dem:
+                    if not re.fullmatch(r"[A-Za-z0-9_\-]{5,200}", dem):
+                        return self._json(400, {"ok": False, "error_code": "INVALID_INPUT",
+                                                "message": "invalid DEM file reference"})
+                    extra["dem"] = dem
                 return self._run_job(s, dict(s.request or {}), refresh=False, background=body.get("async") is True,
-                                     kind="terrain", area=area)
+                                     kind="terrain", area=area, **extra)
             if path == "/api/continue":  # v4.5: read the files the last run did not reach, nothing twice
                 if getattr(s, "pending_ctx", None) and files_waiting(s.pending_ctx):
                     # the last import stopped reading before any model existed (READ_INCOMPLETE)
@@ -674,7 +688,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, **report})
 
     def _run_job(self, s: Session, req: dict[str, Any], refresh: bool, background: bool = False,
-                 kind: str = "import", area: str | None = None) -> None:
+                 kind: str = "import", area: str | None = None, crs: dict | None = None,
+                 dem: str | None = None) -> None:
         app = self.app
         if not s.busy.acquire(blocking=False):
             return self._json(409, {"ok": False, "error_code": "BUSY",
@@ -685,7 +700,7 @@ class Handler(BaseHTTPRequestHandler):
             if not app.jobs.acquire(blocking=False):
                 return self._json(429, {"ok": False, "error_code": "SERVER_BUSY",
                                         "message": "The server is processing other datasets. Retry in a minute."})
-            job = Job(app, s, req, refresh, connector, background, kind=kind, area=area)
+            job = Job(app, s, req, refresh, connector, background, kind=kind, area=area, crs=crs, dem=dem)
             if background:
                 threading.Thread(target=job.run_detached, name="ngm3d-job", daemon=True).start()
                 handed_off = True  # the job thread releases the session and the job slot
@@ -728,10 +743,12 @@ class Job:
     Everything it holds lives in the session's memory only."""
 
     def __init__(self, app: App, s: Session, req: dict[str, Any], refresh: bool, connector: SourceConnector,
-                 background: bool, kind: str = "import", area: str | None = None):
+                 background: bool, kind: str = "import", area: str | None = None, crs: dict | None = None,
+                 dem: str | None = None):
         self.app, self.s, self.req, self.refresh, self.connector = app, s, req, refresh, connector
         self.background = background
         self.kind, self.area = kind, area
+        self.crs, self.dem = crs, dem
         self.id = secrets.token_hex(6)
         self.gen = s.generation
         self.started = time.time()
@@ -782,7 +799,7 @@ class Job:
         try:
             if self.kind == "terrain":
                 result = terrain_update(self.connector, self.s.terrain_ctx, self.area, self.progress,
-                                        cancelled=self.cancelled, deadline=self.deadline)
+                                        cancelled=self.cancelled, deadline=self.deadline, crs=self.crs, dem=self.dem)
             elif self.kind == "continue":
                 pending = self.s.pending_ctx if self.s.pending_ctx and files_waiting(self.s.pending_ctx) else None
                 self.from_pending = pending is not None
@@ -845,6 +862,8 @@ class Job:
         if result.ok:
             result.release_tables()
             ctx, result.retained = result.retained, None
+            if self.kind == "terrain" and self.crs:  # a later Refresh keeps the confirmed collar CRS
+                req = {**req, "mapping": {**(req.get("mapping") or {}), "crs": self.crs}}
             s.model, s.request, replaced = result, req, True  # previous model dropped only now
             s.model_version += 1
             if ctx is not None or self.kind == "import":

@@ -7,8 +7,22 @@ from __future__ import annotations
 import re
 from typing import Iterable
 
-_EPSG = re.compile(r"\bepsg\s*[:#]?\s*(\d{4,5})\b", re.IGNORECASE)
-_UTM = re.compile(r"\butm\b[^0-9]{0,12}(\d{1,2})\s*([NS])?\b", re.IGNORECASE)
+# v4.6: also inside names and headers ("..._EPSG32649_...", "X (UTM49N)", "UTM zone 49 N")
+_EPSG = re.compile(r"(?<![a-z0-9])epsg\s*[:#_\-]?\s*(\d{4,5})(?!\d)", re.IGNORECASE)
+_UTM = re.compile(r"(?<![a-z])utm[\s_\-]*(?:zone|бүс)?[^0-9a-z]{0,6}(\d{1,2})\s*([NS])?(?![a-z0-9])", re.IGNORECASE)
+_TEXT = re.compile(r"epsg|utm|wgs\s*-?\s*84|coordinate\s*system|координат", re.IGNORECASE)
+
+
+def crs_lines(rows: list, limit: int = 8) -> list[str]:
+    """Cells of a sheet that talk about the coordinate system (e.g. a metadata / notes sheet)."""
+    out: list[str] = []
+    for r in rows[:60]:
+        for v in r or []:
+            if isinstance(v, str) and 3 <= len(v) <= 300 and _TEXT.search(v):
+                out.append(v.strip())
+                if len(out) >= limit:
+                    return out
+    return out
 _WGS84 = re.compile(r"wgs\s*-?\s*84", re.IGNORECASE)
 
 

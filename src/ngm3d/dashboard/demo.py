@@ -35,6 +35,16 @@ class MultiFolderConnector(SourceConnector):
     def resolve(self, url: str) -> SourceRoot:
         return self._for(url).resolve(url)
 
+    def folder_ancestors(self, root: SourceRoot, levels: int = 3) -> list[str]:
+        con = self.folders.get(root.id)
+        return con.folder_ancestors(root, levels) if con is not None else []
+
+    def list_tree(self, root: SourceRoot, *a, **k):
+        files = self.folders[root.id].list_tree(root, *a, **k)
+        for f in files:
+            self._by_file[f.file_id] = self.folders[root.id]
+        return files
+
     def list_files(self, root: SourceRoot) -> list[SourceFile]:
         con = self.folders[root.id]
         files = con.list_files(root)

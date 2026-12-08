@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 4.5.0
+engine_version: 4.6.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -236,6 +236,23 @@ terrain:
                      "alunite", "sericite", "kaolinite", "gossan", "alteration", "lineament", "density",
                      "kriging", "idw", "ppm", "contour", "geochem", "radiometric", "thorium", "uranium",
                      "potassium"]
+  # v4.6 interpreted geological maps (often RGB): never orthophoto texture, never elevation.
+  geological_map_keywords:
+    name: ["geology", "geological", "geologic", "geomap", "lithology", "lithological", "interpretation",
+           "interpreted", "structural", "геологи", "геологийн"]
+    folder: ["geological map", "geology map", "geologic map", "geomap", "geological maps", "lithology",
+             "interpretation", "interpreted", "геологийн зураг"]
+  # v4.6 central DEM repositories: shared folders with elevation rasters of many projects. Links are
+  # deployment settings (env NGM_DEM_REPOSITORY_URLS, comma/space separated) - never in this file.
+  repositories: []
+  repository_spatial_candidates: 4   # name-unmatched DEMs tried by footprint (header read only)
+  project_name_parent_levels: 3      # parent folders of the linked folder used as project names
+  cog_hint_mb: 200                   # larger rasters that are not tiled + overviews get a COG conversion hint
+  target_cell_m: 3                   # selected-area terrain cell (never finer than the DEM itself)
+  overview_enabled: true             # one coarse surface around all patches (masked under them)
+  overview_cell_m: 20
+  overview_max_cells: 400
+  overview_margin_m: 1000
   max_rasters_inspected: 16      # headers read per run (a few small range requests each)
   max_read_mb: 350               # Drive bytes read for terrain per run, all rasters together
   max_seconds: 240

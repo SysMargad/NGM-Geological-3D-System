@@ -79,7 +79,17 @@ def is_derived(sf: SourceFile) -> bool:
     """Spectral index / geophysics / classification product by its name or its own folder."""
     kw = tcfg().get("derived_keywords", [])
     folders = [p for p in sf.path.split("/") if p][-2:]
-    return _has_keyword(stem_tokens(sf), kw) or any(_has_keyword(_tokens(f), kw) for f in folders)
+    return (_has_keyword(stem_tokens(sf), kw) or any(_has_keyword(_tokens(f), kw) for f in folders)
+            or is_geological_map(sf))
+
+
+def is_geological_map(sf: SourceFile) -> bool:
+    """An interpreted geological / lithological / structural map (v4.6): never an orthophoto or a
+    DEM, whatever its bands. Checked on the file name and only its own folder - a parent folder such
+    as "Geological data acquisition" does not make every raster in it a map."""
+    gm = tcfg().get("geological_map_keywords") or {}
+    folder = ([p for p in sf.path.split("/") if p] or [""])[-1]
+    return _has_keyword(stem_tokens(sf), gm.get("name", [])) or _has_keyword(_tokens(folder), gm.get("folder", []))
 
 
 def name_role(sf: SourceFile) -> tuple[str | None, str]:

@@ -171,7 +171,8 @@ def test_terrain_memory_limit_is_reported_not_an_oom(monkeypatch, rss, expect):
         assert r.filled is not None  # DEM sampling of collar elevations is a few pixels, done before grids
     else:  # small headroom: a coarser real DEM grid, never a fake surface
         assert r.memory["status"] == "REDUCED" and r.patches
-        assert max(r.patches[0]["nx"], r.patches[0]["ny"]) <= r.memory["grid"] + 1
+        area = [p for p in r.patches if not p.get("overview")][0]
+        assert max(area["nx"], area["ny"]) <= r.memory["grid"] + 1
         assert any("reduced" in h for h in r.hints)
 
 

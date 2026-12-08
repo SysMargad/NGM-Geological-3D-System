@@ -312,6 +312,37 @@ the image, not that rasterio is absent.
 env `NGM_TERRAIN_MEMORY_LIMIT_MB`); the report's `memory` block gives RSS, limit, headroom and
 grid size. Table reading keeps its own guard (`discovery.limits.rss_soft_limit_mb`).
 
+## Central DEM repository, collar CRS, large DEMs, depth completeness (v4.6)
+
+**Repository.** Set env `NGM_DEM_REPOSITORY_URLS` (Render dashboard → Environment; one or more Drive
+folder links, comma separated; read-only access for the signed-in users is enough). Users still
+enter one project link. *Terrain report → Central DEM repository* shows per repository: `SEARCHED`,
+`SEARCH_INCOMPLETE` (folders not listed in time - Retry terrain), `NOT_ACCESSIBLE` (code + reason:
+the account cannot open it), the rasters matched by name, the footprint candidates and the project
+names used. "No DEM in the central repository matches" appears only after every repository was
+searched completely.
+
+| Raster status (v4.6) | Meaning / action |
+|---|---|
+| `AMBIGUOUS_PROJECT_MATCH` | DEMs named for different projects all match - choose one with *Use this DEM* |
+| `NOT_SELECTED_BY_USER` | Another DEM was chosen for this project |
+
+`name_check` compares the EPSG / pixel size / vertical datum in a raster's name with its metadata
+(a mismatch is shown, never corrected). `layout` gives the internal structure; `cog_required` +
+`cog_hint` means the file is too large to read in parts - the owner runs the shown
+`gdal_translate -of COG …` command and puts the COG next to the original (no server upgrade).
+
+**Collar CRS.** If the collar CRS is not stated, *Terrain → Confirm the collar coordinate system*
+lists suggestions (collars inside a raster's footprint in its CRS; agreement with source text such
+as *UTM zone 49*) - they are never applied automatically. Confirm a suggestion or type the EPSG code
+from the survey documentation; the confirmation is recorded with the signed-in user and applies to
+this session only.
+
+**Depth completeness.** *Data QA/QC → Completeness by hole*: `Candidate_Missing_Depths` only for a
+gap that is a whole multiple of the regular spacing with regular steps on both sides;
+`Irregular_Gaps` for any other unusual step (e.g. a spacing change) - not confirmed missing data.
+`Data_Gap` separates "no pXRF" from "pXRF measured; hole not placed / relative only".
+
 ## Terrain statuses (Discovery / Data Completeness tabs)
 
 | Raster status | Meaning / action |
@@ -319,7 +350,7 @@ grid size. Table reading keeps its own guard (`discovery.limits.rss_soft_limit_m
 | `PENDING` (terrain) | Still being read — the drillhole model is already shown |
 | `CANCELLED` / `FAILED` (terrain) | Terrain stopped; the drillhole model is complete without it (see the diagnostic) |
 | `OK` | Used (geometry, texture or hillshade) |
-| `DERIVED_PRODUCT` | Index, FeOx, magnetics, classification … — never used as elevation |
+| `DERIVED_PRODUCT` | Index, FeOx, magnetics, classification, interpreted geological map … — never used as elevation or orthophoto |
 | `ELEVATION_UNCONFIRMED` | Elevation-like values but no DEM/DSM name or folder — set the role to DEM if correct |
 | `RGB_RENDERING_NOT_ORTHO`, `GRAYSCALE_UNUSED`, `MULTISPECTRAL_NOT_RGB` | Not used as orthophoto; override the role if it is one |
 | `CONTENT_MISMATCH`, `OVERRIDE_REJECTED_CONTENT` | Name or override says DEM/ortho but the content does not |
@@ -338,7 +369,7 @@ Each DEM / orthophoto step in *Discovery & Processing* also shows one outcome: `
 |---|---|
 | `SAME_CRS`, `REPROJECTED` | Overlaid on the collars |
 | `RASTER_CRS_MISSING` | No CRS in the raster or sidecars — not overlaid |
-| `COLLAR_CRS_UNKNOWN` | Collar CRS not stated — confirm it (schema item `crs`); a hint may be shown, never applied |
+| `COLLAR_CRS_UNKNOWN` | Collar CRS not stated — confirm it (*Terrain → Confirm the collar CRS* or schema item `crs`); suggestions are shown, never applied |
 | `NO_OVERLAP` | The raster does not cover the drillholes |
 
 ## Administration

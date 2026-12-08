@@ -51,6 +51,12 @@
   `cli terrain-check`, CI job `docker`); `engine.continue_update` (Continue processing: unread files
   only, never twice); `terrain.build.memory_plan` (terrain grid fitted to measured memory). Never
   report terrain "not found" when raster support is missing or the search was incomplete.
+- v4.6: `terrain/repository.py` (central DEM repositories from env `NGM_DEM_REPOSITORY_URLS` only;
+  name match, footprint fallback only with collars inside in a confirmed CRS, ambiguity → user
+  choice `dem`); collar CRS suggestions are never applied — confirmation via `/api/terrain
+  {crs_epsg}` (session only); raster `layout` + COG hint; overview patch (`overview: true`);
+  geological maps are derived products; completeness `depth_spacing` (spacing changes are irregular
+  gaps, never missing data). Tests: `tests/test_dem_repository.py`.
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

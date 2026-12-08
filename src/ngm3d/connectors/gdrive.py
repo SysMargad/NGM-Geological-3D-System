@@ -473,6 +473,36 @@ class GoogleDriveConnector(SourceConnector):
         except InvalidSourceURL as exc:
             raise SourceAccessError("INVALID_URL", str(exc)) from None
         self._reset_run()
+        return self._resolve_ref(ref, url)
+
+    def resolve_more(self, url: str) -> SourceRoot:
+        try:
+            ref = parse_drive_url(url)
+        except InvalidSourceURL as exc:
+            raise SourceAccessError("INVALID_URL", str(exc)) from None
+        return self._resolve_ref(ref, url)
+
+    def folder_ancestors(self, root: SourceRoot, levels: int = 3) -> list[str]:
+        names: list[str] = []
+        item = root.id
+        for _ in range(max(0, levels)):
+            try:
+                kw = dict(fileId=item, fields="id,parents", supportsAllDrives=True)
+                meta = self._execute(self.service.files().get(**kw), "Parent folder", op="get_parents", ids=[item],
+                                     desc=describe_request("files.get", kw))
+                parents = meta.get("parents") or []
+                if not parents:
+                    break
+                parent = self._get_meta(parents[0], "Parent folder", op="get_parent_name")
+            except Exception:  # noqa: BLE001 - a parent the account cannot see: names found so far are used
+                break
+            if parent.get("mimeType") != GOOGLE_FOLDER_MIME or not parent.get("name"):
+                break
+            names.append(parent["name"])
+            item = parent["id"]
+        return names
+
+    def _resolve_ref(self, ref, url: str) -> SourceRoot:
         self._remember_key(ref.id, ref.resource_key)
         try:
             meta = self._get_meta(ref.id, "Source link", op="resolve")

@@ -24,5 +24,7 @@ services:
         sync: false              # who may sign in, e.g. the company e-mail domain
       - key: NGM_ALLOWED_EMAILS
         sync: false              # optional individual accounts, comma separated
+      - key: NGM_DEM_REPOSITORY_URLS
+        sync: false              # optional: central DEM repository folder link(s), comma separated (read-only)
       # NGM_PUBLIC_URL is optional: Render's RENDER_EXTERNAL_URL (https://<name>.onrender.com) is used.
       # Set it only for a custom domain.

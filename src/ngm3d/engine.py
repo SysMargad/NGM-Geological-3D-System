@@ -58,6 +58,7 @@ from .terrain import TerrainResult, build_terrain
 from .terrain.build import category_outcome, raster_outcome, raster_role
 from .terrain.classify import OVERRIDE_ROLES, descend_folder, is_raster, keep_file
 from .terrain.drive_io import ReadLimit
+from .terrain.repository import project_names, repository_urls, scan_repositories
 from .trajectory import build_trajectories, detect_dip_convention, locate, trace_polylines
 from .discovery.classify import KW as _CLASSIFY_KW
 from .discovery.provenance import DATASETS, is_integrated, select_sources
@@ -624,13 +625,17 @@ def process(connector: SourceConnector, req: ProcessRequest, progress: ProgressF
 
 def terrain_update(connector: SourceConnector, retained: dict[str, Any], area: str | None = None,
                    progress: ProgressFn | None = None, cancelled: Callable[[], bool] | None = None,
-                   deadline: float | None = None) -> ModelResult:
+                   deadline: float | None = None, crs: dict[str, Any] | None = None,
+                   dem: str | None = None) -> ModelResult:
     """Retry the terrain stages, or load the terrain of another exploration area, for the model
     of a previous run - without re-reading the drillhole files: the normalised tables come from
-    `retained` (process(..., retain=True)). Terrain already loaded for other areas is kept."""
+    `retained` (process(..., retain=True)). Terrain already loaded for other areas is kept.
+    v4.6: `crs` = the collar CRS the user confirmed ({"epsg", "confirmed_by"}) - applied to this
+    session's model only; `dem` = the repository DEM the user chose when the project match was
+    ambiguous (file ID)."""
     return _run("terrain", connector, progress, cancelled, deadline,
                 lambda step, st, clock, diag_id, t0: _terrain_retry(connector, retained, area, step, st, diag_id,
-                                                                    t0, clock))
+                                                                    t0, clock, crs, dem))
 
 
 def _run(kind: str, connector: SourceConnector, progress, cancelled, deadline, body) -> ModelResult:
@@ -804,7 +809,7 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
            "terrain_listed": not terrain_roots, "terrain_listing": {}}
 
     # C: the drillhole + pXRF model, published before any terrain work
-    candidates = bool(terrain_roots) or any(is_raster(f) for f in ctx["terrain_files"])
+    candidates = bool(terrain_roots) or any(is_raster(f) for f in ctx["terrain_files"]) or bool(repository_urls())
     pending = TerrainResult(status="PENDING" if candidates else "NO_TERRAIN",
                             message="Terrain is searched and read after the drillhole model is shown." if candidates
                             else "No raster (DEM, DSM or orthophoto) was found under the folder.")
@@ -877,10 +882,29 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
                 ctx["terrain_listed"] = not tl.get("unlisted_paths")
                 for i in tl.get("access_issues") or []:  # a terrain folder that could not be listed
                     ctx["listing"].setdefault("access_issues", []).append({**i, "stage": "D"})
+            if repository_urls() and not ctx.get("repository_scanned"):
+                _scan_dem_repositories(connector, ctx, step, clock)
             terrain = build_terrain(connector, ctx["terrain_files"], tables["collars"], tables["crs"],
                                     ctx["ov"].terrain_roles, progress=lambda d: step(step.stage or "terrain_inspect", d),
                                     cancelled=step.cancelled, area_holes=_area_holes(built, area),
-                                    phase=lambda name: step(name), deadline=clock.deadline_for)
+                                    phase=lambda name: step(name), deadline=clock.deadline_for,
+                                    repository=ctx.get("repository"), dem_choice=ctx.get("dem_choice"))
+            terrain.repository = ctx.get("repository_report") or {}
+            for rep in terrain.repository.get("repositories") or []:  # never reported as "no DEM found"
+                if rep.get("status") == "NOT_ACCESSIBLE":
+                    terrain.hints.append(f"Central DEM repository {rep['index']} could not be read with this account "
+                                         f"({rep.get('code')}): {rep.get('message') or ''}".strip())
+                elif rep.get("status") == "SEARCH_INCOMPLETE":
+                    terrain.hints.append(f"Central DEM repository {rep['index']}: {rep['unlisted']} folder(s) not "
+                                         "listed within the time budget (not treated as empty) - Retry terrain.")
+            reps = terrain.repository.get("repositories") or []
+            # "no match" only when every repository was searched completely - never for one not read
+            if repository_urls() and ctx.get("repository_scanned") and reps and all(
+                    r.get("status") == "SEARCHED" for r in reps) and not any(
+                    r.get("matched") or r.get("spatial_candidates") for r in reps):
+                names = ", ".join(p["name"] for p in terrain.repository.get("projects") or []) or "none recognised"
+                terrain.hints.append(f"No DEM in the central repository matches this project (project names used: "
+                                     f"{names}).")
             if previous is not None:
                 terrain = _merge_terrain(previous, terrain)
             st.terrain_phases = terrain.phases
@@ -922,6 +946,27 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
     if retain and _retainable(final):
         final.retained = _retain(connector, tables, ctx, final, terrain)
     return final
+
+
+def _scan_dem_repositories(connector, ctx: dict, step: _Progress, clock: StageClock) -> None:
+    """v4.6: the configured central DEM repositories, searched for this project's rasters (stage D)."""
+    root = ctx["root"]
+    try:
+        ancestors = connector.folder_ancestors(root, int(config.system().get("terrain", {}).get(
+            "project_name_parent_levels", 3)))
+    except Exception:  # noqa: BLE001 - parent names are a hint only
+        ancestors = []
+    classes = ctx.get("file_classes") or {}
+    tables = [f for f in ctx["files"] if not is_terrain_file(f) and classes.get(f.file_id, "actual") == "actual"]
+    projects = project_names(root.name, ancestors, tables)
+    step("terrain_search", "DEM repository")
+    scan = scan_repositories(connector, projects, stop=clock.expired,
+                             progress=lambda nf, nk: step("terrain_search", f"DEM repository · {nf} folders · {nk}"))
+    seen = {f.file_id for f in ctx["terrain_files"]}
+    ctx["terrain_files"] = ctx["terrain_files"] + [f for f in scan.files if f.file_id not in seen]
+    ctx["repository"] = scan.info
+    ctx["repository_report"] = scan.report
+    ctx["repository_scanned"] = True
 
 
 def _merge_terrain(prev: TerrainResult, new: TerrainResult) -> TerrainResult:
@@ -1200,10 +1245,21 @@ def _continue(connector, retained: dict[str, Any], step: _Progress, st: _RunStat
 
 
 def _terrain_retry(connector, retained: dict[str, Any], area: str | None, step: _Progress, st: _RunState, diag_id: str,
-                   t0: float, clock: StageClock) -> ModelResult:
+                   t0: float, clock: StageClock, crs: dict[str, Any] | None = None,
+                   dem: str | None = None) -> ModelResult:
     step("verify_access")
     tables, ctx = _restore(retained)
     req: ProcessRequest = ctx["req"]
+    if crs and crs.get("epsg"):
+        # the user confirmed the collar CRS: recorded in this session's request (never in Drive)
+        mapping = dict(req.mapping or {})
+        mapping["crs"] = {"epsg": int(crs["epsg"]), "text": f"EPSG:{int(crs['epsg'])}",
+                          "confirmed_by": crs.get("confirmed_by")}
+        req = dataclasses.replace(req, mapping=mapping)
+        ctx["req"] = req
+        tables["crs"] = detect_crs([], mapping["crs"])
+    if dem:
+        ctx["dem_choice"] = dem
     ctx["ov"] = Overrides.from_dict(req.mapping)
     ctx["filt"] = _hole_filter(req.holes)
     ctx["incomplete"] = [x for x in ctx.get("incomplete", []) if x in ("A", "B")]  # drillhole stages: as they were
@@ -1763,8 +1819,17 @@ def _normalise_tables(disc: DiscoveryResult, files: list[SourceFile], ov: Overri
     collars = _fill_dtm(collars, files, ov, issues, connector)
 
     crs_texts = [x for x in collars_all["CRS_Text"].dropna().astype(str)] if len(collars_all) else []
-    for t in disc.by_kind("collar"):
-        crs_texts += t.preamble + [t.source.name, t.sheet or ""]
+    # v4.6 evidence for the collar CRS: what the collar and downhole/collar SURVEY tables state - their
+    # preamble, column headers ("Easting (UTM 49N)"), file and folder names, and notes / metadata
+    # sheets of the same workbooks. Never the DEM's CRS, never a planned or other-dataset file.
+    evidence_files: set[str] = set()
+    for t in disc.by_kind("collar") + disc.by_kind("survey"):
+        crs_texts += t.preamble + [t.source.name, t.sheet or "", t.source.path]
+        crs_texts += [str(c) for c in t.frame.columns if c != "__row__"][:80]
+        evidence_files.add(t.source.file_id)
+    for r in disc.file_reports:
+        if r.get("file_id") in evidence_files:
+            crs_texts += list(r.get("crs_text") or [])
     crs = detect_crs(crs_texts, ov.crs)
     if crs["status"] in ("UNKNOWN", "CONFLICTING", "PARTIAL"):
         issues.append(Issue("WARNING", f"CRS_{crs['status']}", "Coordinate reference system not confirmed; "

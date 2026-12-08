@@ -143,7 +143,10 @@ def test_dem_and_ortho_from_the_master_folder_and_dem_derived_elevation():
         assert abs(row["DEM_Discrepancy_m"]) < 5
     rep = res.terrain_report
     assert rep["vertical"][0]["status"] == "CONSISTENT_WITH_MEASURED_COLLARS"
-    patches = json.loads(gzip.decompress(res.terrain_gz))["patches"]
+    allp = json.loads(gzip.decompress(res.terrain_gz))["patches"]
+    patches = [p for p in allp if not p.get("overview")]
+    ov = [p for p in allp if p.get("overview")]  # v4.6: ~20 m project overview around the area patch
+    assert len(ov) == 1 and ov[0]["cell"] >= 20 and ov[0]["hs"] and not ov[0]["rgb"]
     assert len(patches) == 1 and not patches[0]["flat"] and patches[0]["rgb"] and patches[0]["hs"]
     assert patches[0]["label"] and 1240 < patches[0]["z_min"] < patches[0]["z_max"] < 1270
     total = sum(len(v) for k, v in files.items())
@@ -250,7 +253,7 @@ def test_dem_preferred_over_dsm_and_tiles_mosaicked():
              "dsm.tif": geotiff(z + 3)}
     con, listed = _con(files)
     r = build_terrain(con, listed, _collars(), {"status": "STATED_IN_SOURCE", "epsg": 32648})
-    p = r.patches[0]
+    p = [x for x in r.patches if not x.get("overview")][0]
     assert p["dem_role"] == "dem" and sorted(p["dem"]) == ["dem_east.tif", "dem_west.tif"]
     assert p["coverage_dem"] > 0.95 and "dsm.tif" not in p["dem"]
 

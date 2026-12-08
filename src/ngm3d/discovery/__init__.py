@@ -13,6 +13,7 @@ from ..models import RawTable, SourceFile
 from .classify import classify_table
 from .schema import SchemaMatcher, default_matcher
 from ..util import release_memory
+from ..normalization.crs import crs_lines
 from .tables import TableLimits, UnsupportedFile, expand_zip, iter_grids, locate_table, memory_over, timed
 
 log = logging.getLogger(__name__)
@@ -244,6 +245,8 @@ def _read_tables(sf, data, matcher, lim, cells_left, report, result, column_map,
         if hints.get("limit") == "TIME_BUDGET":
             report["tables"] = []
             raise _StopFile()
+        if hints.get("crs_text"):  # v4.6: a notes / metadata sheet stating the coordinate system
+            report.setdefault("crs_text", []).extend(hints["crs_text"][:8])
         if rows is None and (hints.get("skipped") or hints.get("not_relevant")):
             report.setdefault("skipped_sheets", []).append(
                 {"sheet": sheet, "reason": "sheet name (chart / pivot / lookup / instructions)"
@@ -261,6 +264,8 @@ def _read_tables(sf, data, matcher, lim, cells_left, report, result, column_map,
         try:
             with timed(timer, "header_detection"):
                 table = locate_table(sf, sheet, rows, matcher, hints)
+                if table is None and rows:
+                    report.setdefault("crs_text", []).extend(crs_lines(rows)[:8])
         except MemoryError:
             raise
         except Exception as exc:  # one malformed sheet must not stop the file or the import

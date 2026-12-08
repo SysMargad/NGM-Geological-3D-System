@@ -195,7 +195,8 @@ def _collect_rows(title, it, hints, matcher, max_cells, rss_limit_mb, trim, stop
             if not _has_header(rows, matcher):
                 return title, rows, {**hints, "no_header": True}
             if not header_relevant(rows, matcher):
-                return title, None, {**hints, "not_relevant": True}
+                from ..normalization.crs import crs_lines  # a notes / metadata sheet may state the CRS
+                return title, None, {**hints, "not_relevant": True, "crs_text": crs_lines(rows)}
         if stop is not None and i % _STOP_CHECK_ROWS == _STOP_CHECK_ROWS - 1 and stop():
             return title, None, {**hints, "limit": "TIME_BUDGET", "rows_read": i + 1}
         if max_cells is not None and cells > max_cells:

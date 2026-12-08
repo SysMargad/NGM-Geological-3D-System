@@ -30,6 +30,7 @@ import pandas as pd
 from ..models import SourceFile
 from ..util import memory_mb, release_memory
 from .classify import (is_pointcloud, is_raster, is_vector, name_role, siblings, tcfg, unsupported_format)
+from .repository import name_claims
 from .drive_io import DriveRasterIO, ReadBudget, ReadLimit, gdal_env
 
 log = logging.getLogger(__name__)
@@ -60,6 +61,10 @@ class TerrainResult:
     phases: dict[str, dict[str, float]] = field(default_factory=dict)
     incomplete: list[str] = field(default_factory=list)  # phases stopped by their time budget
     memory: dict[str, Any] = field(default_factory=dict)  # v4.5 terrain memory plan (memory_plan)
+    # v4.6: central DEM repositories, project-match choices, collar CRS suggestions (never applied)
+    repository: dict[str, Any] = field(default_factory=dict)
+    dem_choices: list[dict[str, Any]] = field(default_factory=list)
+    crs_suggestions: list[dict[str, Any]] = field(default_factory=list)
 
     def report(self) -> dict[str, Any]:
         """Everything except the grids (for the terrain source report)."""
@@ -69,7 +74,8 @@ class TerrainResult:
                 "patches": [{k: v for k, v in p.items() if k not in ("z", "rgb", "a", "hs")} for p in self.patches],
                 "bytes_read_mb": round(self.bytes_read / 1048576, 1), "requests": self.requests,
                 "seconds": round(self.seconds, 1), "groups": self.groups, "phases": self.phases,
-                "incomplete": self.incomplete, "memory": self.memory}
+                "incomplete": self.incomplete, "memory": self.memory, "repository": self.repository,
+                "dem_choices": self.dem_choices, "crs_suggestions": self.crs_suggestions}
 
     def payload(self) -> dict[str, Any]:
         return {"status": self.status, "patches": self.patches}
@@ -96,6 +102,57 @@ def _vertical_name(crs) -> str | None:
         if i >= 0:
             return wkt[i + len(key):].split('"')[1] if '"' in wkt[i:i + 200] else "stated"
     return None
+
+
+def _layout(ds, size: int, hint_mb: float) -> dict[str, Any]:
+    """How the raster can be read in parts over HTTP ranges (tiled / striped, overviews)."""
+    bh, bw = ds.block_shapes[0] if ds.count else (0, 0)
+    tiled = bw < ds.width
+    ovs = ds.overviews(1) if ds.count else []
+    kind = ("COG_OR_TILED_WITH_OVERVIEWS" if tiled and ovs else "TILED_NO_OVERVIEWS" if tiled else
+            "STRIPED_WITH_OVERVIEWS" if ovs else "STRIPED")
+    out: dict[str, Any] = {"kind": kind, "block": [int(bw), int(bh)], "overviews": list(ovs),
+                           "compression": (ds.compression.value if ds.compression else None),
+                           "range_reads": "efficient" if tiled and ovs else "limited"}
+    if kind != "COG_OR_TILED_WITH_OVERVIEWS" and size > hint_mb * 1048576:
+        out["cog_required"] = True
+        out["cog_hint"] = ("Large raster without internal tiles and overviews: terrain windows need most of the file "
+                           "over HTTP. Export a Cloud Optimized GeoTIFF next to it (same name + _COG), e.g. "
+                           "gdal_translate -of COG -co COMPRESS=DEFLATE -co PREDICTOR=3 -co BLOCKSIZE=512 "
+                           "-co OVERVIEWS=AUTO -co RESAMPLING=AVERAGE input.tif output_COG.tif")
+    return out
+
+
+def _check_claims(claims: dict[str, Any], crs, res: float | None, vertical: str | None) -> dict[str, Any]:
+    """What the raster NAME states compared with its metadata (a mismatch is reported, never fixed)."""
+    out: dict[str, Any] = {}
+    if "epsg" in claims:
+        meta = crs.to_epsg() if crs is not None else None
+        out["epsg"] = {"name": claims["epsg"], "metadata": meta,
+                       "status": "MATCH" if meta == claims["epsg"] else "NO_CRS_IN_METADATA" if meta is None
+                       else "MISMATCH"}
+    if "res_m" in claims:
+        ok = res is not None and abs(res - claims["res_m"]) <= max(0.02, 0.05 * claims["res_m"])
+        out["res_m"] = {"name": claims["res_m"], "metadata": res,
+                        "status": "MATCH" if ok else "UNKNOWN" if res is None else "MISMATCH"}
+    if "vertical" in claims:
+        out["vertical"] = {"name": claims["vertical"], "metadata": vertical,
+                           "status": "NOT_IN_METADATA" if not vertical else
+                           "MATCH" if claims["vertical"].split()[0].lower() in vertical.lower() else "DIFFERENT"}
+    return out
+
+
+def _zone_consistent(text: str | None, epsg: int) -> bool:
+    """Does a partial collar CRS statement (e.g. 'UTM zone 49') agree with a WGS 84 / UTM EPSG code?"""
+    import re as _re
+
+    if not text or not (32601 <= epsg <= 32660 or 32701 <= epsg <= 32760):
+        return False
+    m = _re.search(r"zone\s*(\d{1,2})\s*([NS])?", text, _re.I)
+    if not m:
+        return False
+    zone, hemi = int(m.group(1)), (m.group(2) or "").upper()
+    return zone == epsg % 100 and (not hemi or hemi == ("N" if epsg < 32700 else "S"))
 
 
 def _cluster(points: list[tuple[str, float, float]], dist: float) -> list[list[int]]:
@@ -193,8 +250,11 @@ class _Builder:
     def __init__(self, connector, files: list[SourceFile], collars: pd.DataFrame, crs: dict[str, Any],
                  roles: dict[str, str], progress: Callable[[str], None] | None,
                  cancelled: Callable[[], bool] | None, area_holes: set[str] | None = None,
-                 phase: Callable[[str], None] | None = None, deadline: Callable[[str], float] | None = None):
+                 phase: Callable[[str], None] | None = None, deadline: Callable[[str], float] | None = None,
+                 repository: dict[str, dict[str, Any]] | None = None, dem_choice: str | None = None):
         self.cfg = tcfg()
+        self.repo = dict(repository or {})  # raster file_id -> {repository, match, group, project_key}
+        self.dem_choice = dem_choice
         self.area_holes = set(area_holes) if area_holes else None
         self.phase_cb = phase or (lambda name: None)
         self.deadline_for = deadline
@@ -251,6 +311,11 @@ class _Builder:
         def priority(f: SourceFile):
             role, basis = name_role(f)
             rank = {"name": 0, "folder": 1, "": 2}[basis] if role != "derived" else 3
+            info = self.repo.get(f.file_id)
+            if info is not None:  # central repository: name-matched DEMs with the project's own, others last
+                rank = 0 if info["match"] == "name" and role in ("dem", "dsm") else 4
+            if self.dem_choice and f.file_id == self.dem_choice:
+                rank = -2
             if self.roles.get(f.file_id) in ("dem", "dsm", "ortho"):
                 rank = -1
             return (rank, f.path, f.name)
@@ -269,6 +334,14 @@ class _Builder:
             "user_role": self.roles.get(f.file_id, ""), "status": "", "content": "", "role": "",
             "crs": None, "crs_source": "", "vertical_datum": None, "alignment": "", "collars_in_bounds": 0,
             "collars_valid": 0, "used_for": [], "note": ""}
+        info = self.repo.get(f.file_id)
+        row["source"] = f"repository {info['repository']}" if info else "project folder"
+        if info:
+            row["repository_match"] = info["match"]
+            row["match_group"] = info["group"]
+        claims = name_claims(f.name)
+        if claims:
+            row["name_claims"] = claims
         if nrole == "derived" and self.roles.get(f.file_id) not in ("dem", "dsm", "ortho"):
             # FeOx / spectral index / geophysics / classification by its name: never terrain - not opened
             row.update(status="DERIVED_PRODUCT", note="thematic or derived product by its name (not elevation "
@@ -288,6 +361,7 @@ class _Builder:
                 row.update(driver=ds.driver, width=ds.width, height=ds.height, bands=ds.count, dtype=ds.dtypes[0],
                            overviews=ds.overviews(1) if ds.count else [], nodata=ds.nodata,
                            units=(ds.units[0] or "") if ds.units else "")
+                row["layout"] = _layout(ds, f.size or 0, float(self.cfg.get("cog_hint_mb", 200)))
                 crs, src = ds.crs, "raster"
                 if not crs:
                     prj = next((s for s in sides if s.name.lower().endswith(".prj")), None)
@@ -303,6 +377,8 @@ class _Builder:
                 row["crs"] = _crs_label(crs)
                 row["crs_source"] = src if crs else ""
                 row["vertical_datum"] = _vertical_name(crs)
+                if claims:
+                    row["name_check"] = _check_claims(claims, crs, row.get("res"), row["vertical_datum"])
                 content, stats = _content(ds, float(self.cfg.get("sample_mb", 8)))
                 row["content"] = content
                 row["sample"] = stats
@@ -344,6 +420,9 @@ class _Builder:
                             valid[hole] = float(v[0]) * sc + off
                     row["collars_valid"] = len(valid)
                     self.meta[f.file_id]["valid"] = valid
+                    if info and info["match"] == "spatial":
+                        row["note"] = (f"not named for this project; its verified footprint contains {len(valid)} "
+                                       "collar(s) with valid elevation in the confirmed collar CRS")
         except ReadLimit as exc:
             if exc.code == "CANCELLED":
                 raise
@@ -367,15 +446,57 @@ class _Builder:
                 row.update(status="UNREADABLE", note=f"cannot be opened ({type(exc).__name__})")
         return row
 
+    def _resolve_repository(self, collar_crs) -> None:
+        """Project-match ambiguity among central-repository DEMs: rasters named for different projects
+        that both match (and cover the collars, when that can be checked) are not used until the user
+        chooses one; the user's choice excludes the other groups."""
+        res = self.res
+        rows = [r for r in res.rasters if r.get("repository_match") == "name"
+                and (r.get("role") in ("dem", "dsm") or (not r.get("role") and r.get("name_role") in ("dem", "dsm")))]
+        if collar_crs is not None:
+            rows = [r for r in rows if r.get("collars_in_bounds")] or []
+        groups = sorted({r["match_group"] for r in rows})
+        if self.dem_choice:
+            chosen = next((r for r in res.rasters if r["file_id"] == self.dem_choice), None)
+            keep = chosen.get("match_group") if chosen else None
+            for r in res.rasters:
+                if r.get("repository_match") and r.get("match_group") != keep and r["file_id"] != self.dem_choice \
+                        and r.get("role") in ("dem", "dsm"):
+                    r.update(status="NOT_SELECTED_BY_USER", note="another DEM was chosen for this project")
+            return
+        if len(groups) <= 1:
+            return
+        for r in rows:
+            res.dem_choices.append({"file_id": r["file_id"], "name": r["name"], "group": r["match_group"],
+                                    "res": r.get("res"), "crs": r.get("crs"), "size_mb": r.get("size_mb"),
+                                    "collars_in_bounds": r.get("collars_in_bounds", 0)})
+            r.update(status="AMBIGUOUS_PROJECT_MATCH",
+                     note=f"{len(groups)} different projects in the DEM repository match this project's name - "
+                          "choose the DEM to use (Use this DEM)")
+        res.hints.append(f"The central DEM repository has DEMs named for {len(groups)} different projects that match "
+                         "this project. None is used until one is chosen (Terrain report → Use this DEM).")
+
     def _crs_hint(self, row, crs, bounds, pts) -> None:
         """Collars without a confirmed CRS: say whether their numbers fall inside this raster
         when read in the raster's CRS - a hint for the user to confirm, never applied."""
         if not pts or not row.get("role"):
             return
         inside = sum(1 for p in pts if bounds.left <= p[1] <= bounds.right and bounds.bottom <= p[2] <= bounds.top)
+        epsg = crs.to_epsg() if crs is not None else None
+        if inside and epsg and row.get("role") in ("dem", "dsm", "ortho"):
+            sug = next((x for x in self.res.crs_suggestions if x["epsg"] == epsg), None)
+            if sug is None:
+                sug = {"epsg": int(epsg), "rasters": [], "collars_inside": 0, "collars_total": len(pts),
+                       "source_text": self.crs_info.get("text"), "consistent_with_source_text":
+                       _zone_consistent(self.crs_info.get("text"), int(epsg)),
+                       "basis": "collar coordinates fall inside the raster footprint when read in its CRS "
+                                "(a numeric check, not evidence of the collar survey's CRS)"}
+                self.res.crs_suggestions.append(sug)
+            sug["rasters"].append(row["name"])
+            sug["collars_inside"] = max(sug["collars_inside"], inside)
         if inside:
             hint = (f"{inside} collar(s) fall inside {row['name']} if the collars are in {row['crs']}. "
-                    f"Confirm the collar CRS in the schema mapping to use this terrain.")
+                    f"Confirm the collar CRS (Terrain → Confirm the collar CRS) to use this terrain.")
             row["note"] = hint
             if hint not in self.res.hints:
                 self.res.hints.append(hint)
@@ -452,10 +573,14 @@ class _Builder:
                     raise
                 self.note_limit(exc.code)
                 notes.append(f"{name}: {exc.code}")
-                self.meta[fid]["row"]["note"] = (
+                row = self.meta[fid]["row"]
+                row["note"] = (
                     f"{exc.code}: the area window needs more than the remaining read budget "
                     f"({self.budget.remaining // 1048576} MB) - add internal overviews (COG) to this raster"
                     if exc.code == "WINDOW_TOO_LARGE" else f"{exc.code} while reading")
+                hint = (row.get("layout") or {}).get("cog_hint")
+                if exc.code == "WINDOW_TOO_LARGE" and hint and hint not in self.res.hints:
+                    self.res.hints.append(f"{name}: {hint}")
                 continue
             except Exception as exc:
                 err = self.rio.error_of(self.meta[fid]["sf"])
@@ -525,13 +650,18 @@ class _Builder:
                 continue
             res.rasters.append(self.inspect(f, collar_crs, pts))
 
+        self._resolve_repository(collar_crs)
         usable = [r for r in res.rasters if r["status"] == "OK" and r["role"] and r["alignment"] in ALIGNED
-                  and r["collars_in_bounds"] > 0]
+                  and r["collars_in_bounds"] > 0
+                  and not (r.get("repository_match") == "spatial" and not r.get("collars_valid"))]
         if collar_crs is None:
             res.status = "NOT_ALIGNED"
+            sug = "; ".join(f"EPSG:{x['epsg']} ({x['collars_inside']}/{x['collars_total']} collars inside "
+                            f"{', '.join(x['rasters'][:2])})" for x in res.crs_suggestions)
             res.message = ("Terrain rasters were found, but the collar coordinate system is not confirmed "
                            f"(CRS status: {self.crs_info.get('status') or 'UNKNOWN'}), so terrain cannot be "
-                           "placed under the drillholes. Confirm the collar CRS in the schema mapping.")
+                           "placed under the drillholes. Confirm the collar CRS"
+                           + (f" - consistent with: {sug}" if sug else " in the schema mapping") + ".")
             return self._done(t0)
         if not usable:
             res.status = "NOT_ALIGNED"
@@ -552,14 +682,19 @@ class _Builder:
             res.status = "NOT_ALIGNED"
             res.message = "Terrain rasters cover the collars, but no terrain could be read within the limits."
         else:
-            real = [p for p in res.patches if not p["flat"]]
+            areas = [p for p in res.patches if not p.get("overview")]
+            real = [p for p in areas if not p["flat"]]
             res.status = "FLAT_ONLY" if not real else "READY" if len(real) == self.n_groups else "PARTIAL"
             res.message = "; ".join(
                 f"{p['id']}: " + (f"DEM {', '.join(p['dem'])}" if p["dem"] else "no DEM (flat preview)")
+                + (f" ({p['cell']:.1f} m cells)" if p["dem"] and p["cell"] >= 0.01 else "")
                 + (f" + texture {', '.join(p['ortho'])}" if p["ortho"] else " (no orthophoto)")
-                for p in res.patches)
-            if len(res.patches) < self.n_groups:
-                res.message += f"; {self.n_groups - len(res.patches)} collar group(s) without terrain"
+                for p in areas)
+            ov = next((p for p in res.patches if p.get("overview")), None)
+            if ov is not None:
+                res.message += f"; overview {ov['cell']:.0f} m cells"
+            if len(areas) < self.n_groups:
+                res.message += f"; {self.n_groups - len(areas)} collar group(s) without terrain"
         later = [g for g in res.groups if not g["selected"]]
         if later:
             res.message += (f"; terrain of {len(later)} other collar group(s) is not loaded yet (Load terrain "
@@ -645,6 +780,11 @@ class _Builder:
             res.hints.append(f"Terrain grid reduced to {plan['grid']} x {plan['grid']} vertices (requested "
                              f"{plan['grid_requested']}) to stay within memory: {memory_text(plan)}.")
         gmax = plan["grid"]
+        # v4.6: target cell size for the selected area (config terrain.target_cell_m), never finer than
+        # the finest DEM in the collar CRS (no invented detail) and never more vertices than the plan
+        same = [self.meta[r["file_id"]]["res"] for r in usable
+                if r["role"] in ("dem", "dsm") and r["alignment"] == "SAME_CRS"]
+        min_cell = max(float(self.cfg.get("target_cell_m", 3.0)) * unit, min(same) if same else 0.0)
         for gi, g in enumerate(groups[:max_p]):
             if not res.groups[gi]["selected"]:
                 continue
@@ -668,7 +808,7 @@ class _Builder:
             if y1 - y0 < minsize:
                 cy = (y0 + y1) / 2
                 y0, y1 = cy - minsize / 2, cy + minsize / 2
-            cell = max(x1 - x0, y1 - y0) / gmax
+            cell = max(max(x1 - x0, y1 - y0) / gmax, min_cell)
             nx, ny = max(2, math.ceil((x1 - x0) / cell)), max(2, math.ceil((y1 - y0) / cell))
             x1, y0 = x0 + nx * cell, y1 - ny * cell
             aoi = (x0, y0, x1, y1)
@@ -722,6 +862,66 @@ class _Builder:
                 patch["a"] = _b64(ok.astype("uint8") * 255)
             res.patches.append(patch)
             res.groups[gi]["loaded"] = True
+        if res.patches and plan["status"] in ("OK", "REDUCED", "NOT_MEASURED"):
+            self._overview(usable, pts, collar_crs, unit, plan)
+
+    def _overview(self, usable: list[dict], pts, collar_crs, unit: float, plan: dict[str, Any]) -> None:
+        """Project overview terrain (v4.6): the DEM around ALL collars at a coarse cell (config
+        terrain.overview_cell_m, ~20 m) from the raster overviews, drawn around the detailed area
+        patches (cells under a detailed patch are left empty - no overlapping surfaces)."""
+        from affine import Affine
+
+        cfg, res = self.cfg, self.res
+        if not cfg.get("overview_enabled", True):
+            return
+        dems = [r for r in usable if r["role"] in ("dem", "dsm")]
+        if not dems or not pts:
+            return
+        n_max = int(cfg.get("overview_max_cells", 400))
+        if plan.get("headroom_mb") is not None and plan["headroom_mb"] * 1048576 < GRID_BYTES_PER_CELL * n_max ** 2 * 2:
+            res.hints.append(f"Overview terrain not read: not enough memory headroom ({memory_text(plan)}).")
+            return
+        xs, ys = [p[1] for p in pts], [p[2] for p in pts]
+        span = max(max(xs) - min(xs), max(ys) - min(ys))
+        margin = max(float(cfg.get("overview_margin_m", 1000)) * unit, 0.25 * span)
+        x0, x1, y0, y1 = min(xs) - margin, max(xs) + margin, min(ys) - margin, max(ys) + margin
+        cell = max(float(cfg.get("overview_cell_m", 20.0)) * unit, max(x1 - x0, y1 - y0) / n_max)
+        finest = min(p["cell"] for p in res.patches)
+        if cell <= 1.5 * finest and len(res.patches) >= self.n_groups and self.n_groups == len(res.groups):
+            return  # the detailed patches already cover every collar group at this resolution
+        nx, ny = max(2, math.ceil((x1 - x0) / cell)), max(2, math.ceil((y1 - y0) / cell))
+        x1, y0 = x0 + nx * cell, y1 - ny * cell
+        best = sorted(dems, key=lambda r: (("dem", "dsm").index(r["role"]), -r.get("collars_valid", 0),
+                                           self.meta[r["file_id"]]["res"]))
+        used: list[str] = []
+        notes: list[str] = []
+        self.progress("overview")
+        z = self.mosaic([r["file_id"] for r in best if r["role"] == best[0]["role"]], (x0, y0, x1, y1),
+                        Affine(cell, 0, x0, 0, -cell, y1), (ny, nx), collar_crs, "z", used, notes)
+        if z is None:
+            res.hints.append("Overview terrain not read" + (f": {'; '.join(notes)}" if notes else "") + ".")
+            return
+        zmin, zmax = float(np.nanmin(z)), float(np.nanmax(z))
+        hs = _hillshade(z, cell / unit if unit != 1 else cell)
+        cols = x0 + (np.arange(nx) + 0.5) * cell
+        rows = y1 - (np.arange(ny) + 0.5) * cell
+        for p in res.patches:
+            if p.get("flat"):
+                continue
+            left, top = p["x0"] - p["cell"] / 2, p["y0"] + p["cell"] / 2
+            right, bottom = left + p["nx"] * p["cell"], top - p["ny"] * p["cell"]
+            ic = (cols > left + cell) & (cols < right - cell)
+            ir = (rows > bottom + cell) & (rows < top - cell)
+            z[np.ix_(ir, ic)] = np.nan
+        finite = np.isfinite(z)
+        res.patches.append({
+            "id": "OV", "overview": True, "label": "Overview", "holes": sorted(p[0] for p in pts),
+            "x0": x0 + cell / 2, "y0": y1 - cell / 2, "cell": cell, "nx": nx, "ny": ny, "flat": False, "flat_z": None,
+            "dem": used, "dem_role": best[0]["role"], "ortho": [], "texture": None,
+            "coverage_dem": round(float(finite.mean()), 3), "coverage_texture": 0.0, "notes": notes,
+            "z_min": round(zmin, 2), "z_max": round(zmax, 2),
+            "z": [round(float(v), 2) if ok else None for v, ok in zip(z.ravel(), finite.ravel())],
+            "rgb": None, "a": None, "hs": _b64(hs)})
 
     def _memory_stop(self, usable: list[dict], plan: dict[str, Any]) -> None:
         """Not enough memory for any terrain grid: report it on every usable raster (RESOURCE_LIMIT)."""
@@ -761,7 +961,7 @@ def _hillshade(z: np.ndarray, cell: float, azimuth: float = 315.0, altitude: flo
 # instance limit (GDAL block cache and a serialisation reserve counted). Too little headroom: no
 # terrain grid is read and the exact numbers are reported (RESOURCE_LIMIT) - never an out-of-memory
 # kill that would also lose the drillhole model. A smaller grid is a coarser terrain, never a fake one.
-GRID_BYTES_PER_CELL = 96  # z + RGB float32 grids, reprojection sources, mask, hillshade, payload lists
+GRID_BYTES_PER_CELL = 160  # z + RGB float32 grids, reprojection sources, mask, float64 hillshade, JSON lists
 MIN_GRID = 64
 
 
@@ -811,7 +1011,7 @@ def memory_text(plan: dict[str, Any]) -> str:
 # v4.5: one outcome per terrain raster and per terrain category (DEM / orthophoto), so the report never
 # says "not found" when raster support was unavailable or the search did not finish
 OUTCOMES = ("NOT_SEARCHED", "SEARCH_INCOMPLETE", "NOT_FOUND", "FOUND", "UNSUPPORTED", "INCOMPATIBLE_CRS",
-            "OUTSIDE_COVERAGE", "RESOURCE_LIMIT", "UNREADABLE", "LOADED")
+            "OUTSIDE_COVERAGE", "RESOURCE_LIMIT", "UNREADABLE", "LOADED", "AMBIGUOUS")
 _NOT_INSPECTED = ("RUNTIME_UNSUPPORTED", "NOT_INSPECTED_LIMIT", "DRIVER_UNAVAILABLE", "TIME_LIMIT",
                   "READ_BUDGET_EXCEEDED", "WINDOW_TOO_LARGE", "UNREADABLE", "ACCESS_ERROR")
 
@@ -831,6 +1031,8 @@ def raster_outcome(row: dict[str, Any]) -> str:
         return "LOADED"
     if st in ("RUNTIME_UNSUPPORTED", "DRIVER_UNAVAILABLE"):
         return "UNSUPPORTED"
+    if st == "AMBIGUOUS_PROJECT_MATCH":
+        return "AMBIGUOUS"
     if st in ("TIME_LIMIT", "READ_BUDGET_EXCEEDED", "WINDOW_TOO_LARGE", "NOT_INSPECTED_LIMIT") \
             or any(c in (row.get("note") or "") for c in ("WINDOW_TOO_LARGE", "MEMORY_LIMIT")):
         return "RESOURCE_LIMIT"
@@ -843,7 +1045,7 @@ def raster_outcome(row: dict[str, Any]) -> str:
     return "FOUND"
 
 
-_OUTCOME_ORDER = ("LOADED", "FOUND", "RESOURCE_LIMIT", "INCOMPATIBLE_CRS", "OUTSIDE_COVERAGE", "UNSUPPORTED",
+_OUTCOME_ORDER = ("LOADED", "AMBIGUOUS", "FOUND", "RESOURCE_LIMIT", "INCOMPATIBLE_CRS", "OUTSIDE_COVERAGE", "UNSUPPORTED",
                   "UNREADABLE")
 
 
@@ -884,7 +1086,9 @@ def build_terrain(connector, files: list[SourceFile], collars: pd.DataFrame, crs
                   roles: dict[str, str] | None = None, progress: Callable[[str], None] | None = None,
                   cancelled: Callable[[], bool] | None = None, area_holes: set[str] | None = None,
                   phase: Callable[[str], None] | None = None,
-                  deadline: Callable[[str], float] | None = None) -> TerrainResult:
+                  deadline: Callable[[str], float] | None = None,
+                  repository: dict[str, dict[str, Any]] | None = None,
+                  dem_choice: str | None = None) -> TerrainResult:
     """Never raises for data problems (outcome in TerrainResult.status); re-raises a cancellation
     as ReadLimit('CANCELLED').
 
@@ -901,7 +1105,8 @@ def build_terrain(connector, files: list[SourceFile], collars: pd.DataFrame, crs
     if not cap["terrain_enabled"]:
         log.error("terrain capability %s", log_line(cap))  # exception class + library names, no data
         return _found_not_read(files, roles or {}, unavailable_message(cap))
-    b = _Builder(connector, files, collars, crs, roles or {}, progress, cancelled, area_holes, phase, deadline)
+    b = _Builder(connector, files, collars, crs, roles or {}, progress, cancelled, area_holes, phase, deadline,
+                 repository, dem_choice)
     try:
         with gdal_env():
             return b.build()

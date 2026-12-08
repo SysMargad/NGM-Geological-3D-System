@@ -27,7 +27,7 @@
     mode: "points", show: { valid: true, lod: false, qc: false, excl: false }, relative: false, secAz: 0, secHalf: 50,
     point: null, tab: "stats", plotKind: null, busy: false, poll: null, candidate: null, lastFailure: null,
     showAll: false, labels: true, view: "real", T: null, TR: null, AU: null, DS: null, origin: { x: 0, y: 0 },
-    ter: { on: true, ortho: true, hs: false, opacity: 100, res: 1, cutAxis: "n", cut: 50 } };
+    ter: { on: true, ov: true, ortho: true, hs: false, opacity: 100, res: 1, cutAxis: "n", cut: 50 } };
   let I18N = window.NGM_I18N[prefs.lang] || window.NGM_I18N.mn;
 
   // ------------------------------------------------------------------ utils
@@ -717,11 +717,14 @@
   }
   function terrainPatches() {
     if (!S.T || !S.ter.on || S.relative || S.view === "holes") return [];
-    return (S.T.patches || []).filter((p) => S.showAll || S.area === "" ||
+    return (S.T.patches || []).filter((p) => (p.overview ? S.ter.ov : true)).filter((p) => p.overview || S.showAll || S.area === "" ||
       p.holes.some((id) => { const i = S.P.holes.findIndex((h) => h.id === id); return i >= 0 && String(S.P.holes[i].area) === S.area; }));
   }
+  function patchStep(p) {
+    return p.overview ? Math.max(S.ter.res, Math.ceil(Math.max(p.nx, p.ny) / 200)) : S.ter.res;
+  }
   function terrainMesh(p, flatZ) {
-    const st = S.ter.res, nx = p.nx, ny = p.ny;
+    const st = patchStep(p), nx = p.nx, ny = p.ny;
     const key = `${st}/${p.flat ? flatZ : ""}`;
     p._mesh = p._mesh || {};
     if (p._mesh[key]) return p._mesh[key];
@@ -766,7 +769,8 @@
   function cutPosition(patches) {
     const ax = S.ter.cutAxis;
     let lo = Infinity, hi = -Infinity;
-    patches.forEach((p) => {
+    const detailed = patches.filter((p) => !p.overview);
+    (detailed.length ? detailed : patches).forEach((p) => {
       const a = ax === "n" ? [p.y0 - (p.ny - 1) * p.cell - S.origin.y, p.y0 - S.origin.y] : [p.x0 - S.origin.x, p.x0 + (p.nx - 1) * p.cell - S.origin.x];
       lo = Math.min(lo, a[0]); hi = Math.max(hi, a[1]);
     });
@@ -786,7 +790,7 @@
         for (let f = 0; f < m.I.length; f++) if (keep(m.I[f]) && keep(m.J[f]) && keep(m.K[f])) { I.push(m.I[f]); J.push(m.J[f]); K.push(m.K[f]); }
         // terrain profile along the cutting plane
         const px = [], py = [], pz = [];
-        const st = S.ter.res;
+        const st = patchStep(p);
         if (S.ter.cutAxis === "n") {
           const r = Math.round((p.y0 - S.origin.y - cut) / (p.cell * st));
           if (r >= 0 && r < m.rows) for (let c = 0; c < m.cols; c++) { const v = m.idx[r * m.cols + c]; px.push(v >= 0 ? m.x[v] : null); py.push(v >= 0 ? m.y[v] : null); pz.push(v >= 0 ? m.z[v] : null); }
@@ -797,7 +801,7 @@
         if (px.length) out.push({ type: "scatter3d", mode: "lines", x: px, y: py, z: pz, line: { color: C.accent, width: 5 },
           name: t("terrain_profile"), hoverinfo: "skip", showlegend: false });
       }
-      const name = `${p.flat ? t("flat_preview") : t("terrain")} · ${p.label || p.id}`;
+      const name = p.overview ? `${t("terrain_overview")} (${fmt(p.cell)} m)` : `${p.flat ? t("flat_preview") : t("terrain")} · ${p.label || p.id}`;
       out.push({ type: "mesh3d", x: m.x, y: m.y, z: m.z, i: I, j: J, k: K, vertexcolor: terrainColors(p, m), opacity,
         flatshading: false, lighting: { ambient: 0.85, diffuse: 0.3, specular: 0.02, roughness: 1, fresnel: 0 },
         name, showlegend: true, showscale: false, hovertemplate: `${esc(name)}<br>%{z:.1f} m<extra></extra>` });
@@ -1118,7 +1122,7 @@
     $("terrainStatus").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
     renderTerrainActions(r);
     const has = S.T && (S.T.patches || []).length;
-    ["tOn", "tOrtho", "tHs", "tOpacity", "tRes", "tCutAxis", "tCut"].forEach((id) => { $(id).disabled = !has; });
+    ["tOn", "tOv", "tOrtho", "tHs", "tOpacity", "tRes", "tCutAxis", "tCut"].forEach((id) => { $(id).disabled = !has; });
   }
 
   // Area-based terrain (v4.4): the initial import loads the terrain of one area (the largest collar
@@ -1141,14 +1145,48 @@
       html += `<button type="button" id="btnTerrain">${esc(t(incomplete ? "terrain_retry" : "terrain_load"))}</button>
         <span class="muted">${esc(t("terrain_area"))}: ${esc(area || t("terrain_area_default"))}</span>`;
     }
+    if (m.terrain_retry && !S.busy) html += demChoiceHtml(r) + crsConfirmHtml(r);
     box.innerHTML = html;
     const b = $("btnTerrain");
     if (b) b.onclick = () => loadTerrain(selectedArea());
+    box.querySelectorAll("[data-dem]").forEach((n) => { n.onclick = () => loadTerrain(selectedArea(), { dem: n.dataset.dem }); });
+    box.querySelectorAll("[data-epsg]").forEach((n) => { n.onclick = () => confirmCrs(n.dataset.epsg); });
+    const ce = $("btnCrsConfirm");
+    if (ce) ce.onclick = () => confirmCrs($("crsEpsg").value);
   }
-  async function loadTerrain(area) {
+  // v4.6: several repository DEMs match differently named projects - the user picks one.
+  function demChoiceHtml(r) {
+    const ch = r.dem_choices || [];
+    if (!ch.length) return "";
+    return `<div class="notice"><b>${esc(t("dem_choice_title"))}</b><div class="muted small">${esc(t("dem_choice_help"))}</div>${ch.map((c) =>
+      `<div>${esc(c.name)} <span class="muted small">${esc(c.crs || "")}${c.res ? ` · ${esc(fmt(c.res))} m` : ""}${c.size_mb != null ? ` · ${esc(c.size_mb)} MB` : ""} · ${esc(t("tr_collars"))} ${esc(c.collars_in_bounds ?? 0)}</span>
+        <button type="button" data-dem="${esc(c.file_id)}">${esc(t("dem_choice_use"))}</button></div>`).join("")}</div>`;
+  }
+  // v4.6: the collar CRS is never taken from a DEM by name; the user confirms a suggestion or an EPSG code.
+  function crsConfirmHtml(r) {
+    const cc = r.collar_crs || {};
+    if (cc.epsg && cc.status !== "PARTIAL") return "";
+    const sug = r.crs_suggestions || [];
+    let html = `<div class="notice"><b>${esc(t("crs_confirm_title"))}</b><div class="muted small">${esc(t("crs_confirm_help"))}</div>`;
+    for (const g of sug) {
+      html += `<div>EPSG:${esc(g.epsg)} <span class="muted small">${esc(t("crs_sug_inside"))} ${esc(g.collars_inside)} / ${esc(g.collars_total)} · ${esc(g.basis || "")}${
+        g.source_text ? ` · ${esc(t("crs_sug_text"))}: ${esc(g.source_text)} (${esc(t(g.consistent_with_source_text ? "crs_sug_consistent" : "crs_sug_not_consistent"))})` : ""}</span>
+        <button type="button" data-epsg="${esc(g.epsg)}">${esc(t("crs_confirm_use"))}</button></div>`;
+    }
+    html += `<div><label for="crsEpsg">EPSG</label> <input id="crsEpsg" inputmode="numeric" pattern="[0-9]{4,5}" size="7">
+      <button type="button" id="btnCrsConfirm">${esc(t("crs_confirm_manual"))}</button></div></div>`;
+    return html;
+  }
+  async function confirmCrs(epsg) {
+    const code = String(epsg || "").trim();
+    if (!/^[0-9]{4,5}$/.test(code)) { setStatus("error", t("crs_invalid")); return; }
+    if (!window.confirm(`${t("crs_confirm_q")} EPSG:${code}`)) return;
+    await loadTerrain(selectedArea(), { crs_epsg: Number(code) });
+  }
+  async function loadTerrain(area, extra) {
     if (S.busy) return;
     setStatus("busy", t("terrain_running"));
-    await run("api/terrain", { area: area || null }, "terrain");
+    await run("api/terrain", Object.assign({ area: area || null }, extra || {}), "terrain");
   }
 
   // ------------------------------------------------------------------ discovery & processing panel
@@ -1305,6 +1343,29 @@
     const apply = $("btnRoles");
     if (apply) apply.onclick = applyRoles;
   }
+  function repositoryHtml(rep) {
+    if (!rep || !rep.configured) return "";
+    let html = `<h3>${esc(t("repo_title"))}</h3><div class="muted small">${esc(t("repo_projects"))}: ${esc((rep.projects || []).map((p) => `${p.name} (${p.source})`).join("; ") || "—")}</div>
+      <table class="grid"><tr><th>#</th><th>${esc(t("status"))}</th><th>${esc(t("repo_rasters"))}</th><th>${esc(t("repo_matched"))}</th><th>${esc(t("repo_spatial"))}</th><th>${esc(t("repo_not_matched"))}</th><th>${esc(t("tr_note"))}</th></tr>`;
+    for (const x of rep.repositories || []) {
+      html += `<tr><td>${esc(x.index)}</td><td>${esc(tr("repo_st_" + String(x.status || "").toLowerCase(), x.status))}</td><td class="n">${esc(x.rasters)}</td>
+        <td>${esc((x.matched || []).join(", ") || "—")}</td><td>${esc((x.spatial_candidates || []).join(", ") || "—")}</td><td class="n">${esc(x.not_matched)}</td>
+        <td class="small">${esc(x.message || "")}${x.unlisted ? ` · ${esc(t("repo_unlisted"))} ${esc(x.unlisted)}` : ""}</td></tr>`;
+    }
+    html += "</table>";
+    if (rep.ambiguous) html += `<div class="notice">${esc(t("repo_ambiguous"))}: ${esc((rep.match_groups || []).join(", "))}</div>`;
+    return html;
+  }
+  function rasterChecksHtml(x) {
+    let h = "";
+    const nc = x.name_check || {};
+    const bad = Object.entries(nc).filter(([, v]) => v && v.status && v.status !== "MATCH");
+    if (Object.keys(nc).length) h += `<div>${esc(t("name_check"))}: ${bad.length ? esc(bad.map(([k, v]) => `${k} ${v.status}${v.metadata != null ? ` (${v.metadata})` : ""}`).join("; ")) : esc(t("name_check_ok"))}</div>`;
+    const L = x.layout;
+    if (L) h += `<div>${esc(t("layout"))}: ${esc(L.kind)}${L.block ? ` · ${esc(L.block.join("×"))}` : ""}${(L.overviews || []).length ? ` · ov ${esc(L.overviews.join(","))}` : ""}</div>`;
+    if (L && L.cog_hint) h += `<div class="notice">${esc(t("cog_required"))}<pre class="small">${esc(L.cog_hint)}</pre></div>`;
+    return h;
+  }
   function renderTerrainSource() {
     const r = S.TR;
     if (!r) return "";
@@ -1314,6 +1375,7 @@
       <dt>${esc(t("ts_crs"))}</dt><dd>${esc(cc.status || "—")}${cc.epsg ? ` · EPSG:${esc(cc.epsg)}` : ""}</dd>
       <dt>${esc(t("ts_read"))}</dt><dd>${esc(r.bytes_read_mb ?? 0)} MB · ${esc(r.requests ?? 0)} · ${esc(r.seconds ?? 0)} s</dd></dl>`;
     (r.hints || []).forEach((h) => { html += `<div class="notice">${esc(h)}</div>`; });
+    html += repositoryHtml(r.repository);
     const prev = ((S.session && S.session.mapping) || {}).terrain_roles || {};
     const roleOpts = [["", t("role_auto")], ["dem", "DEM/DTM"], ["dsm", "DSM"], ["ortho", t("role_ortho")], ["ignore", t("role_ignore")]];
     html += `<table class="grid"><tr><th>${esc(t("file"))}</th><th>MB</th><th>${esc(t("tr_content"))}</th><th>${esc(t("tr_role"))}</th><th>${esc(t("status"))}</th>
@@ -1322,7 +1384,7 @@
       html += `<tr><td>${driveLink(x)}<div class="muted small">${esc(x.path)}</div></td><td class="n">${esc(x.size_mb)}</td><td>${esc(x.content || "")}</td>
         <td>${esc(x.role || "—")}${x.name_role ? ` <span class="muted small">(${esc(t("tr_name"))}: ${esc(x.name_role)})</span>` : ""}</td><td>${esc(x.status)}</td>
         <td>${esc(x.crs || "—")}</td><td>${esc(x.alignment || "")}</td><td class="n">${esc(x.collars_valid ?? 0)} / ${esc(x.collars_in_bounds ?? 0)}</td>
-        <td>${esc((x.used_for || []).join(", "))}</td><td class="small">${esc(x.note || "")}</td>
+        <td>${esc((x.used_for || []).join(", "))}</td><td class="small">${esc(x.note || "")}${rasterChecksHtml(x)}</td>
         <td>${sel("role", roleOpts, prev[x.file_id] || "", `data-fid="${esc(x.file_id)}"`)}</td></tr>`;
     }
     html += `</table><button type="button" id="btnRoles">${esc(t("apply_roles"))}</button>`;
@@ -1485,8 +1547,10 @@
     html += `<h2>${esc(t("issues"))}</h2><table class="grid"><tr><th></th><th>Code</th><th>${esc(t("drillhole"))}</th><th>${esc(t("source"))}</th><th>${esc(t("message"))}</th></tr>${(qa.issues || []).slice(0, 300)
       .map((i) => `<tr><td><span class="badge ${i.severity === "ERROR" ? "critical" : i.severity === "WARNING" ? "warning" : "good"}">${esc(i.severity)}</span></td><td>${esc(i.code)}</td><td>${esc(i.hole_id || "")}</td><td>${esc(i.source || "")}</td><td>${esc(i.message)}${i.count ? ` (${esc(i.count)})` : ""}</td></tr>`).join("")}</table></div>`;
     const comp = S.P.completeness || [];
-    const cols = ["Hole_ID", "Area", "Has_Elevation", "Has_Azimuth", "Has_Dip", "Has_Total_Depth", "Survey_Stations", "pXRF_Readings", "Valid_Readings", "Excluded_Readings", "Trajectory_Method", "Coordinate_Mode", "Issues"];
-    html += `<div><h2>${esc(t("completeness"))}</h2><table class="grid"><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr>${comp
+    const cols = ["Hole_ID", "Area", "Total_Depth", "First_Depth", "Last_Depth", "Unique_Depths", "Expected_Spacing_m", "Candidate_Missing_Depths", "Candidate_Missing_List",
+      "Irregular_Gaps", "Irregular_Gap_List", "pXRF_Readings", "Valid_Readings", "Invalid_Readings", "Beyond_EOH_Readings", "Collar_Elevation", "Elevation_Source",
+      "Has_Azimuth", "Has_Dip", "Survey_Stations", "Trajectory_Method", "Placement", "Data_Gap", "Issues"];
+    html += `<div><h2>${esc(t("completeness"))}</h2><div class="muted small">${esc(t("completeness_help"))}</div><table class="grid"><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr>${comp
       .map((r) => `<tr>${cols.map((c) => `<td>${esc(r[c] === true ? "✓" : r[c] === false ? "✗" : r[c])}</td>`).join("")}</tr>`).join("")}</table></div></div>`;
     $("qaqcBody").innerHTML = html;
     $("btnReport").onclick = async () => {
@@ -1709,6 +1773,7 @@
     $("tReset").onclick = () => { if (S.plotKind === "3d") Plotly.relayout("viewport", { "scene.camera": camera(S.view === "top" ? "top" : "iso") }); };
     $("tOn").onchange = (e) => { S.ter.on = e.target.checked; if (!S.ter.on && S.view !== "holes") S.view = "holes"; else if (S.ter.on && S.view === "holes") S.view = "real"; renderAll(); };
     $("tOrtho").onchange = (e) => { S.ter.ortho = e.target.checked; update(); };
+    $("tOv").onchange = (e) => { S.ter.ov = e.target.checked; update(); };
     $("tHs").onchange = (e) => { S.ter.hs = e.target.checked; update(); };
     $("tOpacity").oninput = (e) => { S.ter.opacity = +e.target.value; update(); };
     $("tRes").onchange = (e) => { S.ter.res = +e.target.value; update(); };

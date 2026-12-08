@@ -1,5 +1,73 @@
 # Implementation report
 
+## v4.6 — Central DEM repository, collar CRS confirmation, large DEMs, depth completeness (2026-12-08, engine 4.6.0)
+
+**Status of real data.** Nothing in this version was run on project data (cloud-only rule: real
+data is read only by a signed-in user on Render). The properties of the project's LiDAR DEM
+(EPSG, pixel size, vertical datum, size, internal tiling / overviews), the collar CRS evidence and
+the investigation of the 76 discovered IDs are reported by the app in the signed-in run - they are
+**not verified** until that run is made and its terrain report / audit is reviewed.
+
+**Changes.**
+- *Central DEM repositories* (`terrain/repository.py`) - deployment setting
+  `NGM_DEM_REPOSITORY_URLS` (Render env, comma separated; `terrain.repositories` stays empty in the
+  public config). The user still enters one link. Stage D lists each repository read-only (rasters
+  and sidecars only, one folder per request, never treated as empty when a listing fails) and keeps
+  the project's rasters: **by name** (the linked folder, up to 3 parent folders, the leading part
+  of the drilling table names; normalised for case, separators, CamelCase and Cyrillic) or, only
+  when no name matches, **by footprint** (at most 4 DEM-named rasters; one is used only if collars
+  fall inside it in a confirmed collar CRS). Rasters named for different matching projects are
+  `AMBIGUOUS_PROJECT_MATCH`: none is used until the user picks one (*Use this DEM*); the others
+  become `NOT_SELECTED_BY_USER`. The repository report (searched / not accessible / incomplete,
+  matched, footprint candidates, project names used) is in the terrain report.
+- *Name claims verified* - EPSG, pixel size and vertical datum stated in a raster name are compared
+  with the raster metadata (`name_check`: MATCH / MISMATCH / NO_CRS_IN_METADATA / NOT_IN_METADATA);
+  a mismatch is reported, never corrected.
+- *Collar CRS* - CRS evidence now also comes from collar / survey sheet headers and preambles,
+  notes or metadata sheets (`crs_text`) and file paths / names (`EPSG32649`, `UTM49N`, `UTM zone 49`).
+  A DEM's CRS is never applied to the collars because names match. When the collar CRS is unknown
+  the report lists `crs_suggestions` (collars inside the raster footprint when read in its CRS,
+  agreement with partial source text such as *UTM zone 49*) and the dashboard offers *Confirm this
+  CRS* / *Confirm EPSG code*; the confirmation (signed-in user recorded) applies to this session's
+  model only and re-runs terrain and DEM-derived elevations from session memory.
+- *DEM-derived collar elevations* unchanged in principle: only after CRS + vertical checks,
+  `Elevation_Source = DEM_DERIVED`, measured values kept and compared, holes outside coverage stay
+  relative. Nothing is written to Drive.
+- *Large DEMs* - every raster reports its layout (`COG_OR_TILED_WITH_OVERVIEWS`, `TILED_NO_OVERVIEWS`,
+  `STRIPED_WITH_OVERVIEWS`, `STRIPED`, block size, overviews). A raster over `cog_hint_mb` (200 MB)
+  without tiles + overviews gets `cog_required` and the exact `gdal_translate -of COG` command; a
+  window that would need most of the file stops with `WINDOW_TOO_LARGE` before reading. Collar
+  sampling reads single pixels at full resolution. Area terrain uses `target_cell_m` (3 m, never
+  finer than the DEM); a coarse **overview** surface (~20 m, from raster overviews, masked under the
+  detailed patches) shows the whole project. The whole raster is never downloaded or decoded.
+- *Geological maps* - interpreted geological / lithological / structural maps
+  (`terrain.geological_map_keywords`, file name or its own folder) are derived products: never
+  orthophoto texture, never elevation.
+- *Depth completeness* (Data QA/QC → Completeness by hole) - per hole: EOH, first / last measured
+  depth, unique depths, expected spacing (only when >= 60 % of steps share one spacing), candidate
+  missing depths (a gap that is a whole multiple of the spacing with regular steps on both sides),
+  irregular gaps (any other unusual step - e.g. a change of spacing, never called missing data),
+  invalid readings, readings beyond EOH, collar elevation and its source, placement
+  (`ABSOLUTE_3D` / `RELATIVE_ONLY` / `NOT_PLACED`) and the data gap (no pXRF vs pXRF without collar
+  coordinates / elevation).
+- *Dashboard* - overview toggle, DEM choice, CRS confirmation, repository / layout / name-check
+  report; MN + EN text.
+
+**Tests.** `tests/test_dem_repository.py` (synthetic, in memory): name normalisation and matching,
+name claims, configuration from env only, matching vs unrelated repository DEM, name-claim mismatch,
+footprint fallback, unrelated DEM never used, inaccessible repository reported (and no "no match"
+claim), ambiguity and user choice, CRS suggestion never applied then confirmed (DEM_DERIVED after
+confirmation), CRS text in headers / notes / names, striped raster COG hint, area / overview cell
+sizes, geological map not used as texture, spacing analysis, completeness columns, `/api/terrain`
+input validation. Full suite: 431 passed, 4 skipped (confidential-terms check without the env value;
+real-Drive tests without credentials).
+
+**Open (needs the signed-in production run).** Set `NGM_DEM_REPOSITORY_URLS` in the Render
+dashboard; run the import; review the terrain report (repository status, `name_check`, `layout` /
+`cog_hint`, `crs_suggestions`) and the audit / completeness tables. If the DEM is reported
+`cog_required`, the owner exports the COG next to it (command in the report). Render plan unchanged
+(free, 512 MB) - an upgrade needs approval.
+
 ## v4.5 — Raster support on the server, drilling source selection, Stage B and memory (2026-12-08, engine 4.5.0)
 
 **Production evidence (v4.4, signed-in import of the acquisition folder on Render).** Stage A

@@ -41,6 +41,16 @@ class SourceConnector(ABC):
         read piecewise this way and never downloaded whole."""
         raise SourceAccessError("RANGE_UNSUPPORTED", "This source cannot be read in parts.")
 
+    def resolve_more(self, url: str) -> SourceRoot:
+        """Resolve a second, configured folder (e.g. a central DEM repository) during a run without
+        resetting the run's state (caches, resource keys, counters)."""
+        return self.resolve(url)
+
+    def folder_ancestors(self, root: SourceRoot, levels: int = 3) -> list[str]:
+        """Names of the folders above the linked folder, nearest first (metadata only; a parent the
+        account cannot see ends the list). Used to recognise the project's name."""
+        return []
+
     def metrics(self) -> dict:
         """Request counters of this connector (requests, downloads, bytes, wait times) for the
         per-stage performance report. Counts only - no names or IDs."""

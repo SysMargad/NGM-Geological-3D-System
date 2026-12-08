@@ -39,6 +39,7 @@ GET /api/model | model_config | qaqc | manifest | schema | report | audit | disc
 | `connectors/` | `GoogleDriveConnector` (read-only; OAuth user token or service account), `InMemoryConnector` (tests/demo); URL parsing; recursive listing (one folder per request, explicit listing strategies, circuit breaker), Google Sheets export, ZIP members; `drive_errors.py` (classification of Drive errors by HTTP status **and** Google reason, resolutions, log-safe request descriptions); `drive_check.py` (the dashboard's Google Drive connection test) |
 | `discovery/` | Files → tables (XLSX, XLS, CSV, Google Sheets, ZIP); `tables.py` streams one sheet at a time (`iter_grids`: worksheet rows without padded cells, CSV as a text stream, lazy ZIP members, `TableLimits` cell / size / memory budgets reported, never truncated); header detection; per-sheet isolation; table-kind classification (collar, survey, pXRF, assay, geology, geotech); `scope.py` (scan priority tiers) |
 | `discovery/provenance.py` | v4.5 drilling source selection: dataset class per table file (actual / earlier year / planned / historical / derived / review) from path and name, latest field year, equivalent exports read once |
+| `terrain/repository.py` | v4.6 central DEM repositories (env `NGM_DEM_REPOSITORY_URLS`): read-only listing, project names (linked folder, parents, table names), name matching, name claims; footprint candidates checked in `terrain/build.py` |
 | `terrain/capability.py` | v4.5 raster runtime probe (child process at start-up, in-process before a run) and the synthetic smoke test used by `cli terrain-check` and CI |
 | `parsers/` | Values, units, LOD tokens, sample-ID → hole/depth, instrument adapters (Vanta, Bruker, generic) |
 | `normalization/` | Collars (XY checks), surveys, pXRF readings and values, intervals, areas, CRS, session mapping (`overrides.py`) |
@@ -141,6 +142,11 @@ Only real rasters found in the project are used; nothing is invented.
 5. Patches: one per collar cluster (default 3 km), AOI = collars + margin, grid ≤ 320 cells a side;
    windowed decimated reads (overview level chosen from the cell size), a byte budget that stops
    before an oversized window (striped rasters count full rows) and asks for overviews/COG.
+5a. v4.6: rasters from the central DEM repository join the inventory (name match first, footprint
+   fallback only with collars inside in a confirmed CRS; different matching projects → user
+   choice). Name claims are checked against metadata; the layout (tiled / overviews) is reported
+   with a COG hint for large striped files. Area cell = `target_cell_m` (never finer than the DEM);
+   a coarse overview patch (`overview_cell_m`) covers the project.
 6. Output: elevation grid, RGB texture or hillshade, coverage; DEM + ortho → textured terrain;
    DEM only → shaded relief; ortho only → flat, labelled preview; neither → drillholes only.
 

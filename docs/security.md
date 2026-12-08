@@ -22,6 +22,10 @@ code only.
 
 Persistent geological data files created by the system: **0** (enforced by tests and CI).
 
+- v4.6: central DEM repository links are a deployment setting (`NGM_DEM_REPOSITORY_URLS`, Render
+  env, `sync: false`), never in the repository; listed read-only with the signed-in user's token.
+  A confirmed collar CRS is held in the session's mapping only (never written to Drive).
+
 ## Controls
 
 **No persistence**

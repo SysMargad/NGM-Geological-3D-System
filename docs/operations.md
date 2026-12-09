@@ -431,7 +431,10 @@ repository links the server has (count only).
 | `DRIVER_UNAVAILABLE` | ECW / MrSID: export GeoTIFF/COG with overviews (e.g. `gdal_translate -of COG`) and put it in the project |
 | `NOT_GEOREFERENCED`, `UNREADABLE` | No transform / file could not be opened |
 | `READ_BUDGET_EXCEEDED`, `TIME_LIMIT`, `WINDOW_TOO_LARGE` | The area window is too large to read without overviews — add internal overviews (COG) |
-| `NOT_INSPECTED_LIMIT` | More rasters than `terrain.max_rasters_inspected`; DEM/ortho names are inspected first |
+| `NOT_INSPECTED_LIMIT` | More rasters than `terrain.max_rasters_inspected`; DEM/ortho names are inspected first. v5.1: DEM candidates have their own limit (`terrain.max_dem_inspected`), so other rasters never push a DEM out |
+| `NO_VALID_SAMPLE` (v5.1) | The raster opened but every sampled window (collar cells, centre, quadrants) was NoData - the DEM does not cover the collars with values |
+| `ORTHOPHOTO_CONVERSION_REQUIRED` / `DEM_CONVERSION_REQUIRED` (v5.1) | ECW / MrSID: not opened (0 bytes read). The note gives a `gdal_translate -of COG` command; the conversion runs in an authorised cloud environment and the result is added to Drive only with your approval |
+| `REJECTED` (v5.1 outcome) | A DEM / orthophoto candidate was opened but failed a check - see *Primary DEM* (first failed check) |
 | `RUNTIME_UNSUPPORTED` (raster) / `UNSUPPORTED_RUNTIME` (terrain, stages E–G) | Raster support could not be loaded on the server — the rasters are listed by name, never reported as *not found*. Check `GET /healthz` → `terrain` |
 | `MEMORY_LIMIT` note / `RESOURCE_LIMIT` (terrain, stages E–F) | Not enough memory headroom for a terrain grid on this instance — the report gives RSS, limit and headroom; the drillhole model is complete. Retry terrain later; a larger instance needs approval |
 
@@ -468,6 +471,22 @@ Each DEM / orthophoto step in *Discovery & Processing* also shows one outcome: `
   `kind=google_maps` and a code (e.g. `AUTH_FAILURE`, `IMPORT_FAILED`, `OVER_QUERY_LIMIT`).
 - **Browser checks**: `python -m tests.bench.maps_browser --channel msedge` (local, synthetic, Google Maps
   replaced by a stub — no key, nothing sent to Google).
+
+## Targeted DEM discovery (v5.1)
+
+- **Primary DEM panel** (under the terrain status): the best DEM candidate, its decision (`SELECTED` /
+  `REJECTED` / `NOT_USED`), the first failed check, bytes read and the budget left. *Data Completeness* lists
+  up to 8 DEM candidates with every check, the read budgets per purpose and the collar elevation table.
+- **Checks, in order:** listed → format → inspected → access → read budget → opened → georeferenced → CRS →
+  collar coverage → content → valid at collars → selection → vertical datum → range reads → terrain read.
+- **Generate** draws the coarse DEM overview (about 20 m cells, shaded relief and elevation colours) around
+  every collar group. Selecting an area loads its detailed terrain and the orthophoto.
+- **Statuses** are separate: drillholes, DEM, orthophoto, collar elevation, terrain, unified. When terrain was
+  expected but none could be shown, the run is `PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_UNAVAILABLE` with
+  the reason. Stages E–G show `BLOCKED` (an earlier check stopped them), `FAILED` or `SKIPPED` with a reason.
+- **Read budgets** (`terrain.budgets`, inside `terrain.max_read_mb` 350 MB): DEM inspection 48 MB, collar
+  sampling 40 MB, DEM terrain 160 MB, orthophoto inspection 24 MB, orthophoto texture 78 MB. A stop names its
+  budget.
 
 ## One click, automatic continuation and terrain sources (v5.0)
 

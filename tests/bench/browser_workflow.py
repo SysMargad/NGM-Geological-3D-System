@@ -10,6 +10,10 @@ every table file read (several automatic batches: --read-budget on the server), 
 the project DEM (1.3 GB in CI, read in byte ranges) as terrain with the RGB orthophoto as texture, the ECW
 reported as unsupported, DEM-derived collar elevations, the model redrawn while the run went on, and the
 terrain drawn in the 3D view. Then choosing another area in the Area filter loads its terrain by itself.
+v5.1: Generate draws the coarse DEM overview (shaded relief + elevation colours) around every collar group and
+reads the project DEM first (the primary DEM candidate must be SELECTED although 65 unrelated rasters sit in the
+project folder and the DEM has NoData at its centre); the orthophoto texture and the detailed terrain of a group
+are read when its area is selected. The ECW must be reported with ORTHOPHOTO_CONVERSION_REQUIRED, 0 bytes read.
 --raster-free: the v4.9 mode (satellite map in split view with the Maps API stub; terrain DISABLED).
 
 Memory comes from the server's /healthz (container cgroup: working set, memory.peak) every second and,
@@ -232,8 +236,12 @@ def main() -> int:
                          "model_versions_while_running": sorted(v for v in seen["versions"] if v is not None),
                          "phases_seen": sorted(x for x in seen["phases"] if x),
                          "steps_ui_shown": seen["steps_ui"], "continue_button_needed": seen["continue_visible"],
-                         "ortho": (ras.get(wl.ORTHO_NAME) or {}).get("used_for"),
-                         "ecw": {k: (ras.get(wl.ECW_NAME) or {}).get(k) for k in ("status", "note")},
+                         "ortho_after_generate": (ras.get(wl.ORTHO_NAME) or {}).get("used_for"),
+                         "ecw": {k: (ras.get(wl.ECW_NAME) or {}).get(k) for k in ("status", "note", "bytes_read_mb")},
+                         "ecw_conversion": ((ras.get(wl.ECW_NAME) or {}).get("conversion") or {}).get("code"),
+                         "primary_dem": {k: ((tr.get("dem_candidates") or [{}])[0]).get(k)
+                                         for k in ("name", "decision", "first_failed", "reason")},
+                         "budgets": {k: (v or {}).get("used_mb") for k, v in (tr.get("budgets") or {}).items()},
                          "selection": [x.get("name") for x in tr.get("selection") or []],
                          "terrain_traces_drawn": drawn, "groups": [(g.get("id"), g.get("loaded")) for g in tr.get("groups") or []]}
             loaded0 = sum(1 for g in tr.get("groups") or [] if g.get("loaded"))
@@ -252,6 +260,8 @@ def main() -> int:
                                  "loaded_after": sum(after.values()),
                                  "loaded_by_selection": sum(1 for k, x in after.items() if x and not before.get(k))})
             tr2 = page.evaluate("async () => { const r = await fetch('api/terrain_report'); return r.ok ? r.json() : {}; }")
+            ras2 = {x.get("name"): x for x in tr2.get("rasters") or []}
+            one_click["ortho"] = (ras2.get(wl.ORTHO_NAME) or {}).get("used_for")  # read with the area's terrain
             one_click["areas_loaded_before"] = loaded0
             one_click["areas_loaded_after"] = sum(1 for g in tr2.get("groups") or [] if g.get("loaded"))
             one_click["area_selection"] = per_area
@@ -325,7 +335,7 @@ def main() -> int:
         "model_bytes": size, "terrain_bytes": tsize,
         "final": {k: summ.get(k) for k in ("run_status", "terrain_status", "holes_discovered", "holes_absolute_3d",
                                           "readings_total", "readings_valid", "collars_dem_derived",
-                                          "terrain_dem_used")},
+                                          "terrain_dem_used", "statuses")},
         "boot_unchanged": boot0 is not None and boot0 == boot1,
         "mode": "raster_free_google_maps" if a.raster_free else "one_click_project_dem_orthophoto",
         "crs": (final.get("model") or {}).get("crs"), "map": map_info, "one_click": one_click,
@@ -362,6 +372,14 @@ def main() -> int:
             errors.append(f"orthophoto not applied: {oc.get('ortho')}")
         if (oc.get("ecw") or {}).get("status") != "DRIVER_UNAVAILABLE":
             errors.append(f"ECW not reported as unsupported: {oc.get('ecw')}")
+        if oc.get("ecw_conversion") != "ORTHOPHOTO_CONVERSION_REQUIRED" or (oc.get("ecw") or {}).get("bytes_read_mb"):
+            errors.append(f"ECW: conversion {oc.get('ecw_conversion')}, read {(oc.get('ecw') or {}).get('bytes_read_mb')} MB")
+        pd = oc.get("primary_dem") or {}
+        if pd.get("name") != wl.DEM_NAME or pd.get("decision") != "SELECTED":
+            errors.append(f"the project DEM is not the selected primary DEM: {pd}")
+        unified = ((summ.get("statuses") or {}).get("unified") or {}).get("status")
+        if unified != "MODEL_READY_WITH_TERRAIN":
+            errors.append(f"unified status {unified}")
         if not summ.get("collars_dem_derived"):
             errors.append("no DEM-derived collar elevation")
         if not oc.get("terrain_traces_drawn"):

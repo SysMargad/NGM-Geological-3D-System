@@ -177,9 +177,26 @@ v5.0 additions:
   labelled an estimate);
 - `NGM_PROJECT_ALIASES` (env) as name hints;
 - the page loads an area's terrain when the area is selected.
+
+v5.1 additions (targeted DEM discovery):
+- every raster gets a priority tier: 0 project-matched repository DEM, 1 other project DEM/DTM, 2 DSM,
+  3 orthophoto, 4/5 other rasters, 6 not opened (derived by name, unsupported format). DEM candidates have
+  their own inspection slots (`max_dem_inspected`). A name match gives priority, never validity;
+- the content check samples windows at the collar cells first, then the centre and quadrants, and detects
+  undeclared NoData. A survey DEM with NoData at its centre is no longer rejected; an empty sample is
+  `NO_VALID_SAMPLE`;
+- reads are charged to separate budget pools (`terrain.budgets`: `dem_inspect`, `collar_sampling`,
+  `dem_terrain`, `ortho_inspect`, `ortho_texture`) inside `max_read_mb`; ECW / MrSID read 0 bytes and get a
+  conversion code (`ORTHOPHOTO_CONVERSION_REQUIRED` / `DEM_CONVERSION_REQUIRED`);
+- DEM values at the collars are sampled before any terrain grid (`collar_elevations`, one row per hole);
+- *Generate* reads only the coarse overview (shaded relief + elevation colours); detail and orthophoto load
+  when an area is selected (`terrain.initial_detail`);
+- the terrain report adds `dem_candidates` (ordered checks, first failed check, decision), `budgets`,
+  `collar_elevations` and `statuses`. A rejected DEM stays in the DEM category (`REJECTED`), never
+  `NOT_FOUND`.
 1. Inventory: rasters + sidecars (`.prj .tfw .aux.xml .ovr …`); ECW/MrSID are reported
    `DRIVER_UNAVAILABLE` (not in the open GDAL build) with a request for a GeoTIFF/COG export.
-2. Inspection (metadata + a small central sample): content class (rgb, multispectral, elevation,
+2. Inspection (metadata + small samples - v5.1: at the collar cells first, then centre and quadrants): content class (rgb, multispectral, elevation,
    spectral index, thematic, grayscale). The role comes from content + name/folder; a FeOx/index/
    magnetics raster is never elevation, an RGB image never a DEM, an unnamed elevation raster is
    `ELEVATION_UNCONFIRMED` until a role override.

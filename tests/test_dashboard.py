@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from ngm3d.engine import STAGE_GROUPS, STAGE_STATUSES, STAGES
-from ngm3d.terrain.build import OUTCOMES
+from ngm3d.terrain.build import BUDGET_PURPOSES, COLLAR_STATUSES, DEM_CHECKS, OUTCOMES, STATUS_EXTRA
 from ngm3d.normalization.overrides import TABLE_KINDS
 from ngm3d.visualization import decode_payload
 from ngm3d.visualization.model import correlation_log10
@@ -172,7 +172,10 @@ def test_i18n_covers_dynamic_keys():
                 # v4.4: stage report (A-G and their statuses), discovery plan modes, terrain status
                 | {f"stg_{k.lower()}" for k, _, _ in STAGE_GROUPS} | {f"sts_{x.lower()}" for x in STAGE_STATUSES}
                 | {f"plan_mode_{m}" for m in ("targeted", "drilling_root", "full")} | {"tstat_not_started"}
-                | {"tstat_unsupported_runtime", "tstat_resource_limit"} | {f"tout_{o.lower()}" for o in OUTCOMES})
+                | {"tstat_unsupported_runtime", "tstat_resource_limit"} | {f"tout_{o.lower()}" for o in OUTCOMES}
+                # v5.1: DEM checks, read-budget purposes, collar-elevation and extra terrain statuses
+                | {f"chk_{c}" for c in DEM_CHECKS} | {f"bud_{b}" for b in BUDGET_PURPOSES}
+                | {f"cst_{c.lower()}" for c in COLLAR_STATUSES} | {f"tout_{o.lower()}" for o in STATUS_EXTRA})
     assert expected - mn == set(), expected - mn
 
 

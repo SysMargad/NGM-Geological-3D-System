@@ -213,7 +213,9 @@ def test_striped_large_raster_gets_a_cog_hint(monkeypatch):
 
 def test_area_cell_is_never_finer_than_the_dem_and_overview_is_coarse():
     con, files = _con({"dem.tif": DEM})
-    r = build_terrain(con, files, _collars(), {"status": "STATED_IN_SOURCE", "epsg": 32648})
+    # v5.1: the detailed area terrain is read when the area is selected (Generate reads the overview only)
+    r = build_terrain(con, files, _collars(), {"status": "STATED_IN_SOURCE", "epsg": 32648},
+                      area_holes=set(_collars()["Hole_ID"]))
     area = [p for p in r.patches if not p.get("overview")]
     assert area and all(p["cell"] >= RES - 1e-9 for p in area)
     for p in r.patches:

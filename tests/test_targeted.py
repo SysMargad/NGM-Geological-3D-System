@@ -167,7 +167,9 @@ def test_terrain_is_searched_after_the_model(baseline):
     res = process(con, req(), progress=lambda s, d: stages.append(s), on_model=lambda r: marks.append(len(stages)))
     assert stages.index("build_model") < marks[0] <= stages.index("terrain_search")
     rep = {s["key"]: s for s in res.diagnostic["stages"]}
-    assert set(rep) == set("ABCDEFG") and all(s["status"] == "DONE" for s in rep.values())
+    # v5.1: the orthophoto is draped when an area is selected - F says so (SKIPPED + reason), never NOT_NEEDED
+    assert set(rep) == set("ABCDEFG") and all(s["status"] == "DONE" for k, s in rep.items() if k != "F")
+    assert rep["F"]["status"] == "SKIPPED" and "selected area" in rep["F"]["reason"]
     assert rep["D"]["files"] >= 3 and rep["B"]["files"] >= 8
     tl = res.discovery["terrain_listing"]
     assert tl["kept"] == 3  # dem, ortho, FeOx: photos and the GPS table are not terrain files
@@ -283,7 +285,12 @@ def test_terrain_windows_are_read_for_the_selected_area_only():
     collars, files = _two_areas()
     crs = {"status": "STATED_IN_SOURCE", "epsg": 32648}
     con, listed = _con(files)
-    r = build_terrain(con, listed, collars, crs)
+    r0 = build_terrain(con, listed, collars, crs)
+    # v5.1 lightweight first: Generate reads the coarse DEM overview around every group, no area in detail
+    assert [g["selected"] for g in r0.groups] == [False, False] and r0.status == "READY"
+    assert [p for p in r0.patches if not p.get("overview")] == [] and [p["id"] for p in r0.patches] == ["OV"]
+    con, listed = _con(files)
+    r = build_terrain(con, listed, collars, crs, area_holes=set(r0.groups[0]["holes"]))
     area = [p for p in r.patches if not p.get("overview")]
     assert [g["selected"] for g in r.groups] == [True, False] and len(area) == 1
     assert sorted(area[0].get("holes") or r.groups[0]["holes"]) == sorted(r.groups[0]["holes"])

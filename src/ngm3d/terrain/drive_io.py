@@ -20,18 +20,59 @@ from ..models import SourceFile
 
 
 class ReadLimit(RuntimeError):
-    def __init__(self, code: str):
+    def __init__(self, code: str, purpose: str | None = None):
         super().__init__(code)
-        self.code = code  # READ_BUDGET_EXCEEDED | TIME_LIMIT | CANCELLED
+        self.code = code  # READ_BUDGET_EXCEEDED | TIME_LIMIT | CANCELLED | WINDOW_TOO_LARGE
+        self.purpose = purpose  # v5.1: the purpose budget that ran out (None: the run's total budget)
 
 
 class ReadBudget:
-    def __init__(self, max_bytes: int, max_seconds: float, cancelled: Callable[[], bool] | None = None):
+    """Bytes and time for one terrain run. v5.1: separate purpose budgets inside the total (DEM inspection,
+    collar sampling, DEM terrain, orthophoto inspection, orthophoto texture), so low-priority rasters can never
+    spend what the DEM needs. Reads made while a purpose is active count against both that purpose and the
+    total; `pools` maps purpose -> {"mb": bytes cap in MB, "seconds": optional time cap}."""
+
+    def __init__(self, max_bytes: int, max_seconds: float, cancelled: Callable[[], bool] | None = None,
+                 pools: dict[str, dict] | None = None):
         self.max_bytes = int(max_bytes)
         self.deadline = time.monotonic() + float(max_seconds)
         self.cancelled = cancelled or (lambda: False)
         self.used = 0
         self.requests = 0
+        self.by_file: dict[str, int] = {}
+        self.pools: dict[str, dict] = {}
+        for name, p in (pools or {}).items():
+            p = p if isinstance(p, dict) else {"mb": p}
+            mb, sec = p.get("mb"), p.get("seconds")
+            self.pools[name] = {"max_bytes": int(float(mb) * 1048576) if mb else None,
+                                "max_seconds": float(sec) if sec else None, "used": 0, "requests": 0,
+                                "seconds": 0.0, "exhausted": None}
+        self.active: str | None = None
+        self._t_active = time.monotonic()
+
+    def _switch(self, name: str | None) -> None:
+        now = time.monotonic()
+        p = self.pools.get(self.active or "")
+        if p is not None:
+            p["seconds"] += now - self._t_active
+        self.active, self._t_active = name, now
+
+    def purpose(self, name: str | None):
+        """Context in which reads count against the purpose budget `name` (nested contexts restore)."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _ctx():
+            prev = self.active
+            self._switch(name)
+            try:
+                yield self
+            finally:
+                self._switch(prev)
+        return _ctx()
+
+    def _pool_seconds(self, p: dict, name: str) -> float:
+        return p["seconds"] + (time.monotonic() - self._t_active if self.active == name else 0.0)
 
     def check(self, more: int = 0) -> None:
         if self.cancelled():
@@ -40,10 +81,52 @@ class ReadBudget:
             raise ReadLimit("TIME_LIMIT")
         if self.used + more > self.max_bytes:
             raise ReadLimit("READ_BUDGET_EXCEEDED")
+        name = self.active
+        p = self.pools.get(name or "")
+        if p is not None:
+            if p["max_bytes"] is not None and p["used"] + more > p["max_bytes"]:
+                p["exhausted"] = p["exhausted"] or "READ_BUDGET_EXCEEDED"
+                raise ReadLimit("READ_BUDGET_EXCEEDED", name)
+            if p["max_seconds"] is not None and self._pool_seconds(p, name or "") > p["max_seconds"]:
+                p["exhausted"] = p["exhausted"] or "TIME_LIMIT"
+                raise ReadLimit("TIME_LIMIT", name)
+
+    def add(self, n: int, file_id: str | None = None) -> None:
+        """Count one ranged request of `n` bytes (total, the active purpose, the file)."""
+        self.used += n
+        self.requests += 1
+        if file_id:
+            self.by_file[file_id] = self.by_file.get(file_id, 0) + n
+        p = self.pools.get(self.active or "")
+        if p is not None:
+            p["used"] += n
+            p["requests"] += 1
 
     @property
     def remaining(self) -> int:
-        return max(0, self.max_bytes - self.used)
+        """Bytes still allowed now: the total's remainder, capped by the active purpose's remainder."""
+        r = max(0, self.max_bytes - self.used)
+        p = self.pools.get(self.active or "")
+        if p is not None and p["max_bytes"] is not None:
+            r = min(r, max(0, p["max_bytes"] - p["used"]))
+        return r
+
+    def pool_remaining(self, name: str) -> int | None:
+        p = self.pools.get(name)
+        if p is None or p["max_bytes"] is None:
+            return None
+        return max(0, min(p["max_bytes"] - p["used"], self.max_bytes - self.used))
+
+    def report(self) -> dict[str, dict]:
+        """Per purpose: budget, used, remaining (MB), requests, seconds, and what stopped it (if anything)."""
+        out = {}
+        for name, p in self.pools.items():
+            mb = lambda b: None if b is None else round(b / 1048576, 1)  # noqa: E731
+            out[name] = {"budget_mb": mb(p["max_bytes"]), "used_mb": mb(p["used"]),
+                         "remaining_mb": mb(self.pool_remaining(name)), "requests": p["requests"],
+                         "seconds": round(self._pool_seconds(p, name), 2), "max_seconds": p["max_seconds"],
+                         "exhausted": p["exhausted"]}
+        return out
 
 
 class ChunkCache:
@@ -83,6 +166,7 @@ class RangeReader:
         self.connector, self.sf, self.budget, self.cache = connector, sf, budget, cache
         self.size = int(sf.size or 0)
         self.chunk = max(64 * 1024, int(chunk))
+        self.base_chunk = self.chunk  # the full-size chunk (small_chunks() switches self.chunk temporarily)
         self.readahead = max(1, int(readahead))
         self.streak = 1
         self.last_chunk = -2
@@ -95,8 +179,7 @@ class RangeReader:
             return
         self.budget.check(end - start + 1)
         data = self.connector.fetch_range(self.sf, start, end)
-        self.budget.used += len(data)
-        self.budget.requests += 1
+        self.budget.add(len(data), self.sf.file_id)
         for k in range(count):
             piece = data[k * self.chunk:(k + 1) * self.chunk]
             if piece:
@@ -117,6 +200,21 @@ class RangeReader:
                 self.chunk, self.readahead, self.streak, self.last_chunk = saved
         return _ctx()
 
+    def _from_base(self, c: int) -> bytes | None:
+        """v5.1: a small chunk cut from a cached full-size chunk that covers it (the content sample and the
+        collar sampling read in small ranges what the header read may already hold) - no second request."""
+        if self.chunk >= self.base_chunk:
+            return None
+        start, end = c * self.chunk, min(self.size, (c + 1) * self.chunk)
+        b = start // self.base_chunk
+        if (end - 1) // self.base_chunk != b:
+            return None
+        big = self.cache.get((self.sf.file_id, self.base_chunk, b))
+        if big is None:
+            return None
+        lo = start - b * self.base_chunk
+        return big[lo:lo + (end - start)]
+
     def read(self, offset: int, n: int) -> bytes:
         if offset >= self.size or n <= 0:
             return b""
@@ -127,6 +225,8 @@ class RangeReader:
         c = c0
         while c <= c1:
             got = self.cache.get((self.sf.file_id, self.chunk, c))
+            if got is None:
+                got = self._from_base(c)
             if got is None:
                 # sequential access (strips, overview levels, consecutive tiles) reads ahead
                 self.streak = min(self.streak * 2, self.readahead) if c == self.last_chunk + 1 else 1
@@ -274,6 +374,13 @@ class DriveRasterIO:
     def error_of(self, sf: SourceFile) -> BaseException | None:
         r = self.readers.get(sf.file_id)
         return r.error if r else None
+
+    def clear_error(self, sf: SourceFile) -> None:
+        """Forget a handled read error (v5.1: a collar-sampling budget that ran out must not fail later reads of
+        the same raster under another budget)."""
+        r = self.readers.get(sf.file_id)
+        if r is not None:
+            r.error = None
 
     def close(self) -> None:
         self.cache.clear()

@@ -159,7 +159,13 @@
     if (crs.epsg || pend) st.coords = "done";
     else if ((p && p.early && p.early.needs_crs_confirmation) || (m.crs && m.crs.status === "UNKNOWN")) st.coords = "warn";
     const ts = String(sm.terrain_status || (S.TR && S.TR.status) || "");
-    if (["READY", "PARTIAL"].includes(ts)) st.terrain = "done";
+    // v5.1: completed / failed (terrain looked for but unavailable) / skipped (switched off, none in the source)
+    const uni = ((sm.statuses || {}).unified) || {};
+    let why = "";
+    if (["READY", "PARTIAL", "FLAT_ONLY"].includes(ts)) st.terrain = "done";
+    else if (ts === "DISABLED") st.terrain = "skip";
+    else if (uni.status && uni.status.indexOf("TERRAIN_UNAVAILABLE") >= 0) { st.terrain = "fail"; why = uni.reason || ""; }
+    else if (ts === "NO_TERRAIN") st.terrain = "skip";
     else if (ts && !["PENDING", "NOT_STARTED"].includes(ts)) st.terrain = "warn";
     if (m.model_version || (p && p.model_version)) { st.find = "done"; if (st.coords === "pending") st.coords = "done"; st.holes = "done"; }
     if (m.files_waiting === 0 && (final || (p && p.phase === "complete"))) st.pxrf = "done";
@@ -170,7 +176,7 @@
       st.done = final === "ok" ? "done" : "warn";
     }
     const label = (k) => k === "done" && final ? t(final === "ok" ? "rs_done_ok" : final === "partial" ? "rs_done_partial" : "rs_done_failed") : t("rs_" + k);
-    setHtml(box, RUN_STEPS.map((k, i) => `<li class="rs ${st[k]}"><span class="rs-n">${i + 1}</span>${esc(label(k))}</li>`).join(""));
+    setHtml(box, RUN_STEPS.map((k, i) => `<li class="rs ${st[k]}"${k === "terrain" && why ? ` title="${esc(why)}"` : ""}><span class="rs-n">${i + 1}</span>${esc(label(k))}</li>`).join(""));
     box.hidden = false;
   }
   async function pollProgress() {
@@ -500,7 +506,8 @@
   }
   // Per-stage performance (A-G): where the time went - Drive requests, retry/throttle waits,
   // processing - and what each stage read. Counts only.
-  const STG_CLASS = { DONE: "good", PARTIAL_TIME_BUDGET: "warning", SKIPPED_TIME_BUDGET: "warning", FAILED: "critical", CANCELLED: "warning" };
+  const STG_CLASS = { DONE: "good", PARTIAL_TIME_BUDGET: "warning", SKIPPED_TIME_BUDGET: "warning", FAILED: "critical", CANCELLED: "warning",
+    BLOCKED: "critical", SKIPPED: "" };
   function stagesHtml(stages) {
     const n = (v, d) => (v == null ? "—" : Number(v).toFixed(d == null ? 0 : d));
     let html = `<table class="grid stages"><tr><th>${esc(t("stg_stage"))}</th><th>${esc(t("stg_status"))}</th><th>${esc(t("stg_seconds"))}</th>
@@ -508,7 +515,7 @@
       <th>${esc(t("stg_folders"))}</th><th>${esc(t("stg_files"))}</th><th>${esc(t("stg_downloads"))}</th><th>${esc(t("stg_mb"))}</th><th>${esc(t("stg_peak"))}</th></tr>`;
     for (const p of stages) {
       html += `<tr><td>${esc(tr("stg_" + String(p.key || "").toLowerCase(), p.name || p.key))}</td>
-        <td><span class="badge ${STG_CLASS[p.status] || ""}">${esc(tr("sts_" + String(p.status || "").toLowerCase(), p.status))}</span></td>
+        <td><span class="badge ${STG_CLASS[p.status] || ""}">${esc(tr("sts_" + String(p.status || "").toLowerCase(), p.status))}</span>${p.reason ? `<div class="muted small">${esc(p.reason)}</div>` : ""}</td>
         <td class="n">${esc(n(p.seconds, 1))}</td><td class="n">${esc(n(p.api_s, 1))}</td>
         <td class="n">${esc(n((p.retry_wait_s || 0) + (p.throttle_wait_s || 0), 1))}${p.retries ? ` <span class="muted small">(${esc(p.retries)}×)</span>` : ""}</td>
         <td class="n">${esc(n(p.compute_s, 1))}</td><td class="n">${esc(n(p.requests))}</td><td class="n">${esc(n(p.folders))}</td>
@@ -690,7 +697,7 @@
       candidate: null, lastFailure: null, _traceIdx: null, plotKind: null, T: null, TR: null, AU: null, DS: null });
     CHARTS.forEach((id) => { try { Plotly.purge(id); } catch (e) { /* not plotted */ } $(id).innerHTML = ""; });
     ["statTable", "qaqcBody", "sourceBody", "cHoles", "dsInfo", "vpInfo", "vpTitle", "discoveryBody", "auditBody", "holeSummary",
-      "terrainStatus"].forEach((id) => { $(id).innerHTML = ""; });
+      "terrainStatus", "primaryDem"].forEach((id) => { $(id).innerHTML = ""; });
     ["cArea", "cElement", "cInst", "cMethod"].forEach((id) => { $(id).innerHTML = ""; });
     $("emptyState").hidden = false;
     renderMappingButton();
@@ -1306,7 +1313,16 @@
       [t("ts_crs"), `${cc.status || "—"}${cc.epsg ? ` · EPSG:${cc.epsg}` : ""}`],
       [t("ts_alignment"), r.message || "—"],
     ];
+    // v5.1: separate statuses - DEM, orthophoto, collar elevation recovery, unified 3D
+    const sx = Object.assign({}, r.statuses || {}, (((S.session && S.session.model) || {}).summary || {}).statuses || {});
+    const code = (o) => (o && o.status ? tr("tout_" + String(o.status).toLowerCase(), o.status) : "—");
+    if (sx.dem) rows.push([t("sx_dem"), code(sx.dem)]);
+    if (sx.ortho) rows.push([t("sx_ortho"), code(sx.ortho) + (sx.ortho.reason ? ` — ${sx.ortho.reason}` : "")]);
+    const ce = sx.collar_elevation;
+    if (ce && ce.status) rows.push([t("sx_collar_elevation"), `${tr("cst_" + String(ce.status).toLowerCase(), ce.status)}${ce.missing ? ` (${ce.recovered || 0} / ${ce.missing})` : ""}${ce.reason ? ` — ${ce.reason}` : ""}`]);
+    if (sx.unified && sx.unified.status) rows.push([t("sx_unified"), sx.unified.status]);
     $("terrainStatus").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+    $("primaryDem").innerHTML = r.status && r.status !== "DISABLED" ? primaryDemHtml(r, false) : "";
     renderTerrainActions(r);
     const has = S.T && (S.T.patches || []).length;
     ["tOn", "tOv", "tOrtho", "tHs", "tOpacity", "tRes", "tCutAxis", "tCut"].forEach((id) => { $(id).disabled = !has; });
@@ -1620,6 +1636,53 @@
     if (L && L.cog_hint) h += `<div class="notice">${esc(t("cog_required"))}<pre class="small">${esc(L.cog_hint)}</pre></div>`;
     return h;
   }
+  // v5.1: the primary DEM (highest-priority candidate): decision, first failed check, bytes and budget left
+  function primaryDemHtml(r, full) {
+    const c = (r.dem_candidates || [])[0];
+    if (!c) return (r.rasters || []).length || (r.repository || {}).configured ? `<div class="pdem"><b>${esc(t("pd_title"))}</b>: ${esc(t("pd_none"))}</div>` : "";
+    const dec = c.decision === "SELECTED" ? t("pd_selected") : c.decision === "REJECTED" ? t("pd_rejected") : t("pd_not_used");
+    let h = `<div class="pdem ${c.decision === "SELECTED" ? "ok" : c.decision === "REJECTED" ? "bad" : ""}"><b>${esc(t("pd_title"))}</b>: ${driveLink(c)}
+      <span class="muted small">${esc(c.tier_label || "")}${c.size_mb != null ? ` · ${esc(c.size_mb)} MB` : ""}</span>
+      <div>${esc(dec)}${c.first_failed ? ` — ${esc(t("pd_first_failed"))}: <b>${esc(tr("chk_" + c.first_failed, c.first_failed))}</b>` : ""}</div>
+      <div class="small">${esc(c.reason || "")}</div>
+      <div class="muted small">${esc(t("pd_read"))} ${esc(c.bytes_read_mb ?? 0)} MB${c.budget_remaining_mb != null ? ` · ${esc(t("pd_budget_left"))} ${esc(c.budget_remaining_mb)} MB` : ""}${c.layout ? ` · ${esc(c.layout)}` : ""}${c.crs ? ` · ${esc(c.crs)}` : ""}</div>`;
+    if (full) h += checksHtml(c.checks);
+    return h + "</div>";
+  }
+  function checksHtml(checks) {
+    return `<ol class="checks small">${(checks || []).map((k) => `<li class="${k.status === "FAILED" ? "bad" : k.status === "WARNING" ? "warn" : ""}">${esc(tr("chk_" + k.check, k.check))}: ${esc(k.status)}${k.detail ? ` — ${esc(k.detail)}` : ""}</li>`).join("")}</ol>`;
+  }
+  function demCandidatesHtml(cands) {
+    if (!cands || !cands.length) return "";
+    return `<h2>${esc(t("pd_candidates"))}</h2><table class="grid"><tr><th>${esc(t("pd_rank"))}</th><th>${esc(t("file"))}</th><th>MB</th><th>${esc(t("layout"))}</th><th>CRS</th>
+      <th>${esc(t("tr_collars"))}</th><th>${esc(t("tr_content"))}</th><th>${esc(t("pd_read"))} MB</th><th>${esc(t("pd_decision"))}</th><th>${esc(t("pd_checks"))}</th></tr>${cands.map((c) => {
+        const smp = c.sample || {};
+        return `<tr><td class="n">${esc(c.rank)}</td><td>${driveLink(c)}<div class="muted small">${esc(c.tier_label || "")} · ${esc(c.source || "")}</div></td><td class="n">${esc(c.size_mb ?? "—")}</td>
+        <td class="small">${esc(c.driver || "")} ${esc(c.width ?? "")}×${esc(c.height ?? "")} ${esc(c.dtype || "")}<div>${esc(c.layout || "")}${c.res ? ` · ${esc(fmt(c.res))} m` : ""}</div></td>
+        <td class="small">${esc(c.crs || "—")}${(c.vertical || {}).metadata || (c.vertical || {}).name ? `<div>${esc(t("chk_vertical_datum"))}: ${esc((c.vertical || {}).metadata || "—")} / ${esc((c.vertical || {}).name || "—")}</div>` : ""}</td>
+        <td class="n">${esc(c.collars_valid ?? 0)} / ${esc(c.collars_in_bounds ?? 0)}</td>
+        <td class="small">${esc(c.content || "—")}${smp.p2 != null ? `<div>p2 ${esc(smp.p2)} · p98 ${esc(smp.p98)}</div>` : ""}${smp.windows ? `<div>${esc(smp.windows_with_data)}/${esc(smp.windows)}</div>` : ""}</td>
+        <td class="n">${esc(c.bytes_read_mb ?? 0)}${c.budget_remaining_mb != null ? `<div class="muted small">${esc(t("pd_budget_left"))} ${esc(c.budget_remaining_mb)}</div>` : ""}</td>
+        <td>${esc(c.decision === "SELECTED" ? t("pd_selected") : c.decision === "REJECTED" ? t("pd_rejected") : t("pd_not_used"))}${c.first_failed ? `<div class="small"><b>${esc(tr("chk_" + c.first_failed, c.first_failed))}</b></div>` : ""}</td>
+        <td><details><summary class="small">${esc(c.reason || "")}</summary>${checksHtml(c.checks)}</details></td></tr>`;
+      }).join("")}</table>`;
+  }
+  function budgetsHtml(b) {
+    const keys = Object.keys(b || {});
+    if (!keys.length) return "";
+    return `<h3>${esc(t("bud_title"))}</h3><table class="grid"><tr><th>${esc(t("bud_purpose"))}</th><th>${esc(t("bud_budget"))}</th><th>${esc(t("bud_used"))}</th><th>${esc(t("bud_left"))}</th><th>${esc(t("stg_requests"))}</th><th>${esc(t("stg_seconds"))}</th><th>${esc(t("bud_stopped"))}</th></tr>${keys
+      .map((k) => { const x = b[k]; return `<tr><td>${esc(tr("bud_" + k, k))}</td><td class="n">${esc(x.budget_mb ?? "—")}</td><td class="n">${esc(x.used_mb)}</td><td class="n">${esc(x.remaining_mb ?? "—")}</td><td class="n">${esc(x.requests)}</td><td class="n">${esc(x.seconds)}</td><td>${esc(x.exhausted || "")}</td></tr>`; }).join("")}</table>`;
+  }
+  function collarElevHtml(rows) {
+    if (!rows || !rows.length) return "";
+    const n = (v) => (v == null ? "—" : fmt(v));
+    return `<details><summary><b>${esc(t("ce_title"))}</b> (${esc(rows.length)})</summary><table class="grid"><tr><th>${esc(t("ce_hole"))}</th><th>E</th><th>N</th><th>${esc(t("ce_coverage"))}</th><th>${esc(t("ce_original"))}</th>
+      <th>${esc(t("ce_sampled"))}</th><th>${esc(t("ce_vertical"))}</th><th>${esc(t("ce_final"))}</th><th>${esc(t("ce_reason"))}</th></tr>${rows.map((c) =>
+      `<tr><td>${esc(c.hole)}</td><td class="n">${esc(n(c.easting))}</td><td class="n">${esc(n(c.northing))}</td><td>${esc(c.coverage)}</td>
+        <td class="n">${esc(n(c.original_elevation))}${c.original_source ? ` <span class="muted small">${esc(c.original_source)}</span>` : ""}</td>
+        <td class="n">${esc(n(c.sampled_elevation))}</td><td>${esc(c.vertical_status || "—")}${c.dz_m != null ? ` <span class="muted small">ΔZ ${esc(c.dz_m)}</span>` : ""}</td>
+        <td>${esc(c.final_source)}${c.final_elevation != null ? ` ${esc(fmt(c.final_elevation))}` : ""}</td><td class="small">${esc(c.reason || "")}</td></tr>`).join("")}</table></details>`;
+  }
   // v5.0: why each DEM / orthophoto of the 3D scene was selected - from its verified metadata
   function selectionHtml(sel) {
     if (!sel || !sel.length) return "";
@@ -1642,8 +1705,12 @@
       <dt>${esc(t("ts_crs"))}</dt><dd>${esc(cc.status || "—")}${cc.epsg ? ` · EPSG:${esc(cc.epsg)}` : ""}</dd>
       <dt>${esc(t("ts_read"))}</dt><dd>${esc(r.bytes_read_mb ?? 0)} MB · ${esc(r.requests ?? 0)} · ${esc(r.seconds ?? 0)} s</dd></dl>`;
     (r.hints || []).forEach((h) => { html += `<div class="notice">${esc(h)}</div>`; });
+    html += primaryDemHtml(r, true);
     html += selectionHtml(r.selection);
+    html += demCandidatesHtml(r.dem_candidates);
     html += demDiagnosisHtml(r.dem_diagnosis);
+    html += budgetsHtml(r.budgets);
+    html += collarElevHtml(r.collar_elevations);
     html += repositoryHtml(r.repository);
     const prev = ((S.session && S.session.mapping) || {}).terrain_roles || {};
     const roleOpts = [["", t("role_auto")], ["dem", "DEM/DTM"], ["dsm", "DSM"], ["ortho", t("role_ortho")], ["ignore", t("role_ignore")]];

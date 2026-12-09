@@ -96,9 +96,14 @@ def test_unsupported_ecw_orthophoto_never_blocks_the_model(repo_env):
     res = run(connector({"Fixture_Alpha_DEM_5m.tif": DEM}, project_extra=extra))
     st = rasters(res)
     ecw = st["Fixture_Alpha_Orthomosaic.ecw"]
-    assert ecw["status"] == "DRIVER_UNAVAILABLE" and "GeoTIFF/COG" in ecw["note"]
+    assert ecw["status"] == "DRIVER_UNAVAILABLE" and "Cloud Optimized GeoTIFF" in ecw["note"]
+    # v5.1: rejected before any read - no bytes, no inspection slot - with the conversion it needs
+    assert ecw["conversion"]["code"] == "ORTHOPHOTO_CONVERSION_REQUIRED" and ecw["bytes_read_mb"] == 0
     assert res.status == "MODEL_READY" and res.summary["terrain_status"] == "READY"
-    assert "terrain texture" in st["Fixture_Alpha_Orthomosaic_RGB.tif"]["used_for"]  # the compatible equivalent
+    # the compatible equivalent is valid; v5.1 drapes it on the detailed terrain of a selected area
+    rgb_row = st["Fixture_Alpha_Orthomosaic_RGB.tif"]
+    assert rgb_row["status"] == "OK" and rgb_row["role"] == "ortho"
+    assert res.terrain_report["statuses"]["ortho"]["status"] == "AREA_NOT_SELECTED"
 
 
 def test_ecw_only_keeps_the_dem_surface_and_names_the_conversion(repo_env):
@@ -106,7 +111,9 @@ def test_ecw_only_keeps_the_dem_surface_and_names_the_conversion(repo_env):
     res = run(connector({"Fixture_Alpha_DEM_5m.tif": DEM}, project_extra=extra))
     assert res.summary["terrain_status"] == "READY"  # the DEM surface without texture - no invented image
     assert not any("terrain texture" in (r.get("used_for") or []) for r in rasters(res).values())
-    assert "GeoTIFF/COG" in rasters(res)["Fixture_Alpha_Orthomosaic.ecw"]["note"]
+    assert "Cloud Optimized GeoTIFF" in rasters(res)["Fixture_Alpha_Orthomosaic.ecw"]["note"]
+    assert res.terrain_report["statuses"]["ortho"]["status"] == "ORTHOPHOTO_CONVERSION_REQUIRED"
+    assert res.terrain_report["statuses"]["dem"]["status"] == "LOADED"  # the ECW never blocks the DEM
 
 
 def test_thematic_rasters_are_never_used_as_orthophoto(repo_env):

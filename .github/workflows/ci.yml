@@ -105,6 +105,11 @@ jobs:
     # loads their terrain automatically. Fails on an out-of-memory kill, a restart (boot ID), a lost reading,
     # files left waiting, a model without the confirmed CRS, no DEM-derived elevation, terrain not drawn or a
     # working-set peak >= 480 MB. Then the optional Google Maps cases (tests/bench/maps_browser.py, stub API).
+    # v5.1 production shape: the DEM has values only over the survey footprints (NoData at its centre), the
+    # project folder also holds 65 unrelated rasters, Generate draws the DEM overview and the orthophoto drapes
+    # the area loaded on selection. Also fails when the project DEM is not the SELECTED primary DEM candidate,
+    # the ECW lacks ORTHOPHOTO_CONVERSION_REQUIRED or had bytes read, or the unified status is not
+    # MODEL_READY_WITH_TERRAIN.
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

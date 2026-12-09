@@ -17,6 +17,7 @@ and a deadline; nothing is written to disk.
 from __future__ import annotations
 
 import base64
+import contextlib
 import logging
 import math
 import re
@@ -71,6 +72,12 @@ class TerrainResult:
     dem_diagnosis: dict[str, Any] = field(default_factory=dict)  # v4.7: why a DEM is (not) used, step by step
     # v5.0: the DEM / orthophoto chosen automatically and the evidence behind each choice (shown in the audit)
     selection: list[dict[str, Any]] = field(default_factory=list)
+    # v5.1: every DEM candidate with its full diagnostics, every collar's elevation decision, the purpose read
+    # budgets, and separate DEM / orthophoto / collar-elevation statuses
+    dem_candidates: list[dict[str, Any]] = field(default_factory=list)
+    collar_elevations: list[dict[str, Any]] = field(default_factory=list)
+    budgets: dict[str, dict[str, Any]] = field(default_factory=dict)
+    statuses: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def report(self) -> dict[str, Any]:
         """Everything except the grids (for the terrain source report)."""
@@ -82,7 +89,9 @@ class TerrainResult:
                 "seconds": round(self.seconds, 1), "groups": self.groups, "phases": self.phases,
                 "incomplete": self.incomplete, "memory": self.memory, "repository": self.repository,
                 "dem_choices": self.dem_choices, "crs_suggestions": self.crs_suggestions,
-                "dem_diagnosis": self.dem_diagnosis, "selection": self.selection}
+                "dem_diagnosis": self.dem_diagnosis, "selection": self.selection,
+                "dem_candidates": self.dem_candidates, "collar_elevations": self.collar_elevations,
+                "budgets": self.budgets, "statuses": self.statuses}
 
     def payload(self) -> dict[str, Any]:
         return {"status": self.status, "patches": self.patches}
@@ -181,11 +190,84 @@ def _cluster(points: list[tuple[str, float, float]], dist: float) -> list[list[i
     return sorted(groups.values(), key=len, reverse=True)
 
 
-def _content(ds, sample_mb: float = 8.0) -> tuple[str, dict[str, Any]]:
-    """Content class from bands, data type and a small central sample (bounded in bytes: an
-    untiled raster is read in full-width strips, so fewer rows are sampled)."""
+# v5.1: fill values that raster exports often leave UNDECLARED (no NoData tag). A LiDAR DEM is valid only over
+# its survey footprints; around them it holds such a value, which is never an elevation.
+FILL_VALUES = (-9999.0, -99999.0, -32768.0, -32767.0, 32767.0, 65535.0, -3.4028234663852886e38,
+               3.4028234663852886e38, -1.0e10)
+HUGE = 1e20  # |value| at or above this is never a measurement
+
+
+def _undeclared_nodata(v: np.ndarray) -> dict[str, Any] | None:
+    """An undeclared NoData value among sampled values: a well-known fill value, a huge magnitude, or one exact
+    value repeated over many cells and far outside all other values (e.g. 0 around a survey footprint). It is
+    reported and used only to MASK cells - never to change or invent a value."""
+    if v.size == 0:
+        return None
+    big = np.abs(v) >= HUGE
+    if big.any():
+        return {"value": float(v[big][0]), "basis": "huge_magnitude", "cells": int(big.sum())}
+    for s in FILL_VALUES:
+        hit = np.isclose(v, s, rtol=1e-6, atol=1e-6)
+        if hit.any():
+            return {"value": s, "basis": "fill_value", "cells": int(hit.sum())}
+    vals, counts = np.unique(v, return_counts=True)
+    i = int(np.argmax(counts))
+    if counts[i] >= max(10, 0.05 * v.size) and counts[i] < v.size:
+        rest = v[v != vals[i]]
+        lo, hi = (float(x) for x in np.percentile(rest, [1, 99]))
+        gap = max(100.0, 2.0 * max(hi - lo, 1.0))
+        if vals[i] < lo - gap or vals[i] > hi + gap:
+            return {"value": float(vals[i]), "basis": "isolated_repeated_value", "cells": int(counts[i])}
+    return None
+
+
+def _nodata_mask(a: np.ndarray, nodata: dict[str, Any] | None) -> np.ndarray:
+    """Cells holding a huge magnitude or the detected undeclared NoData value."""
+    m = np.abs(a) >= HUGE
+    v = (nodata or {}).get("value")
+    if v is not None and math.isfinite(v) and abs(v) < HUGE:
+        m |= np.isclose(a, v, rtol=1e-6, atol=1e-6)
+    return m
+
+
+def _sample_windows(ds, sample_mb: float, points: list[tuple[float, float]] | None, max_points: int):
+    """v5.1: where the content is sampled - the centre, four quadrant points and up to `max_points` collar
+    positions (a DEM is valid only over its survey footprints; its centre may well be NoData). Bounded in bytes:
+    a striped raster is read in full-width strips, so each window has few rows."""
     from rasterio.windows import Window
 
+    w, h = ds.width, ds.height
+    striped = ds.block_shapes[0][1] >= w
+    cells = []
+    for x, y in (points or [])[:max(0, max_points)]:  # the collar positions first: where a DEM must have data
+        try:
+            r, c = ds.index(x, y)
+        except Exception:  # noqa: BLE001 - a point that cannot be indexed is simply not sampled
+            continue
+        if 0 <= r < h and 0 <= c < w:
+            cells.append((int(c), int(r), "collar"))
+    cells += [(int(fx * w), int(fy * h), "grid") for fx, fy in
+              ((0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75))]
+    cw = min(w, 1024 if striped else 256)
+    ch = min(h, 256)
+    if striped:  # rows are full-width strips: the windows share the sample budget (at least 4 rows each)
+        row_bytes = w * np.dtype(ds.dtypes[0]).itemsize * max(1, ds.count)
+        rows = max(4, int(sample_mb * 1048576 // max(1, row_bytes)))
+        cells = cells[:max(1, rows // 4)]
+        ch = min(ch, max(4, rows // len(cells)))
+    out = []
+    for c, r, kind in cells:
+        c0, r0 = min(max(0, c - cw // 2), w - cw), min(max(0, r - ch // 2), h - ch)
+        out.append((Window(c0, r0, cw, ch), kind))
+    return out
+
+
+def _content(ds, sample_mb: float = 8.0, points: list[tuple[float, float]] | None = None,
+             expect: str | None = None, max_points: int = 8) -> tuple[str, dict[str, Any]]:
+    """Content class from bands, data type and small samples of the values (v5.1: several windows - centre,
+    quadrants and the collar positions inside the raster - not one central window; undeclared NoData masked).
+    `expect` = "elevation" when the name or the user says DEM/DSM: then integer elevations with little relief in
+    the sampled windows are not mistaken for class codes."""
     dtype = ds.dtypes[0]
     ci = [c.name for c in ds.colorinterp]
     if ds.count >= 3 and dtype in ("uint8", "uint16"):
@@ -194,37 +276,88 @@ def _content(ds, sample_mb: float = 8.0) -> tuple[str, dict[str, Any]]:
         return "multispectral", {}
     if ds.count >= 3:
         return "multispectral", {}
-    cw, ch = min(ds.width, 1024), min(ds.height, 1024)
-    if ds.block_shapes[0][1] >= ds.width:
-        row_bytes = ds.width * np.dtype(dtype).itemsize
-        ch = min(ch, max(16, int(sample_mb * 1048576 // max(1, row_bytes))))
-    win = Window((ds.width - cw) // 2, (ds.height - ch) // 2, cw, ch)
-    a = ds.read(1, window=win, out_shape=(min(ch, 128), min(cw, 128)), masked=True)
-    v = np.asarray(a.compressed(), dtype="float64")
-    v = v[np.isfinite(v)]
+    parts, wins = [], []
+    for win, kind in _sample_windows(ds, sample_mb, points, max_points):
+        a = ds.read(1, window=win, out_shape=(min(int(win.height), 64), min(int(win.width), 64)), masked=True)
+        x = np.asarray(a.compressed(), dtype="float64")
+        x = x[np.isfinite(x)]
+        parts.append(x)
+        wins.append({"kind": kind, "cells": int(a.size), "values": int(x.size)})
+    v = np.concatenate(parts) if parts else np.zeros(0)
+    nd = _undeclared_nodata(v) if dtype not in ("uint8",) else None
+    if nd is not None:
+        v = v[~_nodata_mask(v, nd)]
+    if nd is not None:
+        for w_, x in zip(wins, parts):
+            w_["values"] = int((~_nodata_mask(x, nd)).sum())
+    stats: dict[str, Any] = {
+        "windows": len(wins), "windows_with_data": sum(1 for w_ in wins if w_["values"]),
+        "collar_windows": sum(1 for w_ in wins if w_["kind"] == "collar"),
+        "collar_windows_with_data": sum(1 for w_ in wins if w_["kind"] == "collar" and w_["values"]),
+        "valid_values": int(v.size), "nodata_declared": ds.nodata, "nodata_undeclared": nd}
     if v.size < 10:
-        return "empty_sample", {}
+        return "empty_sample", stats
     scale, offset = (ds.scales[0] or 1.0), (ds.offsets[0] or 0.0)
     v = v * scale + offset
     p2, p98 = (float(x) for x in np.percentile(v, [2, 98]))
     uniq = np.unique(np.round(v, 6)).size
-    stats = {"p2": round(p2, 3), "p98": round(p98, 3)}
+    stats.update(p2=round(p2, 3), p98=round(p98, 3), unique_values=int(min(uniq, 1000)))
     integer_valued = bool(np.all(np.abs(v - np.round(v)) < 1e-9))
+    in_range = -500.0 <= p2 and p98 <= 9000.0 and p98 - p2 > 0.01
     if dtype == "uint8":
         return ("thematic" if uniq <= 32 else "grayscale"), stats
-    if integer_valued and uniq <= 32:
+    if integer_valued and uniq <= 32 and not (expect == "elevation" and in_range and p98 > 32):
         return "thematic", stats
     if dtype.startswith("float") and p2 >= -1.5 and p98 <= 1.5:
         return "spectral_index", stats
-    if -500.0 <= p2 and p98 <= 9000.0 and p98 - p2 > 0.01:
+    if in_range:
         return "elevation", stats
     return "unrecognised", stats
+
+
+def _rejection_note(status: str, content: str, stats: dict[str, Any]) -> str:
+    """v5.1: the exact content check that failed, with the numbers behind it (no data values beyond them)."""
+    s = stats or {}
+    nd = s.get("nodata_undeclared")
+    nd_txt = (f"; undeclared NoData {nd['value']:g} masked ({nd['basis']})" if nd else "")
+    where = (f"{s.get('windows', 0)} windows (centre, 4 quadrants, {s.get('collar_windows', 0)} collar position(s))")
+    if status == "NO_VALID_SAMPLE":
+        return (f"NO_VALID_SAMPLE: every sampled value was NoData in {where}; declared NoData "
+                f"{s.get('nodata_declared')}{nd_txt}")
+    if status == "UNRECOGNISED_CONTENT":
+        return (f"values p2 {s.get('p2')} / p98 {s.get('p98')} in {where} are not elevations in metres (expected "
+                f"-500 to 9000 m with relief){nd_txt}")
+    if status == "DERIVED_PRODUCT" and content in ("thematic", "spectral_index"):
+        return (f"content looks like a {content.replace('_', ' ')} ({s.get('unique_values')} distinct values, p2 "
+                f"{s.get('p2')} / p98 {s.get('p98')}) - not elevation or orthophoto")
+    if status in ("GRAYSCALE_UNUSED", "MULTISPECTRAL_NOT_RGB", "RGB_RENDERING_NOT_ORTHO", "CONTENT_MISMATCH",
+                  "OVERRIDE_REJECTED_CONTENT", "ELEVATION_UNCONFIRMED"):
+        return f"content {content or 'unknown'} does not fit its name or the chosen role ({status})"
+    return ""
+
+
+def _conversion(f: SourceFile, nrole: str | None, why: str) -> dict[str, Any]:
+    """v5.1: what an unsupported raster needs (it is never opened: no bytes are spent on it). The conversion runs
+    in an authorised cloud environment with a GDAL that has the format's driver; adding the result to Drive needs
+    the user's approval."""
+    ortho = nrole == "ortho" or nrole is None
+    code = "ORTHOPHOTO_CONVERSION_REQUIRED" if ortho else "DEM_CONVERSION_REQUIRED"
+    cmd = ("gdal_translate -of COG -co COMPRESS=JPEG -co QUALITY=90 -co BLOCKSIZE=512 -co OVERVIEWS=AUTO "
+           "input output_COG.tif" if ortho else
+           "gdal_translate -of COG -co COMPRESS=DEFLATE -co PREDICTOR=3 -co BLOCKSIZE=512 -co OVERVIEWS=AUTO "
+           "-co RESAMPLING=AVERAGE input output_COG.tif")
+    return {"code": code, "format": why, "command": cmd,
+            "note": "convert in an authorised cloud environment with a GDAL build that has this driver, then put "
+                    "the Cloud Optimized GeoTIFF next to the original (only with your approval) - it is used "
+                    "automatically on the next run"}
 
 
 def _decide_role(content: str, nrole: str | None, basis: str, override: str | None) -> tuple[str | None, str]:
     """(role, status). Only content-compatible roles are accepted - also for user overrides."""
     if override == "ignore":
         return None, "IGNORED_BY_USER"
+    if content == "empty_sample":  # v5.1: explicit - never folded into "unrecognised"
+        return None, "NO_VALID_SAMPLE"
     if override in ("dem", "dsm"):
         return (override, "OK") if content in ("elevation", "unrecognised") else (None, "OVERRIDE_REJECTED_CONTENT")
     if override == "ortho":
@@ -271,8 +404,11 @@ class _Builder:
         self.connector, self.files, self.collars, self.crs_info = connector, files, collars, crs or {}
         self.roles = roles or {}
         self.progress = progress or (lambda detail: None)
+        # v5.1: purpose budgets inside the total (config terrain.budgets): DEM inspection, collar sampling, DEM
+        # terrain, orthophoto inspection, orthophoto texture - a low-priority raster never spends the DEM's share
         self.budget = ReadBudget(self.cfg.get("max_read_mb", 350) * 1048576, self.cfg.get("max_seconds", 240),
-                                 cancelled)
+                                 cancelled, pools=dict(self.cfg.get("budgets") or {}))
+        self.tier: dict[str, int] = {}  # file_id -> DEM-first priority tier (TIERS)
         self.rio = DriveRasterIO(connector, self.budget, int(self.cfg.get("cache_mb", 48)),
                                  int(self.cfg.get("chunk_kb", 1024)), int(self.cfg.get("readahead_chunks", 8)))
         self.res = TerrainResult()
@@ -317,19 +453,47 @@ class _Builder:
 
         def priority(f: SourceFile):
             role, basis = name_role(f)
-            rank = {"name": 0, "folder": 1, "": 2}[basis] if role != "derived" else 3
-            info = self.repo.get(f.file_id)
-            if info is not None:  # central repository: name-matched DEMs with the project's own, others last
-                rank = 0 if info["match"] == "name" and role in ("dem", "dsm") else 4
-            if self.dem_choice and f.file_id == self.dem_choice:
-                rank = -2
-            if self.roles.get(f.file_id) in ("dem", "dsm", "ortho"):
-                rank = -1
-            return (rank, f.path, f.name)
+            tier = self.tier_of(f, role)
+            self.tier[f.file_id] = tier
+            return (tier, {"name": 0, "folder": 1, "": 2}.get(basis, 2), f.path, f.name)
         return sorted(rasters, key=priority)
 
+    def tier_of(self, f: SourceFile, role: str | None) -> int:
+        """v5.1 DEM-first priority (a name match gives priority, never validity - every raster's content is
+        checked): -2 the user's DEM choice, -1 a user role, 0 a project-matched repository DEM, 1 another
+        project DEM/DTM (project folder, or a repository DEM checked by footprint), 2 DSM, 3 orthophoto,
+        4 other rasters, 5 other repository rasters, 6 never opened (derived by name, unsupported format)."""
+        if self.dem_choice and f.file_id == self.dem_choice:
+            return -2
+        user = self.roles.get(f.file_id)
+        if user in ("dem", "dsm", "ortho"):
+            return -1
+        if role == "derived" or unsupported_format(f):
+            return 6
+        info = self.repo.get(f.file_id)
+        if role == "dem":
+            return 0 if info is not None and info["match"] == "name" else 1
+        if role == "dsm":
+            return 2
+        if info is not None and info["match"] == "name" and not role:
+            return 1  # named for this project in a DEM repository, role unknown by name: checked as a DEM
+        if role == "ortho":
+            return 3
+        return 5 if info is not None else 4
+
+    def elevation_candidate(self, f: SourceFile) -> bool:
+        user = self.roles.get(f.file_id)
+        if user:
+            return user in ("dem", "dsm")
+        return self.tier.get(f.file_id, 4) <= 2
+
     # .................................................................. inspection
-    def inspect(self, f: SourceFile, collar_crs, pts) -> dict[str, Any]:
+    def inspect(self, f: SourceFile, collar_crs, pts, purpose: str | None = None) -> dict[str, Any]:
+        """Header, layout, CRS, collar positions, content sample, role and - for a terrain role - the values at
+        the collars inside. v5.1: the collar positions are found BEFORE the content check, which samples there
+        too (a LiDAR DEM is NoData outside its survey footprints, so one central window can miss all data);
+        reads count against `purpose` (DEM or other-raster inspection) and the collar sampling against its own
+        budget."""
         from rasterio.crs import CRS
         from rasterio.warp import transform as warp_xy
 
@@ -341,6 +505,10 @@ class _Builder:
             "user_role": self.roles.get(f.file_id, ""), "status": "", "content": "", "role": "",
             "crs": None, "crs_source": "", "vertical_datum": None, "alignment": "", "collars_in_bounds": 0,
             "collars_valid": 0, "used_for": [], "note": ""}
+        if f.file_id in self.tier:
+            row["tier"] = self.tier[f.file_id]
+        if purpose:
+            row["budget"] = purpose
         info = self.repo.get(f.file_id)
         row["source"] = f"repository {info['repository']}" if info else "project folder"
         if info:
@@ -356,15 +524,18 @@ class _Builder:
             return row
         why = unsupported_format(f)
         if why:
-            row.update(status="DRIVER_UNAVAILABLE",
-                       note=f"{why}: this GDAL build cannot decode it. Export a GeoTIFF/COG (with overviews) "
-                            "next to it in the project folder.")
+            # v5.1: rejected BEFORE any read (no bytes, no inspection slot): the conversion it needs
+            conv = _conversion(f, nrole, why)
+            row.update(status="DRIVER_UNAVAILABLE", conversion=conv,
+                       note=f"{conv['code']}: {why} - this GDAL build cannot decode it; not opened (0 bytes read). "
+                            f"Convert it to a Cloud Optimized GeoTIFF: {conv['command']} ({conv['note']}).")
             return row
         if not f.size:
             row.update(status="UNREADABLE", note="size unknown (not a downloadable file)")
             return row
+        sample_chunk = int(min(float(self.cfg.get("sample_chunk_kb", 128)), float(self.cfg.get("chunk_kb", 1024)))) * 1024
         try:
-            with self.rio.open(f, sides) as ds:
+            with self.budget.purpose(purpose), self.rio.open(f, sides) as ds:
                 row.update(driver=ds.driver, width=ds.width, height=ds.height, bands=ds.count, dtype=ds.dtypes[0],
                            overviews=ds.overviews(1) if ds.count else [], nodata=ds.nodata,
                            units=(ds.units[0] or "") if ds.units else "")
@@ -386,16 +557,40 @@ class _Builder:
                 row["vertical_datum"] = _vertical_name(crs)
                 if claims:
                     row["name_check"] = _check_claims(claims, crs, row.get("res"), row["vertical_datum"])
-                content, stats = _content(ds, float(self.cfg.get("sample_mb", 8)))
+                # where the collars fall in this raster (its own CRS) - before the content check
+                inside: list[tuple] = []
+                align = ""
+                if georef and crs and collar_crs is not None:
+                    try:
+                        same = crs == collar_crs
+                        xs, ys = ([p[1] for p in pts], [p[2] for p in pts]) if same or not pts else \
+                            warp_xy(collar_crs, crs, [p[1] for p in pts], [p[2] for p in pts])
+                        align = "SAME_CRS" if same else "REPROJECTED"
+                        b = ds.bounds
+                        inside = [(p[0], x, y, p[3]) for p, x, y in zip(pts, xs, ys)
+                                  if b.left <= x <= b.right and b.bottom <= y <= b.top]
+                    except Exception:
+                        align = "TRANSFORM_FAILED"
+                striped = ds.block_shapes[0][1] >= ds.width
+                expect = "elevation" if (self.roles.get(f.file_id) or nrole) in ("dem", "dsm") else None
+                chunks = self.rio.reader(f).small_chunks(sample_chunk) if striped else contextlib.nullcontext()
+                with chunks:
+                    content, stats = _content(ds, float(self.cfg.get("sample_mb", 8)),
+                                              [(x, y) for _, x, y, _ in inside], expect,
+                                              int(self.cfg.get("content_collar_windows", 8)))
                 row["content"] = content
                 row["sample"] = stats
+                nodata = stats.get("nodata_undeclared")
                 role, status = _decide_role(content, nrole, basis, self.roles.get(f.file_id))
                 row["role"], row["status"] = role or "", status
+                if status != "OK":
+                    row["note"] = _rejection_note(status, content, stats)
                 if not georef:
-                    row.update(status="NOT_GEOREFERENCED", role="")
+                    row.update(status="NOT_GEOREFERENCED", role="",
+                               note="no georeferencing (identity geotransform, no world file): cannot be placed")
                     return row
                 self.meta[f.file_id] = {"crs": crs, "sides": sides, "sf": f, "res": abs(ds.res[0]),
-                                        "bounds": ds.bounds, "row": row}
+                                        "bounds": ds.bounds, "row": row, "nodata": nodata}
                 if not crs:
                     row["alignment"] = "RASTER_CRS_MISSING"
                     return row
@@ -403,47 +598,33 @@ class _Builder:
                     row["alignment"] = "COLLAR_CRS_UNKNOWN"
                     self._crs_hint(row, crs, ds.bounds, pts)
                     return row
-                try:
-                    same = crs == collar_crs
-                    xs, ys = ([p[1] for p in pts], [p[2] for p in pts]) if same or not pts else \
-                        warp_xy(collar_crs, crs, [p[1] for p in pts], [p[2] for p in pts])
-                except Exception:
-                    row["alignment"] = "TRANSFORM_FAILED"
+                row["alignment"] = align
+                if align == "TRANSFORM_FAILED":
                     return row
-                row["alignment"] = "SAME_CRS" if same else "REPROJECTED"
-                b = ds.bounds
-                inside = [(p[0], x, y, p[3]) for p, x, y in zip(pts, xs, ys)
-                          if b.left <= x <= b.right and b.bottom <= y <= b.top]
                 row["collars_in_bounds"] = len(inside)
+                self.meta[f.file_id]["inside"] = {p[0] for p in inside}
                 if not inside:
                     row["alignment"] = "NO_OVERLAP"
                     return row
                 if role in ("dem", "dsm", "ortho", "hillshade"):
-                    vals = list(ds.sample([(x, y) for _, x, y, _ in inside], indexes=1, masked=True))
-                    sc, off = (ds.scales[0] or 1.0), (ds.offsets[0] or 0.0)
-                    valid = {}
-                    for (hole, _, _, _), v in zip(inside, vals):
-                        if not np.ma.is_masked(v[0]) and np.isfinite(float(v[0])):
-                            valid[hole] = float(v[0]) * sc + off
-                    row["collars_valid"] = len(valid)
-                    self.meta[f.file_id]["valid"] = valid
+                    self._sample_at_collars(ds, f, row, inside, nodata, role, purpose, sample_chunk)
                     if info and info["match"] in ("spatial", "similar"):
                         what = ("its name is similar to this project's name" if info["match"] == "similar"
                                 else "not named for this project")
-                        row["note"] = (f"{what}; its verified footprint contains {len(valid)} "
+                        row["note"] = (f"{what}; its verified footprint contains {row['collars_valid']} "
                                        "collar(s) with valid elevation in the confirmed collar CRS")
         except ReadLimit as exc:
             if exc.code == "CANCELLED":
                 raise
             self.note_limit(exc.code)
-            row.update(status=exc.code, note="stopped by the terrain read limit")
+            row.update(status=exc.code, note=self._limit_note(exc))
         except Exception as exc:
             err = self.rio.error_of(f)
             if isinstance(err, ReadLimit):
                 if err.code == "CANCELLED":
                     raise err
                 self.note_limit(err.code)
-                row.update(status=err.code, note="stopped by the terrain read limit")
+                row.update(status=err.code, note=self._limit_note(err))
             elif err is not None and err.__class__.__name__ == "SourceAccessError":
                 # Google Drive refused or failed the ranged read: the actual code and reason, not "unreadable"
                 # (terrain never stops the drillhole model - even an expired sign-in is reported here)
@@ -453,7 +634,73 @@ class _Builder:
                     **d, "code": err.code, "message": err.message})
             else:
                 row.update(status="UNREADABLE", note=f"cannot be opened ({type(exc).__name__})")
+        finally:
+            if purpose:
+                rem = self.budget.pool_remaining(purpose)
+                row["budget_remaining_mb"] = None if rem is None else round(rem / 1048576, 1)
         return row
+
+    def _sample_at_collars(self, ds, f: SourceFile, row: dict, inside: list[tuple], nodata, role: str,
+                           purpose: str | None, chunk: int) -> None:
+        """The raster value at every collar inside (v5.1: right after the content check, in small ranges, under
+        the collar-sampling budget for a DEM/DSM). A budget that runs out keeps what was sampled and says so -
+        the raster itself stays valid."""
+        valid: dict[str, float] = {}
+        sc, off = (ds.scales[0] or 1.0), (ds.offsets[0] or 0.0)
+        pool = "collar_sampling" if role in ("dem", "dsm") else purpose
+        done = 0
+        try:
+            with self.budget.purpose(pool), self.rio.reader(f).small_chunks(chunk):
+                for hole, x, y, _ in inside:
+                    v = next(ds.sample([(x, y)], indexes=1, masked=True))
+                    err = self.rio.error_of(f)
+                    if isinstance(err, ReadLimit):
+                        raise err
+                    done += 1
+                    val = v[0]
+                    if np.ma.is_masked(val) or not np.isfinite(float(val)):
+                        continue
+                    if _nodata_mask(np.asarray([float(val)]), nodata)[0]:
+                        continue
+                    valid[hole] = float(val) * sc + off
+        except ReadLimit as exc:
+            if exc.code == "CANCELLED":
+                raise
+            self.note_limit(exc.code)
+            self.rio.clear_error(f)
+            row["sampling"] = {"status": exc.code, "budget": pool, "collars_sampled": done,
+                               "collars_inside": len(inside)}
+            row["note"] = (f"collar sampling stopped by the {pool or 'terrain'} read limit ({exc.code}) after "
+                           f"{done} of {len(inside)} collar(s)")
+        except Exception as exc:  # noqa: BLE001 - a GDAL error inside the sample: reported via the reader
+            err = self.rio.error_of(f)
+            if isinstance(err, ReadLimit):
+                if err.code == "CANCELLED":
+                    raise err
+                self.note_limit(err.code)
+                self.rio.clear_error(f)
+                row["sampling"] = {"status": err.code, "budget": pool, "collars_sampled": done,
+                                   "collars_inside": len(inside)}
+                row["note"] = (f"collar sampling stopped by the {pool or 'terrain'} read limit ({err.code}) after "
+                               f"{done} of {len(inside)} collar(s)")
+            else:
+                raise exc
+        else:
+            row["sampling"] = {"status": "OK", "budget": pool, "collars_sampled": done, "collars_inside": len(inside)}
+        row["collars_valid"] = len(valid)
+        self.meta[f.file_id]["valid"] = valid
+
+    _POOL_LABEL = {"dem_inspect": "DEM inspection", "collar_sampling": "collar sampling", "dem_terrain": "DEM terrain",
+                   "ortho_inspect": "orthophoto / other raster inspection", "ortho_texture": "orthophoto texture"}
+
+    def _limit_note(self, exc: ReadLimit) -> str:
+        p = getattr(exc, "purpose", None)
+        if p:
+            cap = (self.budget.pools.get(p) or {})
+            lim = (f"{cap['max_bytes'] // 1048576} MB" if exc.code == "READ_BUDGET_EXCEEDED" and cap.get("max_bytes")
+                   else f"{cap.get('max_seconds'):.0f} s" if cap.get("max_seconds") else "")
+            return f"stopped by the {self._POOL_LABEL.get(p, p)} budget{(' (' + lim + ')') if lim else ''}: {exc.code}"
+        return "stopped by the terrain read limit"
 
     def _resolve_repository(self, collar_crs) -> None:
         """Project-match ambiguity among central-repository DEMs: rasters named for different projects
@@ -575,17 +822,22 @@ class _Builder:
                 if rows is None and need > self.budget.remaining:
                     raise ReadLimit("WINDOW_TOO_LARGE")
             src_t = ds.window_transform(win) @ Affine.scale(win.width / out_w, win.height / out_h)
+            # v5.1: an undeclared NoData value would be averaged into the footprint edges - nearest then
+            nodata = m.get("nodata")
+            resamp = Resampling.nearest if nodata and kind == "z" else Resampling.average
             if rows is not None:
-                a, mask = self._read_rows(ds, f, fid, win, rows, out_w, kind)
+                a, mask = self._read_rows(ds, f, fid, win, rows, out_w, kind, resamp)
             elif kind == "z":
                 a, mask = ds.read(1, window=win, out_shape=(out_h, out_w), masked=True,
-                                  resampling=Resampling.average), None
+                                  resampling=resamp), None
             else:
                 bands = [1, 2, 3] if ds.count >= 3 else [1, 1, 1]
                 a = ds.read(bands, window=win, out_shape=(3, out_h, out_w), resampling=Resampling.average)
                 mask = ds.read_masks(1, window=win, out_shape=(out_h, out_w))
             if kind == "z":
-                src = a.astype("float32").filled(np.nan) * float(ds.scales[0] or 1.0) + float(ds.offsets[0] or 0.0)
+                src = a.astype("float32").filled(np.nan)
+                src[_nodata_mask(src, nodata)] = np.nan  # huge magnitudes / the undeclared NoData value
+                src = src * float(ds.scales[0] or 1.0) + float(ds.offsets[0] or 0.0)
                 dst = np.full(shape, np.nan, dtype="float32")
             else:
                 a = a.astype("float32")
@@ -627,7 +879,7 @@ class _Builder:
             return None
         return rows
 
-    def _read_rows(self, ds, f, fid: str, win, rows: list[int], out_w: int, kind: str):
+    def _read_rows(self, ds, f, fid: str, win, rows: list[int], out_w: int, kind: str, resampling=None):
         """Row-sampled read: each output row is one source row of the window, averaged along the row;
         the strips are fetched in small ranges. Returns (array, validity mask or None)."""
         import rasterio.windows as rw
@@ -638,7 +890,7 @@ class _Builder:
         with self.rio.reader(f).small_chunks(int(self.cfg.get("row_sample_chunk_kb", 64)) * 1024):
             parts = [ds.read(bands, window=rw.Window(win.col_off, r, win.width, 1),
                              out_shape=(1, out_w) if z else (3, 1, out_w), masked=True,
-                             resampling=Resampling.average) for r in rows]
+                             resampling=Resampling.average if resampling is None else resampling) for r in rows]
         a = np.ma.concatenate(parts, axis=0 if z else 1)
         del parts
         self.meta[fid]["row"]["read_mode"] = {
@@ -734,18 +986,33 @@ class _Builder:
             res.message = "No DEM/DTM/DSM or orthophoto raster was found in the project folder."
             return self._done(t0)
         self.phase("terrain_inspect")
+        # v5.1: DEM candidates first (inventory order), each kind with its own inspection count and read budget;
+        # a raster that needs no read (derived by name, unsupported format) never takes an inspection slot
         limit = int(self.cfg.get("max_rasters_inspected", 16))
+        limit_dem = int(self.cfg.get("max_dem_inspected", 8))
+        n_dem = n_other = 0
         for k, f in enumerate(rasters):
             self.progress(f"{k + 1}/{len(rasters)}")
-            if k >= limit:
+            if self.tier.get(f.file_id) == 6 and not self.roles.get(f.file_id):
+                res.rasters.append(self.inspect(f, collar_crs, pts))
+                continue
+            elev = self.elevation_candidate(f)
+            if elev:
+                n_dem += 1
+            else:
+                n_other += 1
+            if (n_dem > limit_dem) if elev else (n_other > limit):
                 nrole, basis = name_role(f)
                 res.rasters.append({"file_id": f.file_id, "name": f.name, "path": f.path,
                                     "size_mb": round((f.size or 0) / 1048576, 1), "name_role": nrole or "",
                                     "name_basis": basis, "status": "NOT_INSPECTED_LIMIT", "role": "",
                                     "content": "", "alignment": "", "used_for": [], "sidecars": [],
-                                    "note": f"only the first {limit} rasters are inspected per run"})
+                                    "tier": self.tier.get(f.file_id),
+                                    "note": (f"only the first {limit_dem} DEM/DSM candidates are inspected per run"
+                                             if elev else f"only the first {limit} other rasters are inspected per "
+                                                          "run (DEM candidates are inspected first)")})
                 continue
-            res.rasters.append(self.inspect(f, collar_crs, pts))
+            res.rasters.append(self.inspect(f, collar_crs, pts, "dem_inspect" if elev else "ortho_inspect"))
 
         self._resolve_repository(collar_crs)
         _prefer_optimised(res.rasters)
@@ -764,6 +1031,9 @@ class _Builder:
         if not usable:
             res.status = "NOT_ALIGNED"
             res.message = "No terrain raster both passed the content check and covers a collar in a known CRS."
+            first = next((c for c in _candidates(res.rasters)), None)
+            if first is not None:  # v5.1: the primary DEM candidate's first failed check, not a generic sentence
+                res.message += f" Primary DEM {first['name']}: {_first_failure(first)}."
             return self._done(t0)
 
         self.phase("terrain_elevations")
@@ -779,6 +1049,13 @@ class _Builder:
         elif not res.patches:
             res.status = "NOT_ALIGNED"
             res.message = "Terrain rasters cover the collars, but no terrain could be read within the limits."
+        elif not [p for p in res.patches if not p.get("overview")]:
+            # v5.1: the coarse surface only - Generate's lightweight terrain (detail on area selection)
+            ov = res.patches[0]
+            res.status = "READY" if self.n_groups == 0 else "PARTIAL"
+            res.message = (f"Overview terrain: DEM {', '.join(ov['dem'])} ({ov['cell']:.0f} m cells, shaded relief "
+                           f"and elevation colours) around all {len(res.groups)} collar group(s)"
+                           + ("; the selected area's detailed terrain could not be read" if self.n_groups else ""))
         else:
             areas = [p for p in res.patches if not p.get("overview")]
             real = [p for p in areas if not p["flat"]]
@@ -794,7 +1071,10 @@ class _Builder:
             if len(areas) < self.n_groups:
                 res.message += f"; {self.n_groups - len(areas)} collar group(s) without terrain"
         later = [g for g in res.groups if not g["selected"]]
-        if later:
+        if later and not self.n_groups and res.patches:
+            res.message += (f"; detailed terrain (and the orthophoto) of {len(later)} collar group(s) is read when "
+                            "its area is selected")
+        elif later:
             res.message += (f"; terrain of {len(later)} other collar group(s) is not loaded yet (Load terrain "
                             "for another area)")
         return self._done(t0)
@@ -867,9 +1147,15 @@ class _Builder:
         # area-based loading: only the selected area's collar group(s) are read now (default: the
         # largest group); the others are listed and loaded on request ("Load terrain")
         sel = set(self.area_holes) if self.area_holes is not None else None
+        # v5.1 lightweight first: with a usable DEM, Generate reads only the coarse (~20 m) surface over all
+        # collars; the detailed area terrain and its orthophoto are read when an area is selected (config
+        # terrain.initial_detail). Without a usable DEM (orthophoto only) the largest group is read as before.
+        dems = [r for r in usable if r["role"] in ("dem", "dsm")]
+        overview_on = bool(self.cfg.get("overview_enabled", True)) and bool(dems)
+        detail_default = bool(self.cfg.get("initial_detail", False)) or not overview_on
         for gi, g in enumerate(groups[:max_p]):
             holes = sorted(pts[i][0] for i in g)
-            chosen = (gi == 0) if sel is None else bool(sel & set(holes))
+            chosen = (gi == 0 and detail_default) if sel is None else bool(sel & set(holes))
             res.groups.append({"id": f"T{gi + 1}", "holes": holes, "selected": chosen,
                                "covered": sum(1 for h in holes if h in covered), "loaded": False})
         self.n_groups = sum(1 for g in res.groups if g["selected"])
@@ -884,6 +1170,10 @@ class _Builder:
             res.hints.append(f"Terrain grid reduced to {plan['grid']} x {plan['grid']} vertices (requested "
                              f"{plan['grid_requested']}) to stay within memory: {memory_text(plan)}.")
         gmax = plan["grid"]
+        ov = None
+        if overview_on and plan["status"] in ("OK", "REDUCED", "NOT_MEASURED"):
+            self.phase("terrain_dem")
+            ov = self._overview(usable, pts, collar_crs, unit, plan)  # the coarse surface first
         # v4.6: target cell size for the selected area (config terrain.target_cell_m), never finer than
         # the finest DEM in the collar CRS (no invented detail) and never more vertices than the plan
         same = [self.meta[r["file_id"]]["res"] for r in usable
@@ -932,13 +1222,15 @@ class _Builder:
             dem_c = covering(["dem", "dsm"])
             best_role = dem_c[0]["role"] if dem_c else None
             self.phase("terrain_dem")
-            z = self.mosaic([r["file_id"] for r in dem_c if r["role"] == best_role], aoi, transform, (ny, nx),
-                            collar_crs, "z", dem_used, notes) if dem_c else None
+            with self.budget.purpose("dem_terrain"):
+                z = self.mosaic([r["file_id"] for r in dem_c if r["role"] == best_role], aoi, transform, (ny, nx),
+                                collar_crs, "z", dem_used, notes) if dem_c else None
             tex_used: list[str] = []
             tex_c = covering(["ortho"]) or covering(["hillshade"])
             self.phase("terrain_ortho")
-            rgb = self.mosaic([r["file_id"] for r in tex_c], aoi, transform, (ny, nx), collar_crs, "rgb",
-                              tex_used, notes) if tex_c else None
+            with self.budget.purpose("ortho_texture"):
+                rgb = self.mosaic([r["file_id"] for r in tex_c], aoi, transform, (ny, nx), collar_crs, "rgb",
+                                  tex_used, notes) if tex_c else None
             if z is None and rgb is None:
                 continue
             for r in usable:
@@ -967,33 +1259,38 @@ class _Builder:
                 patch["a"] = _b64(ok.astype("uint8") * 255)
             res.patches.append(patch)
             res.groups[gi]["loaded"] = True
-        if res.patches and plan["status"] in ("OK", "REDUCED", "NOT_MEASURED"):
-            self._overview(usable, pts, collar_crs, unit, plan)
+        if ov is not None:
+            areas = [p for p in res.patches if not p.get("overview")]
+            finest = min((p["cell"] for p in areas), default=None)
+            if finest is not None and ov["cell"] <= 1.5 * finest and len(areas) >= self.n_groups \
+                    and self.n_groups == len(res.groups):
+                return  # the detailed patches already cover every collar group at this resolution
+            self._mask_under(ov, areas)
+            res.patches.append(ov)
+            for r in usable:
+                if r["name"] in ov["dem"] and "terrain geometry" not in r["used_for"]:
+                    r["used_for"].append("terrain geometry")
 
-    def _overview(self, usable: list[dict], pts, collar_crs, unit: float, plan: dict[str, Any]) -> None:
-        """Project overview terrain (v4.6): the DEM around ALL collars at a coarse cell (config
-        terrain.overview_cell_m, ~20 m) from the raster overviews, drawn around the detailed area
-        patches (cells under a detailed patch are left empty - no overlapping surfaces)."""
+    def _overview(self, usable: list[dict], pts, collar_crs, unit: float, plan: dict[str, Any]) -> dict | None:
+        """Project overview terrain (v4.6; v5.1 read FIRST, the lightweight surface of Generate): the DEM around
+        ALL collars at a coarse cell (config terrain.overview_cell_m, ~20 m) from the raster overviews or
+        row-sampled strips, under the DEM-terrain read budget. Shaded relief and elevation colours are drawn from
+        it; no orthophoto is draped on it. Returns the patch (cells under detailed patches are masked later)."""
         from affine import Affine
 
         cfg, res = self.cfg, self.res
-        if not cfg.get("overview_enabled", True):
-            return
         dems = [r for r in usable if r["role"] in ("dem", "dsm")]
         if not dems or not pts:
-            return
+            return None
         n_max = int(cfg.get("overview_max_cells", 400))
         if plan.get("headroom_mb") is not None and plan["headroom_mb"] * 1048576 < GRID_BYTES_PER_CELL * n_max ** 2 * 2:
             res.hints.append(f"Overview terrain not read: not enough memory headroom ({memory_text(plan)}).")
-            return
+            return None
         xs, ys = [p[1] for p in pts], [p[2] for p in pts]
         span = max(max(xs) - min(xs), max(ys) - min(ys))
         margin = max(float(cfg.get("overview_margin_m", 1000)) * unit, 0.25 * span)
         x0, x1, y0, y1 = min(xs) - margin, max(xs) + margin, min(ys) - margin, max(ys) + margin
         cell = max(float(cfg.get("overview_cell_m", 20.0)) * unit, max(x1 - x0, y1 - y0) / n_max)
-        finest = min(p["cell"] for p in res.patches)
-        if cell <= 1.5 * finest and len(res.patches) >= self.n_groups and self.n_groups == len(res.groups):
-            return  # the detailed patches already cover every collar group at this resolution
         nx, ny = max(2, math.ceil((x1 - x0) / cell)), max(2, math.ceil((y1 - y0) / cell))
         x1, y0 = x0 + nx * cell, y1 - ny * cell
         best = sorted(dems, key=lambda r: (("dem", "dsm").index(r["role"]), -r.get("collars_valid", 0),
@@ -1001,16 +1298,31 @@ class _Builder:
         used: list[str] = []
         notes: list[str] = []
         self.progress("overview")
-        z = self.mosaic([r["file_id"] for r in best if r["role"] == best[0]["role"]], (x0, y0, x1, y1),
-                        Affine(cell, 0, x0, 0, -cell, y1), (ny, nx), collar_crs, "z", used, notes)
+        with self.budget.purpose("dem_terrain"):
+            z = self.mosaic([r["file_id"] for r in best if r["role"] == best[0]["role"]], (x0, y0, x1, y1),
+                            Affine(cell, 0, x0, 0, -cell, y1), (ny, nx), collar_crs, "z", used, notes)
         if z is None:
             res.hints.append("Overview terrain not read" + (f": {'; '.join(notes)}" if notes else "") + ".")
-            return
+            return None
         zmin, zmax = float(np.nanmin(z)), float(np.nanmax(z))
         hs = _hillshade(z, cell / unit if unit != 1 else cell)
+        finite = np.isfinite(z)
+        return {
+            "id": "OV", "overview": True, "label": "Overview", "holes": sorted(p[0] for p in pts),
+            "x0": x0 + cell / 2, "y0": y1 - cell / 2, "cell": cell, "nx": nx, "ny": ny, "flat": False, "flat_z": None,
+            "dem": used, "dem_role": best[0]["role"], "ortho": [], "texture": None,
+            "coverage_dem": round(float(finite.mean()), 3), "coverage_texture": 0.0, "notes": notes,
+            "z_min": round(zmin, 2), "z_max": round(zmax, 2), "_z": z, "_hs": hs}
+
+    @staticmethod
+    def _mask_under(ov: dict, areas: list[dict]) -> None:
+        """Overview cells under a detailed patch are left empty (no overlapping surfaces); grids serialised."""
+        z, cell, nx, ny = ov.pop("_z"), ov["cell"], ov["nx"], ov["ny"]
+        hs = ov.pop("_hs")
+        x0, y1 = ov["x0"] - cell / 2, ov["y0"] + cell / 2
         cols = x0 + (np.arange(nx) + 0.5) * cell
         rows = y1 - (np.arange(ny) + 0.5) * cell
-        for p in res.patches:
+        for p in areas:
             if p.get("flat"):
                 continue
             left, top = p["x0"] - p["cell"] / 2, p["y0"] + p["cell"] / 2
@@ -1019,14 +1331,8 @@ class _Builder:
             ir = (rows > bottom + cell) & (rows < top - cell)
             z[np.ix_(ir, ic)] = np.nan
         finite = np.isfinite(z)
-        res.patches.append({
-            "id": "OV", "overview": True, "label": "Overview", "holes": sorted(p[0] for p in pts),
-            "x0": x0 + cell / 2, "y0": y1 - cell / 2, "cell": cell, "nx": nx, "ny": ny, "flat": False, "flat_z": None,
-            "dem": used, "dem_role": best[0]["role"], "ortho": [], "texture": None,
-            "coverage_dem": round(float(finite.mean()), 3), "coverage_texture": 0.0, "notes": notes,
-            "z_min": round(zmin, 2), "z_max": round(zmax, 2),
-            "z": [round(float(v), 2) if ok else None for v, ok in zip(z.ravel(), finite.ravel())],
-            "rgb": None, "a": None, "hs": _b64(hs)})
+        ov["z"] = [round(float(v), 2) if ok else None for v, ok in zip(z.ravel(), finite.ravel())]
+        ov["rgb"], ov["a"], ov["hs"] = None, None, _b64(hs)
 
     def _memory_stop(self, usable: list[dict], plan: dict[str, Any]) -> None:
         """Not enough memory for any terrain grid: report it on every usable raster (RESOURCE_LIMIT)."""
@@ -1039,12 +1345,62 @@ class _Builder:
 
     def _done(self, t0: float) -> TerrainResult:
         self.phase(None)
-        self.res.selection = selection_reasons(self.res.rasters)
-        self.res.bytes_read = self.budget.used
-        self.res.requests = self.budget.requests
-        self.res.seconds = time.monotonic() - t0
+        res = self.res
+        for r in res.rasters:  # v5.1: Drive bytes per raster (inspection, sampling and terrain reads together)
+            r["bytes_read_mb"] = round(self.budget.by_file.get(r["file_id"], 0) / 1048576, 2)
+        res.selection = selection_reasons(res.rasters)
+        res.bytes_read = self.budget.used
+        res.requests = self.budget.requests
+        res.seconds = time.monotonic() - t0
+        res.budgets = self.budget.report()
+        res.dem_candidates = dem_candidates(res.rasters, int(self.cfg.get("dem_candidates_reported", 8)))
+        self._collar_report()
+        res.statuses = terrain_statuses(res)
         self.rio.close()
-        return self.res
+        return res
+
+    def _collar_report(self) -> None:
+        """v5.1: every collar's elevation decision - coordinates, DEM coverage, original elevation, sampled DEM
+        elevation, vertical-datum check, final source and why no DEM value was used. Measured elevations are
+        never replaced and nothing is filled where the DEM has no valid value."""
+        c, res = self.collars, self.res
+        if c is None or not len(c):
+            return
+        dem_ok = [r for r in res.rasters if r.get("role") in ("dem", "dsm") and r.get("status") == "OK"
+                  and r.get("alignment") in ALIGNED]
+        cands = res.dem_candidates or dem_candidates(res.rasters)
+        no_dem = (f"no validated DEM - {cands[0]['name']}: {cands[0]['reason']}" if cands else
+                  "no DEM/DTM raster was found")
+        crs_ok = bool(res.collar_crs.get("usable"))
+        out = []
+        for h, e, n, z, src in zip(c["Hole_ID"], c["Easting"], c["Northing"], c["Elevation"], c["Elevation_Source"]):
+            has_xy = pd.notna(e) and pd.notna(n)
+            measured = pd.notna(z) and src == "SURVEY_MEASURED"
+            s, f = res.samples.get(h), res.filled.get(h)
+            inside = any(h in self.meta.get(r["file_id"], {}).get("inside", ()) for r in dem_ok)
+            coverage = ("NO_XY" if not has_xy else "VALID" if s else "NODATA" if inside else
+                        "OUTSIDE" if dem_ok else "NOT_CHECKED")
+            if measured:
+                final, fz, why = "SURVEY_MEASURED", float(z), ""
+            elif f:
+                final, fz, why = "DEM_DERIVED", f["z"], ""
+            else:
+                final, fz = "NONE", None
+                why = ("no collar coordinates" if not has_xy else
+                       "collar CRS not confirmed" if not crs_ok else
+                       no_dem if not dem_ok else
+                       "outside every validated DEM" if coverage == "OUTSIDE" else
+                       "the DEM has no valid value (NoData) at this collar" if coverage == "NODATA" else
+                       f"vertical datum not verified ({s['vertical_status']})" if s else "not sampled")
+            out.append({"hole": str(h), "easting": float(e) if has_xy else None,
+                        "northing": float(n) if has_xy else None, "coverage": coverage,
+                        "original_elevation": round(float(z), 2) if pd.notna(z) else None,
+                        "original_source": src if isinstance(src, str) else "",
+                        "sampled_elevation": s["dem_z"] if s else None, "dem_file": s["file"] if s else None,
+                        "vertical_status": s["vertical_status"] if s else None, "dz_m": s.get("dz_m") if s else None,
+                        "final_source": final, "final_elevation": None if fz is None else round(float(fz), 2),
+                        "reason": why})
+        res.collar_elevations = out
 
 
 _OPT_SUFFIX = re.compile(r"[\s_\-.]*(cog|cloud[\s_\-]*optimi[sz]ed|optimi[sz]ed)$", re.I)
@@ -1126,6 +1482,208 @@ def early_crs_candidates(footprints: list[dict[str, Any]], source_text: str | No
     return sorted(by.values(), key=lambda c: -c["collars_inside"])
 
 
+# ----------------------------------------------------------------------------- v5.1 DEM diagnostics
+TIER_LABELS = {-2: "DEM chosen by the user", -1: "role set by the user", 0: "project-matched repository DEM",
+               1: "project DEM/DTM", 2: "DSM", 3: "orthophoto", 4: "other raster", 5: "other repository raster",
+               6: "not opened (derived by name / unsupported format)"}
+# content / role checks a raster can fail after it was opened (it stays listed in its category, REJECTED)
+REJECTED = ("NO_VALID_SAMPLE", "UNRECOGNISED_CONTENT", "DERIVED_PRODUCT", "GRAYSCALE_UNUSED", "RGB_RENDERING_NOT_ORTHO",
+            "MULTISPECTRAL_NOT_RGB", "CONTENT_MISMATCH", "OVERRIDE_REJECTED_CONTENT", "ELEVATION_UNCONFIRMED")
+# keys the page translates at run time (chk_<check>, bud_<purpose>, cst_<status>, tout_<status>)
+DEM_CHECKS = ("listed", "format", "inspected", "access", "read_budget", "opened", "georeferenced", "crs",
+              "collar_coverage", "content", "valid_at_collars", "selection", "vertical_datum", "range_reads",
+              "terrain_read")
+BUDGET_PURPOSES = ("dem_inspect", "collar_sampling", "dem_terrain", "ortho_inspect", "ortho_texture")
+COLLAR_STATUSES = ("NOT_NEEDED", "RECOVERED", "PARTIAL", "NOT_RECOVERED", "NOT_CHECKED")
+STATUS_EXTRA = ("COLLARS_ONLY", "AREA_NOT_SELECTED", "ORTHOPHOTO_CONVERSION_REQUIRED")
+_NOT_CHOSEN = ("NOT_SELECTED_AUTO", "NOT_SELECTED_BY_USER", "AMBIGUOUS_PROJECT_MATCH", "SUPERSEDED_BY_OPTIMISED",
+               "IGNORED_BY_USER")
+_LIMITS = ("READ_BUDGET_EXCEEDED", "TIME_LIMIT", "WINDOW_TOO_LARGE")
+
+
+def _is_dem_candidate(r: dict[str, Any]) -> bool:
+    t = r.get("tier")
+    return ((t is not None and t <= 2 and r.get("user_role") not in ("ortho", "ignore"))
+            or r.get("role") in ("dem", "dsm") or r.get("name_role") in ("dem", "dsm")
+            or r.get("user_role") in ("dem", "dsm"))
+
+
+def _candidates(rasters: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """DEM/DTM/DSM candidates in priority order (the first is the primary DEM)."""
+    c = [r for r in rasters if _is_dem_candidate(r)]
+    return sorted(c, key=lambda r: (r.get("tier") if r.get("tier") is not None else 9))
+
+
+def _dem_checks(r: dict[str, Any], other_used: bool = False) -> list[dict[str, Any]]:
+    """The ordered checks of one DEM candidate, stopping at the first that failed (OK / WARNING / FAILED / N/A)."""
+    st, al, note = r.get("status") or "", r.get("alignment") or "", r.get("note") or ""
+    lay = r.get("layout") or {}
+    out: list[dict[str, Any]] = []
+
+    def add(key: str, status: str, detail: str = "") -> None:
+        out.append({"check": key, "status": status, "detail": detail})
+    add("listed", "OK", str(r.get("source") or ""))
+    if st in ("DRIVER_UNAVAILABLE", "RUNTIME_UNSUPPORTED"):
+        add("format", "FAILED", note or st)
+        return out
+    if st == "DERIVED_PRODUCT" and not r.get("content"):
+        add("format", "FAILED", note or st)
+        return out
+    if st == "NOT_INSPECTED_LIMIT":
+        add("inspected", "FAILED", note or st)
+        return out
+    if st in ("ACCESS_ERROR", "UNREADABLE"):
+        add("access", "FAILED", note or st)
+        return out
+    if st in _LIMITS and not r.get("content"):
+        add("read_budget", "FAILED", note or st)
+        return out
+    add("opened", "OK", f"{r.get('driver') or ''} {r.get('width')} x {r.get('height')}, {r.get('bands')} band(s) "
+                        f"{r.get('dtype') or ''}".strip())
+    if st == "NOT_GEOREFERENCED":
+        add("georeferenced", "FAILED", note or st)
+        return out
+    add("georeferenced", "OK", f"{r.get('res')} m cells")
+    if al == "RASTER_CRS_MISSING":
+        add("crs", "FAILED", "the raster states no CRS (no .prj sidecar either)")
+        return out
+    if al == "COLLAR_CRS_UNKNOWN":
+        add("crs", "FAILED", "the collar CRS is not confirmed")
+        return out
+    if al == "TRANSFORM_FAILED":
+        add("crs", "FAILED", f"{r.get('crs')} cannot be transformed from the collar CRS")
+        return out
+    add("crs", "OK", f"{r.get('crs')} ({al.lower().replace('_', ' ')})")
+    if al == "NO_OVERLAP":
+        add("collar_coverage", "FAILED", "no collar lies inside the raster bounds in the confirmed CRS")
+        return out
+    add("collar_coverage", "OK", f"{r.get('collars_in_bounds', 0)} collar(s) inside")
+    smp = r.get("sample") or {}
+    if st in REJECTED:
+        add("content", "FAILED", note or st)
+        return out
+    add("content", "OK", f"{r.get('content')} (p2 {smp.get('p2')}, p98 {smp.get('p98')}, "
+                         f"{smp.get('windows_with_data', '?')}/{smp.get('windows', '?')} windows with data)")
+    if st in _LIMITS:
+        add("read_budget", "FAILED", note or st)
+        return out
+    samp = r.get("sampling") or {}
+    spatial = r.get("repository_match") in ("spatial", "similar")
+    add("valid_at_collars", "OK" if r.get("collars_valid") else "FAILED" if spatial else "WARNING",
+        f"{r.get('collars_valid', 0)} of {r.get('collars_in_bounds', 0)} collar(s) with a valid value"
+        + (f"; sampling {samp.get('status')} after {samp.get('collars_sampled')}" if samp.get("status") not in
+           (None, "OK") else ""))
+    if spatial and not r.get("collars_valid"):
+        return out
+    if st in _NOT_CHOSEN:
+        add("selection", "FAILED", note or st)
+        return out
+    vs = r.get("vertical_status")
+    if vs:
+        add("vertical_datum", "OK" if vs in USABLE_VERTICAL else "WARNING", vs)
+    if lay:
+        add("range_reads", "OK" if lay.get("range_reads") == "efficient" else "WARNING",
+            f"{lay.get('kind')}" + (" - a Cloud Optimized GeoTIFF would read faster" if lay.get("cog_required") else "")
+            + (f"; {r['read_mode']['mode']}" if isinstance(r.get("read_mode"), dict) else ""))
+    used = r.get("used_for") or []
+    if "terrain geometry" in used:
+        add("terrain_read", "OK", ", ".join(used))
+    elif any(c in note for c in ("MEMORY_LIMIT", "WINDOW_TOO_LARGE", "READ_BUDGET", "TIME_LIMIT")):
+        add("terrain_read", "FAILED", note)
+    elif other_used:
+        add("terrain_read", "N/A", "another DEM was read for the terrain")
+    elif used:
+        add("terrain_read", "N/A", ", ".join(used))
+    else:
+        add("terrain_read", "FAILED", note or "no terrain grid was read from it in this run")
+    return out
+
+
+def _first_failure(r: dict[str, Any], other_used: bool = False) -> str:
+    c = next((x for x in _dem_checks(r, other_used) if x["status"] == "FAILED"), None)
+    return f"{c['check']} - {c['detail']}" if c else "no check failed"
+
+
+def dem_candidates(rasters: list[dict[str, Any]], limit: int = 8) -> list[dict[str, Any]]:
+    """v5.1 diagnostics of every high-priority DEM candidate (metadata, reads, coverage, content, decision)."""
+    cands = _candidates(rasters)
+    used_any = any("terrain geometry" in (r.get("used_for") or []) for r in cands)
+    out = []
+    for k, r in enumerate(cands[:limit]):
+        lay = r.get("layout") or {}
+        used = r.get("used_for") or []
+        other = used_any and "terrain geometry" not in used
+        checks = _dem_checks(r, other)
+        first = next((c for c in checks if c["status"] == "FAILED"), None)
+        claims = r.get("name_claims") or {}
+        out.append({
+            "rank": k + 1, "file_id": r.get("file_id"), "name": r.get("name"), "path": r.get("path"),
+            "source": r.get("source"), "repository_match": r.get("repository_match"), "tier": r.get("tier"),
+            "tier_label": TIER_LABELS.get(r.get("tier"), ""), "size_mb": r.get("size_mb"), "driver": r.get("driver"),
+            "width": r.get("width"), "height": r.get("height"), "bands": r.get("bands"), "dtype": r.get("dtype"),
+            "layout": lay.get("kind"), "block": lay.get("block"), "overviews": r.get("overviews"),
+            "compression": lay.get("compression"), "range_reads": lay.get("range_reads"),
+            "cog_required": bool(lay.get("cog_required")), "cog_hint": lay.get("cog_hint"),
+            "crs": r.get("crs"), "crs_source": r.get("crs_source"), "bounds": r.get("bounds"), "res": r.get("res"),
+            "vertical": {"metadata": r.get("vertical_datum"), "name": claims.get("vertical"),
+                         "check": (r.get("name_check") or {}).get("vertical"), "status": r.get("vertical_status")},
+            "read_status": r.get("status"), "sampling": r.get("sampling"), "read_mode": r.get("read_mode"),
+            "bytes_read_mb": r.get("bytes_read_mb"), "budget": r.get("budget"),
+            "budget_remaining_mb": r.get("budget_remaining_mb"),
+            "collars_in_bounds": r.get("collars_in_bounds", 0), "collars_valid": r.get("collars_valid", 0),
+            "content": r.get("content"), "sample": r.get("sample") or {}, "status": r.get("status"),
+            "outcome": raster_outcome(r), "used_for": used,
+            "decision": "SELECTED" if used else "REJECTED" if first else "NOT_USED",
+            "first_failed": first["check"] if first else None,
+            "reason": (first["detail"] if first else ("used for " + ", ".join(used) if used else
+                                                       "valid, not needed in this run")),
+            "checks": checks})
+    return out
+
+
+def terrain_statuses(res: TerrainResult, collars: pd.DataFrame | None = None) -> dict[str, dict[str, Any]]:
+    """v5.1: separate statuses - DEM, orthophoto, collar elevation recovery and the terrain itself."""
+    rows = res.rasters
+    cands = res.dem_candidates or dem_candidates(rows)
+    prim = cands[0] if cands else None
+    dem_rows = [r for r in rows if raster_role(r) in ("dem", "dsm")]
+    dem = {"status": category_outcome(dem_rows, searched=True, search_complete=True), "file": prim and prim["name"],
+           "first_failed": prim and prim["first_failed"], "reason": prim["reason"] if prim else "no DEM/DTM/DSM raster "
+           "was found in the project folder or the configured DEM repositories"}
+    if any("terrain geometry" in (r.get("used_for") or []) for r in dem_rows):
+        dem["status"] = "LOADED"
+    elif any("collar elevation" in (r.get("used_for") or []) for r in dem_rows):
+        dem["status"] = "COLLARS_ONLY"
+    orows = [r for r in rows if raster_role(r) == "ortho" or (r.get("conversion") or {}).get("code") ==
+             "ORTHOPHOTO_CONVERSION_REQUIRED"]
+    tex = [r for r in orows if "terrain texture" in (r.get("used_for") or [])]
+    conv = [r for r in orows if (r.get("conversion") or {}).get("code") == "ORTHOPHOTO_CONVERSION_REQUIRED"]
+    ok_ortho = [r for r in orows if r.get("role") == "ortho" and r.get("status") == "OK"]
+    if tex:
+        ortho = {"status": "LOADED", "file": tex[0]["name"], "reason": ""}
+    elif ok_ortho and any(p.get("overview") for p in res.patches) and not any(not p.get("overview")
+                                                                             for p in res.patches):
+        ortho = {"status": "AREA_NOT_SELECTED", "file": ok_ortho[0]["name"],
+                 "reason": "the orthophoto is draped on the detailed terrain of a selected area"}
+    elif conv:
+        ortho = {"status": "ORTHOPHOTO_CONVERSION_REQUIRED", "file": conv[0]["name"],
+                 "reason": conv[0]["conversion"]["format"] + " - convert to a Cloud Optimized GeoTIFF: "
+                           + conv[0]["conversion"]["command"]}
+    else:
+        out = category_outcome(orows, searched=True, search_complete=True)
+        ortho = {"status": out, "file": orows[0]["name"] if orows else None,
+                 "reason": (orows[0].get("note") or "") if orows else "no RGB orthophoto raster was found"}
+    ce = res.collar_elevations
+    missing = [c for c in ce if c.get("original_source") != "SURVEY_MEASURED"]
+    rec = [c for c in missing if c.get("final_source") == "DEM_DERIVED"]
+    why = sorted({c.get("reason") or "" for c in missing if c.get("final_source") != "DEM_DERIVED"} - {""})
+    col = {"status": "NOT_NEEDED" if not missing else "RECOVERED" if len(rec) == len(missing) else
+           "PARTIAL" if rec else "NOT_RECOVERED", "missing": len(missing), "recovered": len(rec),
+           "reason": "; ".join(why[:3])}
+    return {"dem": dem, "ortho": ortho, "collar_elevation": col,
+            "terrain": {"status": res.status, "reason": res.message}}
+
+
 def selection_reasons(rasters: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """v5.0: why each raster used by the 3D scene was chosen - from its verified metadata, never from its
     name alone (codes + numbers; the page translates them)."""
@@ -1173,8 +1731,9 @@ def dem_diagnosis(res: TerrainResult, configured: int, searched: bool) -> dict[s
     used = [r for r in elev if "terrain geometry" in (r.get("used_for") or [])]
     checks: list[dict[str, Any]] = []
 
-    def add(key: str, ok: bool | None, detail: str) -> None:
-        checks.append({"check": key, "status": "OK" if ok else "N/A" if ok is None else "FAILED", "detail": detail})
+    def add(key: str, ok: bool | str | None, detail: str) -> None:
+        checks.append({"check": key, "status": ok if isinstance(ok, str) else "OK" if ok else "N/A" if ok is None
+                       else "FAILED", "detail": detail})
     add("repository_configured", configured > 0,
         f"{configured} repository link(s) set" if configured else "NGM_DEM_REPOSITORY_URLS is not set on the server "
         "(Render → Environment); only the project folder was searched")
@@ -1206,9 +1765,16 @@ def dem_diagnosis(res: TerrainResult, configured: int, searched: bool) -> dict[s
             add("coverage", any(r.get("collars_in_bounds") for r in pool),
                 "; ".join(f"{r['name']}: {r.get('collars_in_bounds', 0)} collar(s) inside, "
                           f"{r.get('collars_valid', 0)} with valid elevation" for r in pool[:6]))
+        # v5.1: the content check (sampled values) - a DEM rejected here was reported as "not found" before
+        opened_ok = [r for r in pool if r.get("content")]
+        if opened_ok:
+            bad = [r for r in opened_ok if r.get("status") in REJECTED]
+            add("content", len(bad) < len(opened_ok),
+                "; ".join(f"{r['name']}: {r.get('note') or r.get('status')}" for r in bad[:3]) if bad else
+                "; ".join(f"{r['name']}: {r.get('content')}" for r in opened_ok[:3]))
         lay = [(r["name"], r.get("layout") or {}) for r in pool if r.get("layout")]
-        if lay:
-            add("range_reads", not any(lo.get("cog_required") for _, lo in lay),
+        if lay:  # v5.1: a slow layout is a warning (row-sampled reads still work), never the blocking reason
+            add("range_reads", "WARNING" if any(lo.get("cog_required") for _, lo in lay) else True,
                 "; ".join(f"{n}: {lo.get('kind')}" + (" - COG conversion required (see the raster row)"
                                                       if lo.get("cog_required") else "") for n, lo in lay[:6]))
     elif not configured or searched:
@@ -1303,7 +1869,7 @@ def memory_text(plan: dict[str, Any]) -> str:
 # v4.5: one outcome per terrain raster and per terrain category (DEM / orthophoto), so the report never
 # says "not found" when raster support was unavailable or the search did not finish
 OUTCOMES = ("NOT_SEARCHED", "SEARCH_INCOMPLETE", "NOT_FOUND", "FOUND", "UNSUPPORTED", "INCOMPATIBLE_CRS",
-            "OUTSIDE_COVERAGE", "RESOURCE_LIMIT", "UNREADABLE", "LOADED", "AMBIGUOUS")
+            "OUTSIDE_COVERAGE", "RESOURCE_LIMIT", "UNREADABLE", "LOADED", "AMBIGUOUS", "REJECTED")
 _NOT_INSPECTED = ("RUNTIME_UNSUPPORTED", "NOT_INSPECTED_LIMIT", "DRIVER_UNAVAILABLE", "TIME_LIMIT",
                   "READ_BUDGET_EXCEEDED", "WINDOW_TOO_LARGE", "UNREADABLE", "ACCESS_ERROR")
 
@@ -1312,7 +1878,12 @@ def raster_role(row: dict[str, Any]) -> str:
     """Role by content when the raster was inspected, by its name when it could not be opened."""
     if row.get("role"):
         return row["role"]
-    return (row.get("user_role") or row.get("name_role") or "") if row.get("status") in _NOT_INSPECTED else ""
+    named = row.get("user_role") or row.get("name_role") or ""
+    if row.get("status") in _NOT_INSPECTED:
+        return named
+    # v5.1: a raster named (or set) as DEM / DSM / orthophoto that failed a check stays in its category as
+    # REJECTED with the reason - never "not found"
+    return named if named in ("dem", "dsm", "ortho") and row.get("status") in REJECTED + ("NOT_GEOREFERENCED",) else ""
 
 
 def raster_outcome(row: dict[str, Any]) -> str:
@@ -1334,11 +1905,13 @@ def raster_outcome(row: dict[str, Any]) -> str:
         return "INCOMPATIBLE_CRS"
     if al == "NO_OVERLAP":
         return "OUTSIDE_COVERAGE"
+    if st in REJECTED:
+        return "REJECTED"
     return "FOUND"
 
 
-_OUTCOME_ORDER = ("LOADED", "AMBIGUOUS", "FOUND", "RESOURCE_LIMIT", "INCOMPATIBLE_CRS", "OUTSIDE_COVERAGE", "UNSUPPORTED",
-                  "UNREADABLE")
+_OUTCOME_ORDER = ("LOADED", "AMBIGUOUS", "FOUND", "RESOURCE_LIMIT", "INCOMPATIBLE_CRS", "REJECTED", "OUTSIDE_COVERAGE",
+                  "UNSUPPORTED", "UNREADABLE")
 
 
 def category_outcome(rows: list[dict[str, Any]], *, searched: bool, search_complete: bool) -> str:

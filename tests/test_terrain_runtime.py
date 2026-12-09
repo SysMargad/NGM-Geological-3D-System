@@ -161,7 +161,8 @@ def test_terrain_memory_limit_is_reported_not_an_oom(monkeypatch, rss, expect):
     monkeypatch.setenv("NGM_TERRAIN_MEMORY_LIMIT_MB", "470")
     monkeypatch.setattr(tb, "memory_mb", lambda: (rss, rss))
     con, files = _con({"dem.tif": geotiff(surface())})
-    r = tb.build_terrain(con, files, _collars(), {"status": "STATED_IN_SOURCE", "epsg": 32648})
+    r = tb.build_terrain(con, files, _collars(), {"status": "STATED_IN_SOURCE", "epsg": 32648},
+                         area_holes=set(_collars()["Hole_ID"]))  # v5.1: area detail on selection
     assert r.status == expect and r.memory["rss_mb"] == rss and r.memory["limit_mb"] == 470.0
     if expect == "RESOURCE_LIMIT":
         assert not r.patches and "470 MB" in r.message and "440.0 MB" in r.message

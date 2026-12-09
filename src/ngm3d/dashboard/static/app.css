@@ -279,6 +279,17 @@ table.gm-elev td, table.gm-elev th { font-size: 11px; padding: 2px 6px; }
 .runsteps .rs.done .rs-n { background: var(--good); }
 .runsteps .rs.warn { color: var(--ink); border-color: var(--warning); }
 .runsteps .rs.warn .rs-n { background: var(--warning); color: var(--accent-ink); }
+/* v5.1: a step that failed (with its reason as the tooltip) and a step skipped on purpose */
+.runsteps .rs.fail { color: var(--ink); border-color: var(--critical); }
+.runsteps .rs.fail .rs-n { background: var(--critical); color: #fff; }
+.runsteps .rs.skip { color: var(--ink-2); border: 1px dashed var(--hair); }
+.runsteps .rs.skip .rs-n { background: transparent; border: 1px dashed var(--ink-2); }
+.pdem { margin: 6px 0; padding: 6px 8px; border-left: 3px solid var(--hair); background: var(--navy-2); }
+.pdem.ok { border-left-color: var(--good); }
+.pdem.bad { border-left-color: var(--critical); }
+.pdem .checks { margin: 4px 0 0 18px; padding: 0; }
+.pdem .checks li.bad { color: var(--critical); }
+.pdem .checks li.warn { color: var(--warning); }
 .adv-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
 .adv-terrain:not(:empty) { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--hair); }
 #advOpts .opts-pop { width: 380px; }

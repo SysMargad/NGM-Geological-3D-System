@@ -96,7 +96,7 @@ STAGE_GROUPS = (("A", "drillhole_discovery", ("validate_url", "verify_access", "
                 ("F", "orthophoto", ("terrain_ortho",)),
                 ("G", "collar_elevations", ("terrain_elevations", "terrain_model")))
 STAGE_STATUSES = ("DONE", "PARTIAL_TIME_BUDGET", "SKIPPED_TIME_BUDGET", "NOT_NEEDED", "FAILED", "CANCELLED",
-                  "NOT_STARTED", "UNSUPPORTED_RUNTIME", "RESOURCE_LIMIT")
+                  "NOT_STARTED", "UNSUPPORTED_RUNTIME", "RESOURCE_LIMIT", "BLOCKED", "SKIPPED")
 ProgressFn = Callable[[str, "str | None"], None]
 STATUSES = ("MODEL_READY", "NEEDS_MAPPING", "NO_MODEL", "FAILED")
 
@@ -1277,6 +1277,9 @@ def _terrain_stopped(result: ModelResult, status: str, message: str, diag: dict 
     result.summary["terrain_status"] = status
     if result.summary.get("run_status") == "SUCCESS":
         result.summary["run_status"] = "PARTIAL_SUCCESS"
+    if isinstance(result.summary.get("statuses"), dict):  # v5.1
+        result.summary["statuses"]["terrain"] = {"status": status, "reason": message}
+        result.summary["statuses"]["unified"] = {"status": TERRAIN_UNAVAILABLE, "reason": message}
     disc = result.discovery
     for stp in disc.get("steps", []):
         if stp.get("key") in ("terrain", "dem", "ortho") and stp.get("state") == "pending":
@@ -1690,9 +1693,8 @@ def _stage_report(step: _Progress, st: "_RunState", result: ModelResult, failed_
             status = "UNSUPPORTED_RUNTIME"  # D (the search) did its work; E-G could not read rasters
         elif key in "EF" and result.ok and getattr(st, "terrain_status", None) == "RESOURCE_LIMIT":
             status = "RESOURCE_LIMIT"  # no memory headroom for a terrain grid (exact numbers in the report)
-        elif not ran:
-            status = ("SKIPPED_TIME_BUDGET" if key in (getattr(st, "skipped_stages", None) or []) else
-                      "NOT_NEEDED" if key in "DEFG" and result.ok else "NOT_STARTED")
+        elif not ran and not (key in "DEFG" and result.ok):
+            status = ("SKIPPED_TIME_BUDGET" if key in (getattr(st, "skipped_stages", None) or []) else "NOT_STARTED")
         elif failed_stage in steps and not result.ok:
             status = "CANCELLED" if result.error_code == "CANCELLED" else "FAILED"
         elif key in incomplete:
@@ -1700,10 +1702,53 @@ def _stage_report(step: _Progress, st: "_RunState", result: ModelResult, failed_
         elif key in "DEFG" and getattr(st, "terrain_status", None) in ("FAILED", "CANCELLED"):
             status = st.terrain_status
         else:
-            status = "DONE"
+            # v5.1: a terrain stage is DONE, SKIPPED (with why), BLOCKED by an earlier failed check (with the
+            # check) or FAILED after it ran - never a bare NOT_NEEDED
+            why = _terrain_stage(key, bool(ran), result) if key in "DEFG" and result.ok else None
+            status = why[0] if why else "DONE" if ran else "NOT_NEEDED"
+            if why and why[1]:
+                rec["reason"] = why[1]
         rec["status"] = status
         out.append(rec)
     return out
+
+
+def _terrain_stage(key: str, ran: bool, result: ModelResult) -> tuple[str, str] | None:
+    """v5.1: (status, reason) of terrain stage D-G from the terrain's own statuses, or None = DONE."""
+    tr = result.terrain_report or {}
+    ts = tr.get("status") or ""
+    if ts in ("", "PENDING", "NOT_STARTED"):
+        return None if ran else ("NOT_STARTED", "")
+    if ts == "DISABLED":
+        return None if ran else ("SKIPPED", "raster terrain is switched off on this server")
+    sts = tr.get("statuses") or {}
+    if key == "D":
+        return None if ran else ("SKIPPED", tr.get("message") or "")
+    if key == "E":
+        d = sts.get("dem") or {}
+        if d.get("status") == "LOADED":
+            return None
+        if d.get("status") in ("NOT_FOUND", None):
+            return ("SKIPPED", d.get("reason") or tr.get("message") or "no DEM/DTM/DSM raster was found")
+        # FAILED only when a valid DEM could not be read for the terrain; otherwise an earlier check blocked it
+        failed = ran and d.get("first_failed") == "terrain_read"
+        return ("FAILED" if failed else "BLOCKED", f"{d.get('status')}: {d.get('reason') or tr.get('message') or ''}")
+    if key == "F":
+        o = sts.get("ortho") or {}
+        if o.get("status") == "LOADED":
+            return None
+        if o.get("status") in ("AREA_NOT_SELECTED", "NOT_FOUND", None):
+            return ("SKIPPED", (o.get("reason") or "no RGB orthophoto was found") if o else tr.get("message") or "")
+        return ("FAILED" if ran else "BLOCKED", f"{o.get('status')}: {o.get('reason') or ''}")
+    c = sts.get("collar_elevation") or {}
+    if c.get("status") in ("RECOVERED", "NOT_NEEDED", None):
+        return None if ran or c.get("status") is None else ("SKIPPED", "every collar has a measured elevation")
+    if c.get("status") == "PARTIAL":
+        return ("DONE", f"{c.get('recovered')} of {c.get('missing')} missing collar elevation(s) recovered; "
+                        f"{c.get('reason') or ''}")
+    dem_ok = (sts.get("dem") or {}).get("status") in ("LOADED", "COLLARS_ONLY", "FOUND")
+    return ("FAILED" if ran and dem_ok else "BLOCKED", f"0 of {c.get('missing')} missing collar elevation(s) "
+                                                       f"recovered: {c.get('reason') or ''}")
 
 
 def _log_stages(kind: str, diag_id: str | None, perf: list[dict]) -> None:
@@ -1911,9 +1956,55 @@ def _run_outcome(status: str, placeable: int, summary: dict[str, Any], access: l
                          if terrain.status == "NOT_STARTED" else
                          f"terrain stage(s) {', '.join(incomplete)} stopped at their time budget (Retry terrain)")
         message = "Partial success: " + "; ".join(parts) + " - see Discovery & Processing. " + message
+    # v5.1: terrain that was looked for but could not be shown makes the run a partial success - stated as such
+    unavailable = _terrain_unavailable(terrain) if status == "MODEL_READY" else None
+    if unavailable:
+        if run_status == "SUCCESS":
+            run_status = "PARTIAL_SUCCESS"
+        message = f"{TERRAIN_UNAVAILABLE}: {unavailable}. " + message
     if terrain.status == "PENDING" and status == "MODEL_READY":
         message += " Terrain (DEM / orthophoto) is being added."
+    summary["statuses"] = _statuses(status, summary, terrain, unavailable)
     return run_status, message
+
+
+TERRAIN_UNAVAILABLE = "PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_UNAVAILABLE"
+_TERRAIN_SHOWN = ("READY", "PARTIAL", "FLAT_ONLY")
+
+
+def _terrain_unavailable(terrain: TerrainResult) -> str | None:
+    """Why the terrain that was looked for is not shown (None: shown, not attempted yet, switched off, or the
+    project has no terrain raster anywhere and no DEM repository is configured)."""
+    d = (terrain.statuses or {}).get("dem") or {}
+    if terrain.status == "FLAT_ONLY" and d.get("file") and d.get("status") not in ("LOADED", None):
+        # an orthophoto drawn flat is a preview: the DEM that was found could not give it elevations
+        return f"flat orthophoto preview only - DEM {d['status']} - {d['file']}: {d.get('reason') or ''}".strip()
+    if terrain.status in _TERRAIN_SHOWN + ("DISABLED", "PENDING", "NOT_STARTED"):
+        return None
+    repos = (terrain.repository or {}).get("repositories") or []
+    if not terrain.rasters and not repos:
+        return None
+    if d.get("file") and d.get("status") not in ("LOADED", None):
+        return f"DEM {d['status']} - {d['file']}: {d.get('reason') or ''}".strip()
+    return terrain.message or terrain.status
+
+
+def _statuses(status: str, summary: dict[str, Any], terrain: TerrainResult, unavailable: str | None) -> dict:
+    """v5.1 separate statuses: drillholes / pXRF, DEM, orthophoto, collar elevation recovery, unified 3D."""
+    ts = terrain.statuses or {}
+    ready = status == "MODEL_READY"
+    unified = (TERRAIN_UNAVAILABLE if ready and unavailable else
+               "MODEL_READY_WITH_TERRAIN" if ready and terrain.status in _TERRAIN_SHOWN else
+               "DRILLHOLES_READY, TERRAIN_PENDING" if ready and terrain.status in ("PENDING", "NOT_STARTED") else
+               "DRILLHOLES_READY" if ready else status)
+    return {"drillholes": {"status": "DRILLHOLES_READY" if ready else status,
+                           "holes_absolute_3d": summary.get("holes_absolute_3d"),
+                           "holes_relative_only": summary.get("holes_relative_only"),
+                           "readings_valid": summary.get("readings_valid")},
+            "dem": ts.get("dem") or {"status": terrain.status}, "ortho": ts.get("ortho") or {"status": terrain.status},
+            "collar_elevation": ts.get("collar_elevation") or {"status": "NOT_CHECKED"},
+            "terrain": {"status": terrain.status, "reason": terrain.message},
+            "unified": {"status": unified, "reason": unavailable or ""}}
 
 
 # the discovery steps that describe the terrain (and the access check, which includes raster reads)

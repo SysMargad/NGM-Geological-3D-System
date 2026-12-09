@@ -19,7 +19,8 @@ from ngm3d.engine import ProcessRequest, area_reuse, process, terrain_update  # 
 @pytest.fixture()
 def run(monkeypatch):
     """The 6-hole workload (three areas 2.5 km apart, one hole without a collar RL), stated CRS, collar
-    groups split at 1 km so the areas are separate terrain groups; the first run loads one group."""
+    groups split at 1 km so the areas are separate terrain groups. v5.1: the first run reads the coarse DEM
+    overview around all groups and no area in detail (detail is read when an area is selected)."""
     from ngm3d import config
     from tests.fixtures import workload as wl
 
@@ -36,7 +37,7 @@ def run(monkeypatch):
 def _unloaded_area(res) -> str:
     groups = res.terrain_report["groups"]
     loaded = {a for g in groups if g["loaded"] for a in g["areas"]}
-    assert len(groups) >= 3 and _loaded(res) >= 1, groups
+    assert len(groups) >= 3, groups
     return next(a for g in groups if not g["loaded"] for a in g["areas"] if a not in loaded)
 
 

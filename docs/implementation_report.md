@@ -1,5 +1,166 @@
 # Implementation report
 
+## v5.1 — Targeted DEM discovery and terrain loading fix (2026-12-09, engine 5.1.0)
+
+**Request.** A signed-in production run on v5.0 (commit 5e0ae69) found no DEM. The terrain message was "No
+terrain raster both passed the content check and covers a collar in a known CRS", stages E/F showed
+`NOT_NEEDED`, the run was `SUCCESS` and no collar elevation came from a DEM. This happened although the collar
+CRS was confirmed (EPSG:32649) and the central repository holds the project's 0.5 m LiDAR DEM (1.288 GB,
+striped). The ECW orthophoto was reported as a resource-budget stop. v5.1 finds where the DEM was lost and
+fixes the path without redesigning the dashboard or the engine.
+
+**Root cause (from the code, reproduced with a synthetic production-shaped project).**
+1. *The content check looked only at the centre of the raster.* `_content` read one central window (a few
+   central row bands for a striped file).
+   - A survey DEM has values only over the flown footprints. Its bounding box is larger, and its centre can
+     lie between the footprints, so that window was all NoData.
+   - With NoData declared, the sample was empty. With an undeclared fill value such as -9999, the values were
+     out of the elevation range. Either way the content was "unrecognised" and the row got no role.
+2. *A rejected DEM disappeared from its category.* `raster_role` returned "" for that row, so the DEM step
+   counted 0 files and showed `NOT_FOUND` although the DEM had been listed, opened and read. That is the
+   reported "DEM: 0, not found".
+3. *Nothing usable gave a generic message and a false success.*
+   - With no usable raster the terrain became `NOT_ALIGNED` with the generic message.
+   - Stages E/F only knew "ran / did not run", so they showed `NOT_NEEDED`.
+   - The run status ignored the terrain, so the run was `SUCCESS` with 0 DEM-derived elevations (12 collars
+     without RL stayed without one).
+4. *The ECW was cut off and its stop looked like a resource stop.* It was ranked after every other raster,
+   so the 16-raster inspection limit (`NOT_INSPECTED_LIMIT`) cut it off. That limit was reported in the same
+   wording as a read-budget stop. All rasters also shared one byte budget, so low-priority rasters could use
+   up the reads before the DEM. The ECW cannot be decoded by this GDAL build in any case.
+
+The synthetic reproduction (`tests/test_v51_dem.py::test_the_old_single_central_window_finds_no_data_in_this_dem`)
+shows mechanisms 1 to 3 with the old single-window check. **Not yet confirmed:** which sub-case applies to the real file (declared or undeclared
+NoData, footprint shape, vertical datum). The new diagnostics show it on the next signed-in run: *Primary DEM*
+panel, first failed check.
+
+**Changes.**
+- *DEM-first priority (§4).* Every raster gets a tier:
+
+  | Tier | Rasters |
+  |---|---|
+  | 0 | Project-matched repository DEM |
+  | 1 | Other project DEM/DTM |
+  | 2 | DSM |
+  | 3 | RGB orthophoto |
+  | 4 / 5 | Other rasters / other repository rasters |
+  | 6 | Not opened: derived products by name (FeOx, indices, geology, classification) and unsupported formats |
+
+  - The inventory is sorted by tier. DEM candidates have their own slots (`terrain.max_dem_inspected` 8),
+    separate from `max_rasters_inspected` (16), so 65 unrelated rasters cannot push the DEM out.
+  - A name match gives priority, never validity: the CRS, collar coverage, content and vertical checks still
+    decide. No project, folder or file ID is in the code.
+- *Content check at the collars (§3, §6).*
+  - `_sample_windows` reads small windows at the collar cells first, then the centre and four quadrants.
+    The number of windows fits the sample budget, and striped files are read in row bands of at most 1024
+    columns.
+  - Undeclared NoData (huge magnitudes, common fill values, an isolated repeated value) is detected and
+    masked.
+  - An empty sample is `NO_VALID_SAMPLE`, never "unrecognised".
+  - Elevation-range values are not called thematic when the raster is expected to be a DEM.
+- *Separate bounded read budgets (§5).* `ReadBudget` pools, within the overall `max_read_mb` 350:
+
+  | Pool | Budget |
+  |---|---|
+  | `dem_inspect` | 48 MB / 90 s |
+  | `collar_sampling` | 40 MB / 60 s |
+  | `dem_terrain` | 160 MB |
+  | `ortho_inspect` | 24 MB / 45 s |
+  | `ortho_texture` | 78 MB |
+
+  - A stop names its pool, e.g. "stopped by the DEM inspection budget (48 MB): READ_BUDGET_EXCEEDED".
+  - Unsupported formats (`terrain.unsupported_formats`: ECW, MrSID) are rejected before they are opened: 0 bytes
+    read, `ORTHOPHOTO_CONVERSION_REQUIRED` / `DEM_CONVERSION_REQUIRED` with a `gdal_translate -of COG`
+    command. The conversion would run in an authorised cloud environment and is added to Drive only with
+    the user's approval.
+  - The 512 MB plan and the 350/380/420 MB memory thresholds are unchanged.
+- *Collar sampling first (§6).* DEM/DSM values at the collars are read right after inspection, under their
+  own budget, before any terrain grid.
+  - The terrain report has `collar_elevations`, one row per hole: coordinates, coverage (`VALID` / `NODATA` /
+    `OUTSIDE` / `NO_XY` / `NOT_CHECKED`), measured and sampled elevation, vertical compatibility, final source
+    (`SURVEY_MEASURED` / `DEM_DERIVED` / `NONE`) and the exclusion reason.
+  - Measured values are never replaced, and no elevation is invented.
+- *Lightweight terrain first (§7).*
+  - *Generate* reads the coarse DEM overview (`overview_cell_m`, about 20 m; shaded relief + elevation
+    colours) around every collar group with bounded range reads. NoData is masked, and a NoData-declared DEM
+    is resampled with nearest neighbour.
+  - The detailed terrain and the orthophoto of a group are read when its area is selected
+    (`terrain.initial_detail: false`).
+  - The 1.288 GB DEM is never downloaded. A striped layout gives the COG conversion reason.
+- *Orthophoto optional (§8).*
+  - The ECW never blocks the DEM. The DEM is shown with hillshade and elevation colours when there is no
+    orthophoto. The orthophoto status is `AREA_NOT_SELECTED`, `ORTHOPHOTO_CONVERSION_REQUIRED` or `LOADED`.
+  - Geological / FeOx / thematic maps are never used as an orthophoto. No Google Maps.
+- *Separate statuses (§9).* `summary.statuses` has drillholes, DEM, orthophoto, collar elevation
+  (`NOT_NEEDED` / `RECOVERED` / `PARTIAL` / `NOT_RECOVERED`), terrain and unified.
+  - When terrain was expected (rasters or repositories exist) but none is shown, the run is
+    `PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_UNAVAILABLE` with the reason. A flat orthophoto preview with
+    a failed DEM counts as unavailable.
+  - Stages E–G report `BLOCKED` (an earlier check stopped them), `FAILED` (a valid DEM could not be read) or
+    `SKIPPED` (not needed / area not selected), each with its reason, instead of `NOT_NEEDED`.
+  - The progress steps show done / failed / skipped.
+- *DEM diagnostics (§10).* `dem_candidates` gives, for each high-priority candidate (up to 8):
+  - rank, tier, source and name match;
+  - size, driver, dimensions, bands, dtype, layout, block, overviews and compression;
+  - CRS, bounds, resolution and vertical evidence;
+  - bytes read, budget and remaining budget;
+  - collars inside / valid and the content sample;
+  - the decision (`SELECTED` / `REJECTED` / `NOT_USED`), the first failed check and the ordered check list:
+    listed → format → inspected → access → read budget → opened → georeferenced → CRS → collar coverage →
+    content → valid at collars → selection → vertical datum → range reads → terrain read.
+
+  The page shows a compact *Primary DEM* panel under the terrain status, plus the candidate table, the
+  budgets table and the per-collar table in *Data Completeness*.
+- *One click preserved (§11).* No new prompt. The confirmed CRS applies to every batch, and the CRS question
+  is asked once (unchanged v5.0 coordinator).
+
+**Tests.** `tests/test_v51_dem.py` (15) uses `tests/fixtures/production_shape.py`. That fixture is synthetic:
+a virtual 1.3 GB striped DEM served in ranges and computed per range (never held in memory), with values only
+over the survey footprints and the centre between them. It also has an ECW that must never be read, 65
+unrelated project rasters, two other-site DEMs, 72 holes with 12 RLs missing and limited budgets.
+- Production shape:
+  - 67 candidates; the DEM is first (tier 0);
+  - ECW and derived rasters read 0 bytes;
+  - 72/72 collars sampled; 12 `DEM_DERIVED`;
+  - overview only at Generate; budgets and statuses reported.
+- The old single-window root cause; declared and undeclared NoData.
+- Low-priority rasters cannot starve the DEM.
+- Exhausted DEM / collar-sampling / total budgets each give the reported blocking reason.
+- Partial coverage, incompatible CRS, missing vertical datum, compound Baltic 1977 vertical evidence, constant
+  vertical offset, unsupported DEM format, and detailed terrain on area selection.
+
+Existing tests were adapted to the overview-first Generate (detail with `area_holes`). The results are under
+*Verification* below.
+
+**Benchmark (CI job `memory`).**
+- `make_dem` now writes the production shape by default: values only over the survey footprints, NoData at
+  the centre; `--full-cover` gives the v5.0 DEM.
+- `serve_workload` adds the 65 unrelated rasters.
+- `browser_workflow` checks:
+  - the project DEM is the `SELECTED` primary candidate;
+  - the ECW has `ORTHOPHOTO_CONVERSION_REQUIRED` with 0 MB read;
+  - the unified status is `MODEL_READY_WITH_TERRAIN`;
+  - the orthophoto texture is present after the area loads.
+
+**Verification (synthetic data only).**
+- Full suite, one file per command (Windows venv): 555 passed, 4 skipped. The skipped tests are the
+  confidential-terms check (needs `NGM_CONFIDENTIAL_TERMS`) and 3 real-data tests (need a cloud environment
+  with credentials).
+- Browser bench, run locally in Edge: `serve_workload --dem-shape --dem-side 1500 --cluster-m 1000`, with the
+  shaped in-memory DEM and the 65 extra rasters, then `browser_workflow --areas 3 --expect-area-load`.
+  - One Generate and no further click: 75/75 holes in absolute 3D, 15,300 readings, 12 collar elevations
+    `DEM_DERIVED`.
+  - The project DEM is the `SELECTED` primary candidate. The ECW reads 0 MB and carries
+    `ORTHOPHOTO_CONVERSION_REQUIRED`.
+  - The overview is drawn at Generate. Each of 3 area selections loaded its terrain with the orthophoto
+    texture. Unified status `MODEL_READY_WITH_TERRAIN`.
+  - Memory is not measurable on Windows (no cgroup). The CI job `memory` measures it in the 512 MB container
+    with the 1.3 GB striped DEM.
+
+**Not verified.** The fix has not been checked against the real project: that needs a signed-in production
+run. Production terrain success is **not** claimed. On that run, check the *Primary DEM* panel (decision and
+first failed check), the collar elevation table and the budgets.
+
 ## v5.0 — One click: the project's own DEM + orthophoto, automatic continuation, Google Maps optional (2026-12-09, engine 5.0.0)
 
 **Request.** Return to the project's DEM and orthophoto instead of Google Maps. One link and one *Generate*

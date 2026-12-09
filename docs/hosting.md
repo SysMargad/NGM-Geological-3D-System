@@ -95,7 +95,9 @@ example a missing allowlist).
   for a GeoTIFF/COG export, e.g. `gdal_translate -of COG -co COMPRESS=DEFLATE -co OVERVIEWS=AUTO
   in.ecw out.tif` (run by the data owner with a licensed/ECW-enabled GDAL, result put in Drive).
 - Rasters are read with ranged Drive requests, only the window around the drillholes and at the
-  overview level matching the grid cell. Per run: `terrain.max_read_mb` (350 MB transferred),
+  overview level matching the grid cell. v5.1: the reads are charged to separate pools (`terrain.budgets`:
+  DEM inspection 48 MB, collar sampling 40 MB, DEM terrain 160 MB, orthophoto inspection 24 MB, orthophoto
+  texture 78 MB), so no raster can use up the DEM's reads. Per run: `terrain.max_read_mb` (350 MB transferred),
   `terrain.max_seconds` (240 s), `cache_mb` (48 MB in memory), GDAL block cache 64 MB.
 - Measured locally on synthetic stress rasters (a tiled 7000 × 7000 float32 DSM and a
   14 000 × 14 000 RGB orthophoto, no overviews): 24.5 MB read, < 1 s, about +100 MB peak memory

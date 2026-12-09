@@ -109,6 +109,15 @@
   `tests/test_one_click.py`, `tests/test_v5_terrain.py`, `tests/test_area_reuse.py`; browser: `python -m tests.bench.serve_workload --cluster-m 1000` +
   `python -m tests.bench.browser_workflow <url> --channel msedge --areas 3 --expect-area-load`
   (both need `PYTHONPATH=src;.` outside pytest).
+- v5.1 targeted DEM: raster priority tiers (`Builder.tier_of`; DEM candidates have own slots
+  `terrain.max_dem_inspected`), content check at the collar cells first (`_sample_windows`, undeclared NoData
+  detected, empty → `NO_VALID_SAMPLE`; never one central window), read budget pools (`drive_io.ReadBudget`
+  pools, config `terrain.budgets`), ECW/MrSID never opened (`ORTHOPHOTO_/DEM_CONVERSION_REQUIRED`), collar
+  sampling before terrain (`collar_elevations`), overview-only Generate (detail + orthophoto on area selection,
+  `terrain.initial_detail`), `dem_candidates` (ordered checks, first failed check), separate `statuses`, run
+  `PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_UNAVAILABLE`, stages `BLOCKED` / `SKIPPED` with reasons. A
+  rejected DEM stays in its category (`REJECTED`), never `NOT_FOUND`. Tests: `tests/test_v51_dem.py` with the
+  synthetic `tests/fixtures/production_shape.py` (virtual 1.3 GB striped DEM, computed per range).
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

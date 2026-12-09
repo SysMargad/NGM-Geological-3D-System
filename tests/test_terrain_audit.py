@@ -19,7 +19,7 @@ from rasterio.transform import from_origin  # noqa: E402
 
 from ngm3d import config  # noqa: E402
 from ngm3d.connectors import InMemoryConnector  # noqa: E402
-from ngm3d.engine import ProcessRequest, process, sanitize_mapping  # noqa: E402
+from ngm3d.engine import ProcessRequest, process, sanitize_mapping, terrain_update  # noqa: E402
 from ngm3d.terrain import build_terrain  # noqa: E402
 from ngm3d.terrain.classify import descend_folder, keep_file  # noqa: E402
 from ngm3d.validation.audit import NOTES, REASONS  # noqa: E402
@@ -128,10 +128,14 @@ def test_dem_and_ortho_from_the_master_folder_and_dem_derived_elevation():
     files = {f"{DRONE}/dem.tif": geotiff(surface(), nodata=-9999.0),
              f"{DRONE}/orthomosaic.tif": geotiff(rgb(), dtype="uint8", photometric="RGB")}
     con = alpha_with(files)
-    res = run(con)
+    res = process(con, ProcessRequest(source_url=syn.ALPHA_URL), retain=True)
     s = res.summary
     assert res.status == "MODEL_READY" and s["terrain_status"] == "READY"
-    assert s["terrain_dem_used"] == ["dem.tif"] and s["terrain_texture_used"] == ["orthomosaic.tif"]
+    # v5.1 lightweight first: Generate shows the DEM as a coarse surface; the orthophoto comes with an area's detail
+    assert s["terrain_dem_used"] == ["dem.tif"] and s["terrain_texture_used"] == []
+    first = json.loads(gzip.decompress(res.terrain_gz))["patches"]
+    assert [p.get("overview") for p in first] == [True] and first[0]["hs"] and not first[0]["rgb"]
+    assert res.terrain_report["statuses"]["ortho"]["status"] == "AREA_NOT_SELECTED"
     a = audit(res)
     hole = a.loc["FXDH2604"]  # no measured elevation -> DEM-derived, now in absolute 3D
     assert hole["Elevation_Source"] == "DEM_DERIVED" and hole["Included_Absolute_3D"]
@@ -143,14 +147,19 @@ def test_dem_and_ortho_from_the_master_folder_and_dem_derived_elevation():
         assert abs(row["DEM_Discrepancy_m"]) < 5
     rep = res.terrain_report
     assert rep["vertical"][0]["status"] == "CONSISTENT_WITH_MEASURED_COLLARS"
+    total = sum(len(v) for k, v in files.items())
+    b0 = con.range_bytes
+    assert 0 < b0 < total  # windowed, decimated reads - never the whole raster (Generate)
+    area = next(a_ for g in rep["groups"] for a_ in g.get("areas") or [])
+    res = terrain_update(con, res.retained, area=area, model=res)  # the area selected in the page
+    assert res.ok and res.summary["terrain_texture_used"] == ["orthomosaic.tif"]
     allp = json.loads(gzip.decompress(res.terrain_gz))["patches"]
     patches = [p for p in allp if not p.get("overview")]
     ov = [p for p in allp if p.get("overview")]  # v4.6: ~20 m project overview around the area patch
     assert len(ov) == 1 and ov[0]["cell"] >= 20 and ov[0]["hs"] and not ov[0]["rgb"]
     assert len(patches) == 1 and not patches[0]["flat"] and patches[0]["rgb"] and patches[0]["hs"]
     assert patches[0]["label"] and 1240 < patches[0]["z_min"] < patches[0]["z_max"] < 1270
-    total = sum(len(v) for k, v in files.items())
-    assert 0 < con.range_bytes < total  # windowed, decimated reads - never the whole raster
+    assert 0 < con.range_bytes - b0 < total  # the area load: again windowed reads only
     payload_holes = {h["id"]: h for h in json.loads(gzip.decompress(res.payload_gz))["holes"]}
     assert payload_holes["FXDH2604"]["zsrc"] == "DEM_DERIVED"
 
@@ -252,7 +261,8 @@ def test_dem_preferred_over_dsm_and_tiles_mosaicked():
              "dem_east.tif": geotiff(np.ascontiguousarray(z[:, half:]), x0=X0 + half * RES),
              "dsm.tif": geotiff(z + 3)}
     con, listed = _con(files)
-    r = build_terrain(con, listed, _collars(), {"status": "STATED_IN_SOURCE", "epsg": 32648})
+    r = build_terrain(con, listed, _collars(), {"status": "STATED_IN_SOURCE", "epsg": 32648},
+                      area_holes=set(_collars()["Hole_ID"]))  # v5.1: area detail on selection
     p = [x for x in r.patches if not x.get("overview")][0]
     assert p["dem_role"] == "dem" and sorted(p["dem"]) == ["dem_east.tif", "dem_west.tif"]
     assert p["coverage_dem"] > 0.95 and "dsm.tif" not in p["dem"]

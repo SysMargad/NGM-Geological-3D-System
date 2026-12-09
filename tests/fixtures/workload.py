@@ -43,6 +43,19 @@ assert len(ELEMENTS) == 56
 # DEM extent (zone 49N): the collars lie inside, with margin
 X0, Y1 = 600000.0, 5106000.0
 EXTENT_M = 9000.0
+# v5.1 production shape: a survey DEM has values only over the flown footprints (NoData elsewhere) and its
+# bounding box is offset so that its centre lies between them (the case a central-window check missed)
+FOOTPRINT_M = 1000.0
+SHAPE_TOP = Y1 + 3000.0
+CLUSTERS = [(X0 + 2000 + 2500 * k, Y1 - 2500 - 1800 * (k % 2)) for k in range(3)]  # holes(): three areas
+
+
+def in_footprint(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """True inside a flown survey footprint (a square of FOOTPRINT_M around each collar group)."""
+    out = np.zeros(np.broadcast(x, y).shape, bool)
+    for cx, cy in CLUSTERS:
+        out |= (np.abs(x - cx) <= FOOTPRINT_M) & (np.abs(y - cy) <= FOOTPRINT_M)
+    return out
 
 
 def surface_z(x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -122,11 +135,11 @@ def project_files(n_holes: int = 75, files_per_hole: int = 2, rows_per_file: int
 
 
 # ----------------------------------------------------------------------------- DEM
-def _profile(side: int, res: float, tiled: bool) -> dict:
+def _profile(side: int, res: float, tiled: bool, top: float = Y1) -> dict:
     from rasterio.transform import from_origin
 
     prof = dict(driver="GTiff", width=side, height=side, count=1, dtype="float32", nodata=-9999.0,
-                crs=f"EPSG:{EPSG}", transform=from_origin(X0, Y1, res, res))
+                crs=f"EPSG:{EPSG}", transform=from_origin(X0, top, res, res))
     if tiled:
         prof.update(tiled=True, blockxsize=256, blockysize=256, compress="deflate", predictor=3)
     else:  # a plain export: strips, no compression, no overviews (the hard case)
@@ -134,25 +147,30 @@ def _profile(side: int, res: float, tiled: bool) -> dict:
     return prof
 
 
-def _fill(ds, side: int, res: float, rows_per_chunk: int = 512) -> None:
+def _fill(ds, side: int, res: float, rows_per_chunk: int = 512, top: float = Y1, footprints: bool = False) -> None:
     from rasterio.windows import Window
 
     xs = X0 + (np.arange(side) + 0.5) * res
     for r0 in range(0, side, rows_per_chunk):
         n = min(rows_per_chunk, side - r0)
-        ys = Y1 - (np.arange(r0, r0 + n) + 0.5) * res
+        ys = top - (np.arange(r0, r0 + n) + 0.5) * res
         xx, yy = np.meshgrid(xs, ys)
-        ds.write(surface_z(xx, yy)[None], window=Window(0, r0, side, n))
+        z = surface_z(xx, yy)
+        if footprints:
+            z[~in_footprint(xx, yy)] = -9999.0
+        ds.write(z[None], window=Window(0, r0, side, n))
 
 
-def dem_bytes(side: int = 3000, tiled: bool = True, overviews: bool = True) -> bytes:
-    """A small DEM in memory (local runs): EXTENT_M wide, cell EXTENT_M / side."""
+def dem_bytes(side: int = 3000, tiled: bool = True, overviews: bool = True, shape: bool = False) -> bytes:
+    """A small DEM in memory (local runs): EXTENT_M wide, cell EXTENT_M / side. `shape`: the v5.1 production
+    shape (values only over the survey footprints, centre between them)."""
     from rasterio.io import MemoryFile
 
     res = EXTENT_M / side
+    top = SHAPE_TOP if shape else Y1
     with MemoryFile() as mf:
-        with mf.open(**_profile(side, res, tiled)) as ds:
-            _fill(ds, side, res)
+        with mf.open(**_profile(side, res, tiled, top)) as ds:
+            _fill(ds, side, res, top=top, footprints=shape)
             if overviews:
                 ds.build_overviews([4, 16, 64])
         return mf.read()
@@ -193,15 +211,18 @@ def raster_files(ortho: bool = True, ecw: bool = True) -> dict[str, bytes]:
     return out
 
 
-def write_dem(path: str | os.PathLike, side: int = 18000, tiled: bool = False, overviews: bool = False) -> Path:
+def write_dem(path: str | os.PathLike, side: int = 18000, tiled: bool = False, overviews: bool = False,
+              shape: bool = False) -> Path:
     """The benchmark DEM written to a TEMPORARY file outside the repository: default 18000 x 18000
-    float32 at 0.5 m = 1.3 GB, striped and without overviews (the hard case of a real LiDAR export)."""
+    float32 at 0.5 m = 1.3 GB, striped and without overviews (the hard case of a real LiDAR export).
+    `shape` (v5.1): values only over the survey footprints, NoData elsewhere, centre between them."""
     import rasterio
 
     res = EXTENT_M / side
+    top = SHAPE_TOP if shape else Y1
     p = Path(path)
-    with rasterio.open(p, "w", **_profile(side, res, tiled)) as ds:
-        _fill(ds, side, res)
+    with rasterio.open(p, "w", **_profile(side, res, tiled, top)) as ds:
+        _fill(ds, side, res, top=top, footprints=shape)
         if overviews:
             ds.build_overviews([4, 16, 64])
     return p

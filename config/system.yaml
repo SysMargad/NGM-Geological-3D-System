@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 5.0.0
+engine_version: 5.1.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -317,8 +317,25 @@ terrain:
   overview_cell_m: 20
   overview_max_cells: 400
   overview_margin_m: 1000
-  max_rasters_inspected: 16      # headers read per run (a few small range requests each)
+  max_rasters_inspected: 16      # non-DEM rasters opened per run (header + small samples each)
+  # v5.1 DEM first: DEM/DTM/DSM candidates are inspected before any other raster and have their own count;
+  # rasters that need no read (derived by name, unsupported format such as ECW) never take a slot
+  max_dem_inspected: 8
   max_read_mb: 350               # Drive bytes read for terrain per run, all rasters together
+  # v5.1 separate read budgets inside max_read_mb (MB, optional seconds): orthophoto and other rasters can never
+  # spend what the DEM inspection, the collar sampling or the DEM terrain need
+  budgets:
+    dem_inspect: {mb: 48, seconds: 90}       # DEM headers + content samples (centre, quadrants, collar positions)
+    collar_sampling: {mb: 40, seconds: 60}   # DEM values at every collar inside (small ranges)
+    dem_terrain: {mb: 160}                   # coarse ~20 m surface at Generate; area detail on selection
+    ortho_inspect: {mb: 24, seconds: 45}     # orthophoto / other raster headers + samples
+    ortho_texture: {mb: 78}                  # orthophoto drape of a selected area
+  content_collar_windows: 8      # v5.1 content samples at up to this many collar positions (plus 5 grid windows)
+  sample_chunk_kb: 128           # v5.1 range size for content / collar samples of striped rasters
+  dem_candidates_reported: 8     # v5.1 DEM candidates with full diagnostics in the terrain report
+  # v5.1 lightweight first: Generate reads the coarse DEM surface over all collars only; the detailed terrain
+  # and orthophoto of an area are read when it is selected (true = also the largest group at Generate)
+  initial_detail: false
   max_seconds: 240
   cache_mb: 24                   # in-memory range cache (released after the run); v4.8: 48 -> 24
   chunk_kb: 512

@@ -12,6 +12,9 @@ JavaScript API with a stub). Its connector serves the workload project (75 holes
 v5.0 default: a central DEM repository holds one large DEM file, read in byte ranges like Google Drive serves
 it - never whole - and the project's drone folder holds an RGB orthophoto GeoTIFF plus an ECW this GDAL build
 cannot decode. --raster-free runs the v4.9 mode (no raster read).
+v5.1: the project folder also holds 65 unrelated rasters (orthophoto tiles, FeOx indices, geological maps,
+hillshades, scans - tests/fixtures/production_shape.py) that must not delay or replace the DEM, and the benchmark
+DEM (make_dem) has values only over the survey footprints with NoData at its centre, like a real survey DEM.
 
 `--read-budget` shortens each table-reading batch, so ONE Generate runs several batches automatically (v5.0
 coordinator) - as a large production import does. Nothing is written; all values are synthetic.
@@ -32,6 +35,9 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--dem", help="benchmark DEM file (tests.bench.make_dem); default: a small DEM in memory")
     ap.add_argument("--dem-side", type=int, default=1500, help="side of the in-memory DEM without --dem")
+    ap.add_argument("--dem-shape", action="store_true",
+                    help="in-memory DEM: values only over the survey footprints (v5.1 production shape)")
+    ap.add_argument("--few-rasters", action="store_true", help="without the 65 unrelated project rasters (v5.0)")
     ap.add_argument("--read-budget", type=float, default=None, help="stage B budget in seconds")
     ap.add_argument("--holes", type=int, default=75)
     ap.add_argument("--legacy-terrain", action="store_true", help="(v4.9 name) raster terrain - the v5.0 default")
@@ -64,8 +70,13 @@ def main() -> None:
     if a.cluster_m:
         cfg["terrain"]["cluster_distance_m"] = a.cluster_m
     t0 = time.time()
-    dem = (Path(a.dem) if a.dem else wl.dem_bytes(a.dem_side)) if rasters_on else None
-    con = wl.connector(dem, n_holes=a.holes, rasters=wl.raster_files() if rasters_on and not a.no_ortho else None)
+    dem = (Path(a.dem) if a.dem else wl.dem_bytes(a.dem_side, shape=a.dem_shape)) if rasters_on else None
+    rasters = None
+    if rasters_on:
+        from tests.fixtures import production_shape as ps
+
+        rasters = {**({} if a.no_ortho else wl.raster_files()), **({} if a.few_rasters else ps.project_rasters())}
+    con = wl.connector(dem, n_holes=a.holes, rasters=rasters or None)
     logging.getLogger("bench").info("workload ready seconds=%.1f dem=%s", time.time() - t0,
                                     "none" if dem is None else "file" if a.dem else "memory")
 

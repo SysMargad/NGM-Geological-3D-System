@@ -68,6 +68,21 @@ completeness, QA/QC and diagnostics.
   Cyrillic ↔ Latin.
 - *Area terrain.* Selecting an area in the filter loads its finer terrain when that area's collar group is
   not loaded yet.
+- *Striped DEM, per-area windows (defect found by the first v5.0 CI run).* The CI benchmark uses a 1.3 GB
+  striped DEM without overviews and three separate areas, and gave `FLAT_ONLY`: the orthophoto lay flat,
+  with no DEM geometry.
+  - Cause: an area window's full-width read was estimated at 245 MB, which fit the remaining read budget,
+    so it was read whole. GDAL's read-ahead fetched 314 MB and exhausted the budget midway. The error
+    surfaced as a generic `RasterioIOError`.
+  - v4.8 never met this: its one project-wide window was always over budget and therefore row-sampled.
+    Real projects with separate areas would have hit it.
+  - Fix:
+    - a striped window above `terrain.striped_full_read_max_mb` (64 MB) is row-sampled even when it fits
+      the budget;
+    - the estimate gets a margin for read-ahead (`read_estimate_margin` 1.35);
+    - a limit hit inside a GDAL read is reported by its own code (e.g. `READ_BUDGET_EXCEEDED`).
+  - The same scenario run locally: terrain `READY` at Generate and for all three areas. The DEM was
+    row-sampled (265 of 12,074 window rows), reading 66 MB instead of 314 MB.
 
 **Tests (all synthetic).**
 - New `tests/test_one_click.py` (12):
@@ -75,15 +90,17 @@ completeness, QA/QC and diagnostics.
   - `NO_PROGRESS`, `MAX_BATCHES` (then manual Continue), `RUN_TIME_LIMIT`, and switched off;
   - CRS confirmed between steps and during a batch; an equal CRS is not rebuilt;
   - terrain retried once and bounded.
-- New `tests/test_v5_terrain.py` (16):
+- New `tests/test_v5_terrain.py` (18):
   - automatic DEM choice, true tie, optimised copy;
   - no surveyed collars, offset DEM;
   - ECW + GeoTIFF, ECW only, FeOx;
   - name variants, Mongolian vowels, env aliases;
-  - early footprint evidence: offered, not applied, skipped with a stated CRS, off without rasters.
+  - early footprint evidence: offered, not applied, skipped with a stated CRS, off without rasters;
+  - striped per-area windows row-sampled, and a budget hit inside a GDAL read reported by its code. Both fail
+    on the first v5.0 commit.
 - Updated for the new defaults: `test_google_maps`, `test_raster_free`, `test_server`, `test_security`
   (Blueprint keys).
-- Local regression, Windows, Python 3.12, two test files per run: **529 passed, 4 skipped** (533 collected) (real-Drive /
+- Local regression, Windows, Python 3.12, two test files per run: **531 passed, 4 skipped** (535 collected) (real-Drive /
   platform-only tests).
 - Real browser (Edge, local, synthetic workload: 75 holes, ~160 table files, 15,300 readings × 56 elements,
   every 6th collar without RL, no stated CRS, in-memory DEM, RGB orthophoto GeoTIFF + ECW). Read budget
@@ -107,9 +124,10 @@ completeness, QA/QC and diagnostics.
   `--memory=512m` with the 1.3 GB striped DEM.
 
 **Source requirements for the real project.**
-- **DEM repository link.** `/healthz` on Render showed `dem_repositories_configured: 0`. The repository
-  link must be entered again in Render → Environment → `NGM_DEM_REPOSITORY_URLS` (v4.9 removed it from the
-  Blueprint). The project folder's own DEM / orthophoto are found without it.
+- **DEM repository link.** During the v5.0 work `/healthz` on Render showed `dem_repositories_configured: 0`.
+  After the v5.0 deploy it shows `1`, so the link is set in Render → Environment → `NGM_DEM_REPOSITORY_URLS`.
+  The Blueprint declares the key again (`sync: false`), so the value stays in Render. The project folder's
+  own DEM / orthophoto are found without it.
 - **Large striped DEM (e.g. 1.3 GB LiDAR export).** It is read row-sampled within memory. A Cloud-Optimised
   GeoTIFF copy (`gdal_translate -of COG … <DEM>_COG.tif`, `docs/operations.md`) gives windowed,
   overview-based reads. The conversion must run in an authorised cloud environment, and adding the file to

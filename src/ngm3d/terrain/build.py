@@ -559,13 +559,20 @@ class _Builder:
             striped = ds.block_shapes[0][1] >= ds.width  # untiled: every row read is a full-width strip
             cols = ds.width if striped else win.width
             est = (f.size or 0) * (cols * win.height) / max(1, ds.width * ds.height) / (level ** 2)
+            # v5.0: GDAL's read-ahead pulls more than the bare estimate (the 1.3 GB benchmark DEM: 245 MB
+            # estimated, 314 MB fetched) - a margin keeps a full read from running out of budget midway
+            need = est * float(self.cfg.get("read_estimate_margin", 1.35))
+            # v5.0: a striped raster's full-width window is row-sampled already above a few tens of MB, not
+            # only when it would exhaust the budget (a per-area window could fit the budget on paper and
+            # still transfer hundreds of MB); tiled rasters read only their blocks and keep the full read
+            cap = float(self.cfg.get("striped_full_read_max_mb", 64)) * 1048576 if striped else math.inf
             rows = None
-            if est > self.budget.remaining:
+            if need > min(self.budget.remaining, cap):
                 # v4.8: a striped raster without overviews (a plain DEM export) need not be read whole for
                 # a coarse grid - only the strips holding the grid's rows, in small ranges. Admitted only
                 # when that estimate fits the read budget; otherwise the COG conversion is required.
                 rows = self._sampled_rows(ds, f, win, out_h, factor, striped, level)
-                if rows is None:
+                if rows is None and need > self.budget.remaining:
                     raise ReadLimit("WINDOW_TOO_LARGE")
             src_t = ds.window_transform(win) @ Affine.scale(win.width / out_w, win.height / out_h)
             if rows is not None:
@@ -643,6 +650,18 @@ class _Builder:
         mask = (~np.ma.getmaskarray(a[0])).astype("uint8") * 255
         return np.ma.getdata(a), mask
 
+    def _read_failed(self, fid: str, name: str, exc: BaseException, notes: list[str]) -> None:
+        """A read that failed for another reason than a read limit: a Google Drive error is reported as
+        such (status, reason), anything else by its exception class."""
+        err = self.rio.error_of(self.meta[fid]["sf"])
+        if err is not None and err.__class__.__name__ == "SourceAccessError":
+            d = dict(getattr(err, "detail", None) or {})
+            notes.append(f"{name}: Google Drive {err.code} (HTTP {d.get('http_status')} {d.get('reason') or ''})")
+            row = self.meta[fid]["row"]
+            row.update(status="ACCESS_ERROR", note=notes[-1], access={**d, "code": err.code, "message": err.message})
+        else:
+            notes.append(f"{name}: read failed ({type(exc).__name__})")
+
     def mosaic(self, layers: list[str], aoi, transform, shape, collar_crs, kind: str, used: list[str],
                notes: list[str]):
         out = None
@@ -650,7 +669,14 @@ class _Builder:
             name = self.meta[fid]["sf"].name
             try:
                 arr, cov = self.read_layer(fid, aoi, transform, shape, collar_crs, kind)
-            except ReadLimit as exc:
+            except Exception as exc:  # noqa: BLE001 - classified below
+                # a limit hit inside a GDAL read surfaces as RasterioIOError: report the reader's own code
+                err = self.rio.error_of(self.meta[fid]["sf"])
+                lim = exc if isinstance(exc, ReadLimit) else err if isinstance(err, ReadLimit) else None
+                if lim is None:
+                    self._read_failed(fid, name, exc, notes)
+                    continue
+                exc = lim
                 if exc.code == "CANCELLED":
                     raise
                 self.note_limit(exc.code)
@@ -663,17 +689,6 @@ class _Builder:
                 hint = (row.get("layout") or {}).get("cog_hint")
                 if exc.code == "WINDOW_TOO_LARGE" and hint and hint not in self.res.hints:
                     self.res.hints.append(f"{name}: {hint}")
-                continue
-            except Exception as exc:
-                err = self.rio.error_of(self.meta[fid]["sf"])
-                if err is not None and err.__class__.__name__ == "SourceAccessError":
-                    d = dict(getattr(err, "detail", None) or {})
-                    notes.append(f"{name}: Google Drive {err.code} (HTTP {d.get('http_status')} {d.get('reason') or ''})")
-                    row = self.meta[fid]["row"]
-                    row.update(status="ACCESS_ERROR", note=notes[-1], access={**d, "code": err.code,
-                                                                               "message": err.message})
-                else:
-                    notes.append(f"{name}: read failed ({type(exc).__name__})")
                 continue
             if arr is None or cov == 0:
                 continue

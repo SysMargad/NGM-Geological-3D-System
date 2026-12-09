@@ -304,7 +304,11 @@ terrain:
   # (only the strips the coarse grid needs, in small ranges); otherwise WINDOW_TOO_LARGE + COG hint
   row_sampling: true
   row_sample_chunk_kb: 64
-  target_cell_m: 3                   # selected-area terrain cell (never finer than the DEM itself)
+  # v5.0: a striped window above this size is row-sampled even when it would fit the budget (per-area
+  # windows of a large LiDAR export); the estimate gets a margin for GDAL's read-ahead
+  striped_full_read_max_mb: 64
+  read_estimate_margin: 1.35
+  target_cell_m: 3                  # selected-area terrain cell (never finer than the DEM itself)
   overview_enabled: true             # one coarse surface around all patches (masked under them)
   overview_cell_m: 20
   overview_max_cells: 400

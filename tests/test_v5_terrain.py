@@ -187,3 +187,44 @@ def test_early_dem_footprint_is_off_without_raster_terrain(monkeypatch):
     seen: dict = {}
     process(con, ProcessRequest(source_url=wl.URL), on_early=seen.update)
     assert seen["dem_footprints"] == [] and seen["crs_candidates"] == []
+
+
+# ----------------------------------------------------------------------------- v5.0 striped per-area windows
+def _striped_run(monkeypatch, **terrain_cfg):
+    """The workload with a STRIPED DEM without overviews (a plain LiDAR export) and a stated CRS."""
+    from ngm3d import config
+    from ngm3d.engine import ProcessRequest, process
+    from tests.fixtures import workload as wl
+    monkeypatch.setenv("NGM_DEM_REPOSITORY_URLS", wl.REPO_URL)
+    cached = config._load("system", str(config.config_dir()))["terrain"]  # system() returns copies
+    for k, v in terrain_cfg.items():
+        monkeypatch.setitem(cached, k, v)
+    con = wl.connector(wl.dem_bytes(3000, tiled=False, overviews=False), n_holes=6,
+                       rasters=wl.raster_files(ortho=False, ecw=False))
+    res = process(con, ProcessRequest(source_url=wl.URL, mapping={"crs": {"epsg": wl.EPSG, "confirmed_by": "t"}}))
+    rep = res.terrain_report
+    dem = next(r for r in rep["rasters"] if r["name"] == wl.DEM_NAME)
+    return rep, dem
+
+
+def test_striped_area_window_is_row_sampled_even_when_it_fits_the_budget(monkeypatch):
+    """A per-area window of a striped DEM can fit the read budget on paper and still transfer hundreds of MB
+    (the 1.3 GB benchmark: 245 MB estimated, 314 MB fetched, budget exhausted midway -> flat terrain).
+    Above `striped_full_read_max_mb` it is row-sampled; below it the full (averaged) read is kept."""
+    # a small test raster: 4 KB ranges keep row sampling worthwhile (12 KB strips)
+    rep, dem = _striped_run(monkeypatch, striped_full_read_max_mb=1, row_sample_chunk_kb=4)
+    assert rep["status"] == "READY" and "terrain geometry" in dem["used_for"]
+    assert (dem.get("read_mode") or {}).get("mode") == "ROW_SAMPLED"
+    rep, dem = _striped_run(monkeypatch, striped_full_read_max_mb=100000)
+    assert rep["status"] == "READY" and "terrain geometry" in dem["used_for"] and not dem.get("read_mode")
+
+
+def test_a_budget_hit_inside_a_gdal_read_is_reported_by_its_code(monkeypatch):
+    """A read limit raised inside GDAL surfaces as RasterioIOError: the report names the limit, not 'read
+    failed (RasterioIOError)'."""
+    # inspection reads ~12.5 MB, the full DEM window ~9 MB: a 16 MB budget runs out inside the GDAL read
+    rep, dem = _striped_run(monkeypatch, striped_full_read_max_mb=100000, read_estimate_margin=0.001,
+                            max_read_mb=16)
+    notes = [n for p in rep.get("patches") or [] for n in p.get("notes") or []] + [dem.get("note") or ""]
+    text = " ".join(notes)
+    assert "RasterioIOError" not in text and "READ_BUDGET_EXCEEDED" in text, notes

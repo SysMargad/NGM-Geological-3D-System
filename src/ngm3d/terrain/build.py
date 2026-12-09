@@ -414,6 +414,7 @@ class _Builder:
         self.res = TerrainResult()
         self.meta: dict[str, dict[str, Any]] = {}  # file_id -> internal info (crs object, sidecars)
         self.n_groups = 0
+        self.overview_memory_stop = False  # v5.1: the overview did not fit the memory headroom at its coarsest
         self.t_end = self.budget.deadline  # the whole terrain read never runs past terrain.max_seconds
 
     def phase(self, name: str | None) -> None:
@@ -1043,7 +1044,7 @@ class _Builder:
         if not res.patches and self.area_holes is not None and not any(g["selected"] for g in res.groups):
             res.status = "NOT_ALIGNED"
             res.message = "No collar of the selected area lies inside a terrain raster."
-        elif not res.patches and res.memory.get("status") == "RESOURCE_LIMIT":
+        elif not res.patches and (res.memory.get("status") == "RESOURCE_LIMIT" or self.overview_memory_stop):
             res.status = "RESOURCE_LIMIT"
             res.message = f"Terrain rasters cover the collars but were not read: {memory_text(res.memory)}."
         elif not res.patches:
@@ -1283,14 +1284,32 @@ class _Builder:
         if not dems or not pts:
             return None
         n_max = int(cfg.get("overview_max_cells", 400))
-        if plan.get("headroom_mb") is not None and plan["headroom_mb"] * 1048576 < GRID_BYTES_PER_CELL * n_max ** 2 * 2:
-            res.hints.append(f"Overview terrain not read: not enough memory headroom ({memory_text(plan)}).")
-            return None
         xs, ys = [p[1] for p in pts], [p[2] for p in pts]
         span = max(max(xs) - min(xs), max(ys) - min(ys))
         margin = max(float(cfg.get("overview_margin_m", 1000)) * unit, 0.25 * span)
         x0, x1, y0, y1 = min(xs) - margin, max(xs) + margin, min(ys) - margin, max(ys) + margin
         cell = max(float(cfg.get("overview_cell_m", 20.0)) * unit, max(x1 - x0, y1 - y0) / n_max)
+        # v5.1: the memory need is the ACTUAL grid's (GRID_BYTES_PER_CELL already counts the reprojection sources,
+        # mask, hillshade and payload); with too little headroom the overview gets coarser cells instead of
+        # disappearing, and is skipped only when even a MIN_GRID-cell side does not fit
+        head = plan.get("headroom_mb")
+        cells = math.ceil((x1 - x0) / cell) * math.ceil((y1 - y0) / cell)
+        if head is not None and head * 1048576 < GRID_BYTES_PER_CELL * cells:
+            fit = max(0.0, head) * 1048576 / GRID_BYTES_PER_CELL  # cells that fit
+            coarser = cell * math.sqrt(cells / fit) if fit > 0 else float("inf")
+            while fit > 0 and math.ceil((x1 - x0) / coarser) * math.ceil((y1 - y0) / coarser) > fit:
+                coarser *= 1.01  # whole rows / columns: grow until the rounded grid fits too
+            if max(x1 - x0, y1 - y0) / coarser < MIN_GRID:
+                txt = memory_text(plan)
+                self.overview_memory_stop = True
+                for r in dems:
+                    r["note"] = (r.get("note") + "; " if r.get("note") else "") + f"MEMORY_LIMIT: overview not read - {txt}"
+                res.hints.append(f"Overview terrain not read: not enough memory headroom ({txt}).")
+                return None
+            res.hints.append(f"Overview terrain coarsened from {cell / unit if unit != 1 else cell:.0f} m to "
+                             f"{coarser / unit if unit != 1 else coarser:.0f} m cells to stay within memory "
+                             f"({memory_text(plan)}).")
+            cell = coarser
         nx, ny = max(2, math.ceil((x1 - x0) / cell)), max(2, math.ceil((y1 - y0) / cell))
         x1, y0 = x0 + nx * cell, y1 - ny * cell
         best = sorted(dems, key=lambda r: (("dem", "dsm").index(r["role"]), -r.get("collars_valid", 0),

@@ -1708,6 +1708,8 @@ def _stage_report(step: _Progress, st: "_RunState", result: ModelResult, failed_
             status = why[0] if why else "DONE" if ran else "NOT_NEEDED"
             if why and why[1]:
                 rec["reason"] = why[1]
+        if key in "DEFG" and status in ("UNSUPPORTED_RUNTIME", "RESOURCE_LIMIT", "FAILED", "CANCELLED")                 and "reason" not in rec and result.terrain_report:
+            rec["reason"] = result.terrain_report.get("message") or ""  # v5.1: the blocking reason, always shown
         rec["status"] = status
         out.append(rec)
     return out
@@ -1984,6 +1986,9 @@ def _terrain_unavailable(terrain: TerrainResult) -> str | None:
     repos = (terrain.repository or {}).get("repositories") or []
     if not terrain.rasters and not repos:
         return None
+    if d.get("status") == "COLLARS_ONLY" and d.get("file"):  # valid DEM: the terrain read itself is the reason
+        return (f"DEM {d['file']} is valid at the collars, but its terrain was not read - {terrain.status}: "
+                f"{terrain.message or ''}").strip()
     if d.get("file") and d.get("status") not in ("LOADED", None):
         return f"DEM {d['status']} - {d['file']}: {d.get('reason') or ''}".strip()
     return terrain.message or terrain.status

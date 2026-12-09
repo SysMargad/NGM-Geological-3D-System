@@ -205,6 +205,41 @@ def test_exhausted_total_budget_is_reported_never_a_crash(tcfg):
     assert rows(res)[ps.DEM_NAME]["status"] in ("READ_BUDGET_EXCEEDED", "TIME_LIMIT")
 
 
+def _memory(monkeypatch, used_mb: float, limit_mb: float = 420.0) -> None:
+    """The container memory the terrain plan sees (headroom = limit - used - GDAL cache - reserve)."""
+    monkeypatch.setenv("NGM_TERRAIN_MEMORY_LIMIT_MB", str(limit_mb))
+    monkeypatch.setattr("ngm3d.terrain.build.memory_mb", lambda: (used_mb, used_mb))
+
+
+def test_tight_memory_coarsens_the_overview_instead_of_dropping_it(tcfg, monkeypatch):
+    # CI run 48270068759: the overview asked for 2 x a full 400 x 400 grid (51 MB) and was skipped at ~313 MB in
+    # use, while the real grid needed ~17 MB - the lightweight terrain must shrink to fit, never disappear
+    tcfg(overview_cell_m=5.0, overview_max_cells=2000)  # a fine overview that cannot fit 30 MB of headroom
+    _memory(monkeypatch, used_mb=334.0)  # headroom 420 - 334 - 32 - 24 = 30 MB
+    res = run(ps.connector(n_holes=12, rasters={}))
+    tr = res.terrain_report
+    assert tr["status"] == "READY", tr["message"]
+    ov = next(p for p in json.loads(gzip.decompress(res.terrain_gz))["patches"] if p.get("overview"))
+    assert ov["cell"] > 5.0 and ov["nx"] * ov["ny"] * 160 <= 30 * 1048576
+    assert any("coarsened" in h and "memory" in h for h in tr["hints"])
+    assert res.summary["statuses"]["unified"]["status"] == "MODEL_READY_WITH_TERRAIN"
+
+
+def test_no_memory_headroom_is_a_resource_limit_and_collars_are_still_sampled(tcfg, monkeypatch):
+    _memory(monkeypatch, used_mb=360.0)  # headroom 4 MB < terrain.memory_min_headroom_mb
+    res = run(ps.connector(n_holes=12, rasters={}))
+    tr, s = res.terrain_report, res.summary
+    assert res.ok and tr["status"] == "RESOURCE_LIMIT" and "360.0 MB in use" in tr["message"]
+    cand = tr["dem_candidates"][0]
+    assert cand["name"] == ps.DEM_NAME and cand["first_failed"] == "terrain_read"
+    assert "MEMORY_LIMIT" in next(c for c in cand["checks"] if c["check"] == "terrain_read")["detail"]
+    assert s["run_status"] == "PARTIAL_SUCCESS" and "360.0 MB in use" in s["statuses"]["unified"]["reason"]
+    e = stages(res)["E"]  # a valid DEM whose terrain could not be read: the memory stop, never NOT_NEEDED
+    assert e["status"] == "RESOURCE_LIMIT" and "360.0 MB in use" in e["reason"]
+    # collar elevations were sampled BEFORE the terrain grid: the 2 collars without an RL are recovered anyway
+    assert s["collars_dem_derived"] == 2 and tr["statuses"]["collar_elevation"]["status"] == "RECOVERED"
+
+
 # ----------------------------------------------------------------------------- coverage, CRS, vertical datum
 def test_partial_coverage_fills_only_where_the_dem_has_values(tcfg):
     third = ps.CLUSTERS[2]  # the workload's holes without an RL (every 6th) all lie in the third area

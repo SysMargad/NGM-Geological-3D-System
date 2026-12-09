@@ -114,7 +114,7 @@ panel, first failed check.
 - *One click preserved (§11).* No new prompt. The confirmed CRS applies to every batch, and the CRS question
   is asked once (unchanged v5.0 coordinator).
 
-**Tests.** `tests/test_v51_dem.py` (15) uses `tests/fixtures/production_shape.py`. That fixture is synthetic:
+**Tests.** `tests/test_v51_dem.py` (17) uses `tests/fixtures/production_shape.py`. That fixture is synthetic:
 a virtual 1.3 GB striped DEM served in ranges and computed per range (never held in memory), with values only
 over the survey footprints and the centre between them. It also has an ECW that must never be read, 65
 unrelated project rasters, two other-site DEMs, 72 holes with 12 RLs missing and limited budgets.
@@ -126,6 +126,8 @@ unrelated project rasters, two other-site DEMs, 72 holes with 12 RLs missing and
 - The old single-window root cause; declared and undeclared NoData.
 - Low-priority rasters cannot starve the DEM.
 - Exhausted DEM / collar-sampling / total budgets each give the reported blocking reason.
+- Tight memory makes the overview coarser instead of dropping it. With no memory headroom the terrain is
+  `RESOURCE_LIMIT` with the memory figures, and the collars are still sampled (2/2 recovered).
 - Partial coverage, incompatible CRS, missing vertical datum, compound Baltic 1977 vertical evidence, constant
   vertical offset, unsupported DEM format, and detailed terrain on area selection.
 
@@ -143,7 +145,7 @@ Existing tests were adapted to the overview-first Generate (detail with `area_ho
   - the orthophoto texture is present after the area loads.
 
 **Verification (synthetic data only).**
-- Full suite, one file per command (Windows venv): 555 passed, 4 skipped. The skipped tests are the
+- Full suite, one file per command (Windows venv), after the follow-up fix below: 557 passed, 4 skipped. The skipped tests are the
   confidential-terms check (needs `NGM_CONFIDENTIAL_TERMS`) and 3 real-data tests (need a cloud environment
   with credentials).
 - Browser bench, run locally in Edge: `serve_workload --dem-shape --dem-side 1500 --cluster-m 1000`, with the
@@ -168,6 +170,20 @@ Existing tests were adapted to the overview-first Generate (detail with `area_ho
   - Each of 3 area selections loaded its terrain with the orthophoto texture. Google Maps cases 15/15.
 - Render serves commit 0c2313c: `/healthz` engine 5.1.0, raster terrain and auto-continue on,
   `dem_repositories_configured` 1, Maps off, 83 MB at idle, 0 OOM kills.
+- CI run 48270068759 (commit 5ed0770, docs only; same code) **failed** in `memory`: "the terrain is not drawn
+  in the 3D view".
+  - Generate skipped the overview. Its memory check asked for twice a full 400 × 400 grid, 51 MB of
+    headroom; headroom is 420 − used − 32 (GDAL cache) − 24 (reserve). With about 313 MB or more in use, that
+    failed, although the real grid (about 400 × 262 cells) needed about 17 MB. The green run had been just
+    under that line.
+  - The run reported `PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_UNAVAILABLE`, but its reason was only
+    "DEM COLLARS_ONLY".
+  - Fix:
+    - the overview's memory need is its actual grid, and with too little headroom its cells are made coarser;
+    - a memory stop is `RESOURCE_LIMIT` with the figures;
+    - explicit terrain stage statuses (`RESOURCE_LIMIT`, `UNSUPPORTED_RUNTIME`, `FAILED`) carry the terrain
+      message as their reason;
+    - a valid DEM whose terrain was not read names that reason.
 
 **Not verified.** The fix has not been checked against the real project: that needs a signed-in production
 run. Production terrain success is **not** claimed. On that run, check the *Primary DEM* panel (decision and

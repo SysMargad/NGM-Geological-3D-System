@@ -156,6 +156,18 @@ Existing tests were adapted to the overview-first Generate (detail with `area_ho
     texture. Unified status `MODEL_READY_WITH_TERRAIN`.
   - Memory is not measurable on Windows (no cgroup). The CI job `memory` measures it in the 512 MB container
     with the 1.3 GB striped DEM.
+- CI run 48268919413 (commit 0c2313c): `test`, `docker` and `memory` green. The memory job used the
+  production-shaped 1.296 GB striped DEM (18000 × 18000, values only over the survey footprints) in the
+  deployment image under `--memory=512m`.
+  - The project DEM is the `SELECTED` primary DEM; the ECW reads 0 MB with `ORTHOPHOTO_CONVERSION_REQUIRED`.
+  - Budgets used at Generate: DEM inspection 7.6 MB, collar sampling 12.6 MB, DEM terrain 51.1 MB,
+    orthophoto inspection 1 MB.
+  - 75/75 holes in absolute 3D, 15,300 readings, 12 collar elevations `DEM_DERIVED`.
+  - Memory: Generate peak 365 MB working set (cgroup peak 374 MB); area loads 275–329 MB. No OOM kill, no
+    restart.
+  - Each of 3 area selections loaded its terrain with the orthophoto texture. Google Maps cases 15/15.
+- Render serves commit 0c2313c: `/healthz` engine 5.1.0, raster terrain and auto-continue on,
+  `dem_repositories_configured` 1, Maps off, 83 MB at idle, 0 OOM kills.
 
 **Not verified.** The fix has not been checked against the real project: that needs a signed-in production
 run. Production terrain success is **not** claimed. On that run, check the *Primary DEM* panel (decision and

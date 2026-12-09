@@ -50,26 +50,40 @@ jobs:
         shell: bash  # -eo pipefail: a failing self-test fails the job even through tee
         run: |
           docker run --rm --memory=512m ngm3d:ci python -m ngm3d.cli terrain-check | tee terrain-check.json
-      - name: Server in the image reports terrain capability at /healthz
+      - name: Collar CRS -> WGS84 inside the image (pyproj / PROJ database present)
+        run: |
+          docker run --rm --memory=512m ngm3d:ci python -c "from ngm3d.geo import to_wgs84, check_crs; lon, lat = to_wgs84(32649, [500000.0], [0.0]); assert abs(lon[0] - 111.0) < 1e-7 and abs(lat[0]) < 1e-7, (lon, lat); assert check_crs(32646)['ok'] and not check_crs(5705)['ok']; print('pyproj ok', lon, lat)"
+      - name: Server in the image as on Render (raster-free default, no Maps key) and with the legacy raster switch
         shell: bash
         run: |
           # started exactly as on Render (image CMD, OAuth mode). The image holds no test fixtures, so demo
           # mode cannot run in it; placeholder OAuth settings (not credentials) let the server start -
           # nobody signs in, no Drive request is made, only /healthz is read.
-          docker run -d --name ngm --memory=512m -p 8080:8080 \
-            -e NGM_AUTH_MODE=oauth -e NGM_APPROVED_CLOUD_ENV=true -e NGM_PUBLIC_URL=http://localhost:8080 \
-            -e NGM_ALLOWED_DOMAINS=example.org -e GOOGLE_OAUTH_CLIENT_ID=ci-placeholder.apps.googleusercontent.com \
-            -e GOOGLE_OAUTH_CLIENT_SECRET=ci-placeholder-not-a-secret ngm3d:ci
-          touch health.json
-          for i in $(seq 1 60); do
-            curl -fsS http://127.0.0.1:8080/healthz > health.json 2>/dev/null && \
-              python3 -c "import json,sys; d=json.load(open('health.json')); sys.exit(0 if d.get('terrain') else 1)" && break
-            sleep 2
-          done
+          start() {
+            docker run -d --name ngm --memory=512m -p 8080:8080 "$@" \
+              -e NGM_AUTH_MODE=oauth -e NGM_APPROVED_CLOUD_ENV=true -e NGM_PUBLIC_URL=http://localhost:8080 \
+              -e NGM_ALLOWED_DOMAINS=example.org -e GOOGLE_OAUTH_CLIENT_ID=ci-placeholder.apps.googleusercontent.com \
+              -e GOOGLE_OAUTH_CLIENT_SECRET=ci-placeholder-not-a-secret ngm3d:ci
+          }
+          wait_health() {
+            : > health.json
+            for i in $(seq 1 60); do
+              curl -fsS http://127.0.0.1:8080/healthz > health.json 2>/dev/null && python3 -c "$1" && return 0
+              sleep 2
+            done
+            cat health.json; echo; docker logs ngm 2>&1 | tail -n 20; return 1
+          }
+          # 1. the production default: raster-free, Google Maps not configured until the key is set
+          start
+          wait_health "import json,sys; d=json.load(open('health.json')); sys.exit(0 if d.get('ok') and d['legacy_raster_terrain'] is False and d['maps'] == {'configured': False, 'map_id': False} else 1)"
           cat health.json; echo
-          docker logs ngm 2>&1 | tail -n 20
-          docker stats --no-stream --format "container memory: {{.MemUsage}}" ngm
-          python3 -c "import json,sys; d=json.load(open('health.json'))['terrain']; print(d); sys.exit(0 if d['terrain_enabled'] and d['GTiff_driver'] and d['COG_read_support'] else 1)"
+          docker stats --no-stream --format "container memory (raster-free): {{.MemUsage}}" ngm
+          docker rm -f ngm
+          # 2. the legacy raster terrain workflow (off by default) still has raster support in the image
+          start -e NGM_LEGACY_RASTER_TERRAIN=1
+          wait_health "import json,sys; d=json.load(open('health.json')).get('terrain'); sys.exit(0 if d and d['terrain_enabled'] and d['GTiff_driver'] and d['COG_read_support'] else 1)"
+          python3 -c "import json; print(json.load(open('health.json'))['terrain'])"
+          docker stats --no-stream --format "container memory (legacy raster): {{.MemUsage}}" ngm
           docker rm -f ngm
 
   memory:

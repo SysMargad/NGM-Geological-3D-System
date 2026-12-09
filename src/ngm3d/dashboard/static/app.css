@@ -234,9 +234,11 @@ table.stages td.n { white-space: nowrap; }
 .viewport-wrap.vm-map .vp-hint, .viewport-wrap.vm-g3d .vp-hint, .viewport-wrap.vm-map .vp-info, .viewport-wrap.vm-g3d .vp-info { display: none; }
 .viewport-wrap.vm-map .toolbar [data-cam], .viewport-wrap.vm-g3d .toolbar [data-cam] { display: none; }
 .viewport-wrap.vm-split .vp-title { right: calc(50% + 12px); top: 40px; } /* below the toolbar in the narrow pane */
+.viewport-wrap.vm-split .vp-info { max-width: calc(50% - 24px); } /* the 3D pane's own boxes stay in the left half */
+.viewport-wrap.vm-split .vp-hint { right: calc(50% + 12px); }
 .gm-notice { position: absolute; top: 48px; left: 12px; right: 12px; z-index: 4; max-width: 640px; margin: 0 auto;
   background: rgba(18, 38, 63, .96); border: 1px solid var(--hair); border-left: 3px solid var(--accent); border-radius: 6px;
-  padding: 10px 14px; font-size: 13px; }
+  padding: 10px 14px; font-size: 13px; max-height: calc(100% - 64px); overflow: auto; }
 .gm-notice.err { border-left-color: var(--critical); }
 .gm-notice.warn { border-left-color: var(--warning); }
 .gm-notice p { margin: 4px 0; }

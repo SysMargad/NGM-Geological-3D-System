@@ -161,7 +161,7 @@ def main() -> int:
         try:
             fn(c)
         except Exception as exc:  # noqa: BLE001 - reported as a failed case
-            c.failed.append(f"exception {type(exc).__name__}: {str(exc)[:300]}")
+            c.failed.append(f"exception {type(exc).__name__}: {str(exc)[:1500]}")
         results.append(c)
         print(json.dumps({"case": name, "ok": not c.failed, "checks": len(c.checks), "failed": c.failed,
                           "seconds": round(time.time() - t0, 1)}), flush=True)

@@ -356,6 +356,11 @@
   async function finishRun(res, isRefresh) {
     setBusy(false);
     const d = res.data || {};
+    if (d.ok && typeof d.applied === "string" && d.applied.startsWith("PENDING")) { // a CRS kept for the next import:
+      await loadSession(); renderGmGroup(); // nothing was rebuilt - never reported as applied to the model
+      setStatus("warn", d.message || t("crs_pending_regenerate"));
+      return;
+    }
     if (d.ok) {
       await loadSession();
       if (!isRefresh) S.tab = "discovery"; // show what the run discovered first

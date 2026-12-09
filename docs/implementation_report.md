@@ -114,6 +114,23 @@ load. That is now logged (below).
   - The same workflow passed locally in Edge: the model carries `CONFIRMED_BY_USER` EPSG:32649, terrain
     `DISABLED`, 75 / 75 collars on the map, 15,300 / 15,300 readings and no external request. The memory
     figures are measured only in the container.
+  - CI run 48225821705 (commit fbd78c0), deployment image under `--memory=512m` in Chrome, synthetic
+    workload (container working set):
+
+| Step | Start, MB | Peak, MB |
+|---|---|---|
+| Server idle (with the benchmark's own fixture files) | 127 | — |
+| Import: ends PARTIAL at the 8 s read budget (11,730 readings); EPSG:32649 confirmed during it | 127 | 288 |
+| Continue processing → 15,300 / 15,300 readings; model CRS `CONFIRMED_BY_USER` EPSG:32649 | 265 | 308 |
+| Split view, consent, 75 / 75 collars and 75 traces on the map, map type and element changes (no rebuild) | 244 | 244 |
+
+  - Container `memory.peak` for the whole workflow: **308.8 MB** of 512 MB (v4.8 with terrain: 332.8 MB).
+    `oom_kill` 0, 0 restarts, boot ID unchanged, no request left the runner.
+- The same CI run caught two layout defects that the local runs had missed: the 3D pane's info box
+  covered the consent button in split view, and the `docker` job still expected raster capability by
+  default. Both are fixed. The info box and the navigation hint now stay inside the 3D half, and the map
+  notice scrolls. The `docker` job checks the raster-free default, pyproj / PROJ inside the image, and
+  the legacy raster runtime with the switch on.
 
 **Not verified.**
 - The authenticated production run on the real project. The real project's success is not claimed until

@@ -357,7 +357,9 @@ def test_security_and_cache_headers(start):
     assert health["maps"] == {"configured": False, "enabled": False, "map_id": False}
     assert all(v is None or isinstance(v, (int, float)) or k in ("state", "source", "budget_source")
                for k, v in health["memory"].items())
-    assert set(health["server"]) == {"boot_id", "uptime_s", "started_at", "memory"} and health["sessions"]["persistent"] is False
+    assert set(health["server"]) == {"boot_id", "uptime_s", "started_at", "commit", "memory"}
+    assert health["sessions"]["persistent"] is False
+    assert health["server"]["commit"] is None  # v5.0: the host's RENDER_GIT_COMMIT only (not set here)
     assert isinstance(health["dem_repositories_configured"], int)  # a count - never the links
 
 
@@ -655,3 +657,12 @@ def test_cancel_running_job_keeps_nothing(start):
     code, r = out["r"]
     assert code == 409 and r["error_code"] == "CANCELLED"
     assert a.json("/api/session")[1]["model"] is None
+
+
+def test_healthz_commit_is_a_short_hash_from_the_host_only(monkeypatch):
+    from ngm3d.dashboard.server import _deployed_commit
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "6C940ECAB1234567890ABCDEF1234567890ABCDE")
+    assert _deployed_commit() == "6c940ec"
+    for junk in ("", "main", "not-a-hash; x=1", "abc"):
+        monkeypatch.setenv("RENDER_GIT_COMMIT", junk)
+        assert _deployed_commit() is None

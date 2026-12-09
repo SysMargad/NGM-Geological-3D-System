@@ -155,6 +155,12 @@ def plotly_js_path() -> Path | None:
         return None
 
 
+def _deployed_commit() -> str | None:
+    """Short hash of the deployed commit (Render sets RENDER_GIT_COMMIT); a hex hash only, nothing else."""
+    v = os.environ.get("RENDER_GIT_COMMIT", "").strip().lower()
+    return v[:7] if re.fullmatch(r"[0-9a-f]{7,40}", v) else None
+
+
 def _clean(v: Any, limit: int) -> str:
     return re.sub(r"[\x00-\x1f]", " ", str(v or "")).strip()[:limit]
 
@@ -646,6 +652,9 @@ class Handler(BaseHTTPRequestHandler):
         m = app.memory.snapshot()
         return {"boot_id": app.boot_id, "uptime_s": int(time.time() - app.started_at),
                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(app.started_at)),
+                # v5.0: the deployed commit (short hash from the host's RENDER_GIT_COMMIT), so a deployment is
+                # verified rather than inferred from a restart time; None elsewhere
+                "commit": _deployed_commit(),
                 # v4.8: memory state of the instance (numbers only) - the page tells "memory budget" apart
                 # from a restart, an expired session and a Google sign-in
                 "memory": {k: m.get(k) for k in ("state", "used_mb", "soft_mb", "hard_mb", "container_limit_mb")}}

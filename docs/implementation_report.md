@@ -83,6 +83,21 @@ completeness, QA/QC and diagnostics.
     - a limit hit inside a GDAL read is reported by its own code (e.g. `READ_BUDGET_EXCEEDED`).
   - The same scenario run locally: terrain `READY` at Generate and for all three areas. The DEM was
     row-sampled (265 of 12,074 window rows), reading 66 MB instead of 314 MB.
+- *Area loads within 512 MB (defect found by the second v5.0 CI run).* After a successful Generate, every
+  area selection was refused with `MEMORY_BUDGET`. The server log showed `need_mb=158.5 used_mb=262.4
+  hard_mb=420`.
+  - Cause: an area load rebuilt the whole drillhole model from the packed value tables (856,800 values),
+    next to the model already loaded. Loading another area's terrain does not change that model: the
+    collars, collar CRS and DEM elevations stay the same, because the first terrain run samples every collar.
+  - Fix (`engine.area_reuse`, `_with_terrain`):
+    - an area load unpacks the collar table only, reads that area's terrain and reuses the loaded model;
+    - the summary, discovery checklist and report sections 1 and 7 are refreshed;
+    - the server admits it with `memory.terrain_area_job_mb` (80 MB) on the same `area_reuse` answer.
+  - Edge cases:
+    - DEM values at collars that the model does not have yet → full rebuild, admitted like any rebuild. If
+      that is refused, the model keeps its elevations and the terrain report says so.
+    - A collar CRS confirmed during the load → full admitted rebuild.
+    - A failed area load leaves the loaded model and its terrain unchanged.
 
 **Tests (all synthetic).**
 - New `tests/test_one_click.py` (12):
@@ -98,10 +113,20 @@ completeness, QA/QC and diagnostics.
   - early footprint evidence: offered, not applied, skipped with a stated CRS, off without rasters;
   - striped per-area windows row-sampled, and a budget hit inside a GDAL read reported by its code. Both fail
     on the first v5.0 commit.
+- New `tests/test_area_reuse.py` (8):
+  - an area load unpacks the collar table only, never calls the model build, and returns the same model
+    bytes with more terrain;
+  - a second load chains from it; a full retry, a CRS or a DEM choice still rebuild;
+  - new DEM elevations → admitted rebuild, or refused → elevations kept with a hint;
+  - a CRS confirmed during the load; a failure keeps the model; the report refresh is exact;
+  - the server's estimate follows `area_reuse`.
 - Updated for the new defaults: `test_google_maps`, `test_raster_free`, `test_server`, `test_security`
   (Blueprint keys).
-- Local regression, Windows, Python 3.12, two test files per run: **531 passed, 4 skipped** (535 collected) (real-Drive /
-  platform-only tests).
+- `/healthz` → `server.commit`: the short hash of the deployed commit from Render's `RENDER_GIT_COMMIT`
+  (a hex hash only, otherwise `null`). A deployment can then be verified rather than inferred from a
+  restart time.
+- Local regression, Windows, Python 3.12, two test files per run: **540 passed, 4 skipped** (544 collected). The skipped
+  tests are real-Drive / platform-only.
 - Real browser (Edge, local, synthetic workload: 75 holes, ~160 table files, 15,300 readings × 56 elements,
   every 6th collar without RL, no stated CRS, in-memory DEM, RGB orthophoto GeoTIFF + ECW). Read budget
   forced to 6 s so the import must continue in batches:
@@ -121,7 +146,24 @@ completeness, QA/QC and diagnostics.
   6 batches took 218 s, 1 batch 43 s. The 6 s read budget exists only to force batching; production keeps
   `read_tables.budget_s` 240 s, so a normal project needs one or two batches.
 - Memory is measured only in the container: the CI `memory` job runs the same one-click workflow under
-  `--memory=512m` with the 1.3 GB striped DEM.
+  `--memory=512m` with the 1.3 GB striped DEM. Results of CI run 48250045521 (commit 6c940ec, Chrome, all
+  jobs green):
+
+  | Step | Result | Seconds (page) | Peak used MB (RSS / cgroup) |
+  |---|---|---|---|
+  | Generate once (no further click) | `SUCCESS`, terrain `READY`, 15,300 / 15,300 readings, 75 / 75 holes, 12 DEM-derived collars | 34.3 | 370.3 / 329.3 |
+  | Area 0 selected (not loaded yet) | terrain loaded by the selection; server job 0.7 s | 7.3 | 302.6 / 265.4 |
+  | Area 1 selected (loaded by Generate) | nothing to load | 5.0 | 280.6 / 232.9 |
+  | Area 2 selected (not loaded yet) | terrain loaded by the selection; server job 0.9 s | 7.5 | 280.6 / 235.0 |
+
+  - Baseline 177.5 MB; whole-run cgroup peak 375.1 MB (soft 380 / hard 420 / limit 512).
+  - OOM kills 0, restarts 0, boot ID unchanged.
+  - Orthophoto applied as texture; ECW `DRIVER_UNAVAILABLE`; early CRS confirmed (`CONFIRMED_BY_USER`).
+  - The 20 s read budget was enough on the runner, so the import finished in one batch there. Batching was
+    exercised locally with a 6 s budget (above).
+  - `maps_browser`: 15 / 15 cases.
+  - The previous run (48246214567, commit c56d856) refused all area loads (the defect above); the run before
+    it (48241683424) gave `FLAT_ONLY` (striped windows).
 
 **Source requirements for the real project.**
 - **DEM repository link.** During the v5.0 work `/healthz` on Render showed `dem_repositories_configured: 0`.

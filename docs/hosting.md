@@ -77,6 +77,8 @@ Render sets `RENDER=true` (the approved-cloud marker) and `RENDER_EXTERNAL_URL` 
    ```bash
    curl -fsS https://<service URL>/healthz      # {"ok": true, "template": "NGM-3D-v1"}
    ```
+   `server.commit` is the short hash of the deployed commit (from Render's `RENDER_GIT_COMMIT`): compare
+   it with `git log -1 --format=%h` to confirm that a push was deployed.
    Open the URL, **Sign in with Google** (allowed account), paste a Drive folder link that account
    can open, press **Generate 3D Model**.
 5. Delete the downloaded client JSON from the local computer (or keep it only in a password

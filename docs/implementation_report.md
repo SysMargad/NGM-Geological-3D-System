@@ -83,6 +83,21 @@ reported stages, so the page could not do better.
     - the 2D section: one hole 186 bars, three neighbouring holes 550 bars on the fitted plane, DEM profile
       present, 2D → 3D selection linked.
   - The CI job `memory` repeats the bench in the deployment image under 512 MB.
+- CI run 48324021843 (commit 11a0194): `test` and `docker` green; `memory` **failed** with "the orthophoto is not
+  the terrain texture at Generate".
+  - In the 512 MB container with the 1.3 GB striped DEM, Generate drew the overview terrain without the
+    orthophoto. The run was `PARTIAL_SUCCESS — TERRAIN_READY, ORTHOPHOTO_UNAVAILABLE`.
+  - The `ortho_texture` budget read 0 bytes. The only exit before that read is the memory headroom check, so
+    that check stopped the drape. It measured container memory right after the DEM overview read (Generate
+    peak 364 MB in use, 335 MB container), before the freed heap of that read was handed back.
+  - The stop was also reported wrongly: as `AREA_NOT_SELECTED`, not as a memory stop.
+  - Area loads afterwards were `COMPLETE_SUCCESS` with the texture; no OOM and no restart.
+  - Locally the check never runs (memory is not measurable on Windows), so the local bench passed.
+  - Fix:
+    - the freed heap is handed back (`util.release_memory`) before the check;
+    - a stopped drape is reported as `MEMORY_LIMIT` with the figures, and a failed read as `UNREADABLE` with
+      the reason; `AREA_NOT_SELECTED` is used only when nothing stopped it;
+    - the bench report carries the orthophoto status and note at Generate.
 
 **Limitations.**
 - A server restart still loses every session (RAM only).

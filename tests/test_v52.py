@@ -355,3 +355,34 @@ def test_multi_hole_section_plane_follows_the_collars(bars):
     assert bars["az_ne"] == pytest.approx(45.0)
     assert bars["az_ew"] == pytest.approx(90.0)
     assert bars["az_one"] is None and bars["az_same"] is None  # the chosen azimuth is used instead
+
+
+# ------------------------------------------------------------------ orthophoto drape at Generate: real reason
+@pytest.mark.parametrize("note,status", [
+    ("MEMORY_LIMIT: not draped on the overview - 5 MB needed, 0 MB free (366 MB in use, limit 420 MB)", "MEMORY_LIMIT"),
+    ("UNREADABLE: not draped on the overview - READ_BUDGET_EXCEEDED", "UNREADABLE"),
+])
+def test_an_overview_drape_stop_is_reported_with_its_reason_not_as_area_not_selected(note, status):
+    from ngm3d.terrain.build import TerrainResult, terrain_statuses
+
+    res = TerrainResult(status="READY", rasters=[
+        {"name": "dem.tif", "role": "dem", "status": "OK", "used_for": ["terrain geometry"]},
+        {"name": "ortho.tif", "role": "ortho", "status": "OK", "used_for": [], "note": note}],
+        patches=[{"id": "OV", "overview": True}])
+    o = terrain_statuses(res)["ortho"]
+    assert o["status"] == status and o["file"] == "ortho.tif"
+    assert note.split(" - ", 1)[1] in o["reason"] and "draped when an area is selected" in o["reason"]
+    # once an area's detailed terrain carries the texture, the orthophoto is loaded
+    res.rasters[1]["used_for"] = ["terrain texture"]
+    res.patches.append({"id": "T1"})
+    assert terrain_statuses(res)["ortho"]["status"] == "LOADED"
+
+
+def test_without_a_stop_the_overview_only_orthophoto_waits_for_an_area():
+    from ngm3d.terrain.build import TerrainResult, terrain_statuses
+
+    res = TerrainResult(status="READY", rasters=[
+        {"name": "dem.tif", "role": "dem", "status": "OK", "used_for": ["terrain geometry"]},
+        {"name": "ortho.tif", "role": "ortho", "status": "OK", "used_for": []}],
+        patches=[{"id": "OV", "overview": True}])
+    assert terrain_statuses(res)["ortho"]["status"] == "AREA_NOT_SELECTED"

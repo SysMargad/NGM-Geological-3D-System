@@ -1375,13 +1375,21 @@ class _Builder:
         if not orthos or not bool(self.cfg.get("overview_texture", True)):
             return None
         need_mb = TEXTURE_BYTES_PER_CELL * shape[0] * shape[1] / 1048576
-        lim, rss = plan.get("limit_mb"), memory_mb()[0]
+        lim = plan.get("limit_mb")
+        if lim is not None:
+            # the DEM overview read just ended (its datasets are closed): hand its freed heap pages back before
+            # measuring, so the check sees what is really in use, not the read's high-water mark
+            from ..util import release_memory
+
+            release_memory()
+        rss = memory_mb()[0]
         if lim is not None and rss is not None:
             head = lim - rss - float(plan.get("gdal_cache_mb") or 0) - float(self.cfg.get("memory_reserve_mb", 24))
             if head < need_mb:
                 for r in orthos:
                     r["note"] = (r.get("note") + "; " if r.get("note") else "") + \
-                        f"MEMORY_LIMIT: not draped on the overview - {need_mb:.0f} MB needed, {max(0.0, head):.0f} MB free"
+                        f"MEMORY_LIMIT: not draped on the overview - {need_mb:.0f} MB needed, {max(0.0, head):.0f} MB " \
+                        f"free ({rss:.0f} MB in use, limit {lim:.0f} MB)"
                 self.res.hints.append(f"Orthophoto not draped on the overview terrain: {need_mb:.0f} MB needed, "
                                       f"{max(0.0, head):.0f} MB of memory headroom (elevation colours shown instead).")
                 return None
@@ -1390,8 +1398,14 @@ class _Builder:
                                              self.meta[r["file_id"]]["res"]))
         self.phase("terrain_ortho")
         self.progress("overview texture")
+        k = len(notes)
         with self.budget.purpose("ortho_texture"):
-            return self.mosaic([r["file_id"] for r in best], aoi, transform, shape, collar_crs, "rgb", used, notes)
+            rgb = self.mosaic([r["file_id"] for r in best], aoi, transform, shape, collar_crs, "rgb", used, notes)
+        if rgb is None:  # stated on the orthophoto itself, never shown as "area not selected"
+            why = "; ".join(notes[k:]) or "no orthophoto values over the overview"
+            for r in orthos:
+                r["note"] = (r.get("note") + "; " if r.get("note") else "") + f"UNREADABLE: not draped on the overview - {why}"
+        return rgb
 
     @staticmethod
     def _mask_under(ov: dict, areas: list[dict]) -> None:
@@ -1820,8 +1834,15 @@ def terrain_statuses(res: TerrainResult, collars: pd.DataFrame | None = None) ->
     tex = [r for r in orows if "terrain texture" in (r.get("used_for") or [])]
     conv = [r for r in orows if (r.get("conversion") or {}).get("code") == "ORTHOPHOTO_CONVERSION_REQUIRED"]
     ok_ortho = [r for r in orows if r.get("role") == "ortho" and r.get("status") == "OK"]
+    # v5.2: the overview drape at Generate was stopped (memory headroom) or could not be read - said as such
+    ov_stop = [(r, seg) for r in ok_ortho for seg in (r.get("note") or "").split("; ")
+               if "not draped on the overview" in seg]
     if tex:
         ortho = {"status": "LOADED", "file": tex[0]["name"], "reason": ""}
+    elif ov_stop and any(p.get("overview") for p in res.patches) and not any(not p.get("overview") for p in res.patches):
+        r0, seg = ov_stop[0]
+        ortho = {"status": seg.split(":", 1)[0], "file": r0["name"],
+                 "reason": seg.split(":", 1)[1].strip() + " - the orthophoto is draped when an area is selected"}
     elif ok_ortho and any(p.get("overview") for p in res.patches) and not any(not p.get("overview")
                                                                              for p in res.patches):
         ortho = {"status": "AREA_NOT_SELECTED", "file": ok_ortho[0]["name"],

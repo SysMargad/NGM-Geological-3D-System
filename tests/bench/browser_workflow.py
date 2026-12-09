@@ -377,6 +377,8 @@ def main() -> int:
                          "phases_seen": sorted(x for x in seen["phases"] if x),
                          "steps_ui_shown": seen["steps_ui"], "continue_button_needed": seen["continue_visible"],
                          "ortho_after_generate": (ras.get(wl.ORTHO_NAME) or {}).get("used_for"),
+                         "ortho_status_at_generate": (tr.get("statuses") or {}).get("ortho"),
+                         "ortho_note_at_generate": (ras.get(wl.ORTHO_NAME) or {}).get("note"),
                          "ecw": {k: (ras.get(wl.ECW_NAME) or {}).get(k) for k in ("status", "note", "bytes_read_mb",
                                                                                    "equivalent_of")},
                          "ecw_capability": (tr.get("ecw") or {}).get("status"),
@@ -525,7 +527,8 @@ def main() -> int:
         if ecw.get("bytes_read_mb"):
             errors.append(f"ECW bytes were read: {ecw.get('bytes_read_mb')} MB")
         if not oc.get("ortho_after_generate") or "terrain texture" not in oc["ortho_after_generate"]:
-            errors.append(f"v5.2: the orthophoto is not the terrain texture at Generate: {oc.get('ortho_after_generate')}")
+            errors.append(f"v5.2: the orthophoto is not the terrain texture at Generate: {oc.get('ortho_after_generate')} "
+                          f"- status {oc.get('ortho_status_at_generate')}, note {oc.get('ortho_note_at_generate')}")
         if summ.get("run_status") != "COMPLETE_SUCCESS":
             errors.append(f"v5.2: run status {summ.get('run_status')} / {summ.get('run_label')} (DEM + orthophoto are available)")
         errors.extend(v52_errors(oc.get("v52") or {}, seen))

@@ -98,11 +98,26 @@ reported stages, so the page could not do better.
     - a stopped drape is reported as `MEMORY_LIMIT` with the figures, and a failed read as `UNREADABLE` with
       the reason; `AREA_NOT_SELECTED` is used only when nothing stopped it;
     - the bench report carries the orthophoto status and note at Generate.
+- CI run 48326641677 (commit c09ba1f): `test`, `docker` and `memory` green. The memory job ran the deployment
+  image under `--memory=512m` with the 1.3 GB striped DEM:
+  - Generate `COMPLETE_SUCCESS` in 62 s. All eight stages `COMPLETED`; the orthophoto was `LOADED` as the
+    overview texture (0.8 MB read) and the ECW was `SUPERSEDED_BY_COG` (0 bytes).
+  - 13,581 3D bars in one trace; no data request on element switch. 2D section: 186 bars (one hole), 550
+    (three holes); DEM profile present; linked selection works.
+  - Memory: Generate peak 377 MB in use (cgroup), below the 380 MB soft limit with little margin; 3 area loads
+    320–349 MB, each `COMPLETE_SUCCESS`. No OOM kill, 0 restarts, same boot. Google Maps cases 15/15.
+- Render serves commit c09ba1f: `/healthz` engine 5.2.0, `terrain.ecw.status` `ECW_DECODER_UNAVAILABLE`
+  (driver not in this GDAL build, licence not declared), raster terrain and auto-continue on,
+  `dem_repositories_configured` 1, Maps off, 87 MB in use at idle.
 
 **Limitations.**
 - A server restart still loses every session (RAM only).
 - Native ECW needs the licensed SDK in a private image. A COG copy needs a conversion in an authorised cloud
   environment and an upload approved by the folder owner. Neither is done.
+- Generate peaks at 377 MB on the synthetic workload, just under the 380 MB soft limit. A larger real project
+  may cross it. Above the soft limit no new table file, job or terrain read starts: it is deferred and
+  reported. At the 420 MB hard limit work stops with `MEMORY_BUDGET` and the session is kept. Either way the
+  instance does not run out of memory.
 - No real-data success is claimed until a signed-in production run is checked.
 
 ## v5.1 — Targeted DEM discovery and terrain loading fix (2026-12-09, engine 5.1.0)

@@ -131,6 +131,12 @@ load. That is now logged (below).
   default. Both are fixed. The info box and the navigation hint now stay inside the 3D half, and the map
   notice scrolls. The `docker` job checks the raster-free default, pyproj / PROJ inside the image, and
   the legacy raster runtime with the switch on.
+- CI run 48228707390 (commit 1f13627) passed all three jobs:
+  - `test` and `docker` passed.
+  - `memory` repeated the workflow: container peak 299 MB of 512 MB, `oom_kill` 0, 0 restarts.
+  - The browser suite then passed 15 / 15 cases in Chrome with no external request.
+- Render serves engine 4.9.0 with raster terrain off and the map not configured (no key set yet). The
+  instance idles at 83 MB, `oom_kills` 0.
 
 **Not verified.**
 - The authenticated production run on the real project. The real project's success is not claimed until

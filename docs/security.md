@@ -16,6 +16,8 @@ code only.
 | Server memory, one session (v4.4) | Packed normalised drillhole tables of the loaded model, for *Retry terrain* / *Load terrain* (no file bytes) — at most `server.max_terrain_contexts` sessions per server, `terrain_context_max_mb` each | Dropped with the model, on Clear Session, sign-out, expiry, or when a newer session needs the slot |
 | Server memory, one session (v4.5) | The packed context of an import whose read stage stopped before a model existed (`READ_INCOMPLETE`), for *Continue processing* — same limits as above | Replaced by the next import; dropped on Clear Session, sign-out or expiry |
 | Browser memory, one tab | The model being viewed | Until the tab is closed, **Clear Session** or a new model |
+| Browser memory, one tab (v4.9) | Google Maps imagery / 3D content shown by Google's library, and Google elevation estimates requested by the user — never sent to the server | Until the tab is closed or a new model |
+| Server memory, one session (v4.9) | The user's map consent for the loaded project (a 16-character hash of its source) and the collars' WGS84 positions of the loaded model | With the model / session |
 | Browser `localStorage` | Display preferences only (language, colour scale, point size) | — |
 | Browser `sessionStorage` | The page address to return to after sign-in (removed on return) | Tab |
 | Disk (server), database, bucket, cache, repository, CI artifacts | **Nothing** | — |
@@ -67,6 +69,11 @@ Persistent geological data files created by the system: **0** (enforced by tests
 **Web hardening**
 - CSP (`default-src 'self'`, no inline scripts, `frame-ancestors 'none'`), `X-Frame-Options: DENY`,
   `nosniff`, `no-referrer`, COOP/CORP, Permissions-Policy, HSTS on https.
+- v4.9, only when a Google Maps key is configured: the page's CSP is Google's recommended strict policy —
+  a new random nonce per page response on the page's own scripts, `'strict-dynamic'` so the Maps
+  JavaScript API it loads can run, images / connections / fonts limited to the Google Maps hosts — and the
+  page's `Referrer-Policy` is `strict-origin-when-cross-origin` so Google receives the site's origin (never
+  a path) to check the key's website restriction. API responses stay `no-referrer`.
 - POST requests need the `X-NGM-Request` header, a JSON content type and a same-origin
   `Origin` / `Sec-Fetch-Site`.
 - Data values are inserted into the page with `textContent` / escaping only.
@@ -88,6 +95,21 @@ Persistent geological data files created by the system: **0** (enforced by tests
   request ID and a message with IDs, quoted names, e-mail addresses and links removed. The
   connection test logs the same shape per step. No access token or credential is ever logged.
 
+**Google Maps (v4.9)**
+- The server never calls Google Maps; the browser loads the Maps JavaScript API with a browser key that
+  is restricted to the dashboard's website and to the Maps JavaScript / Elevation APIs
+  (`docs/google_maps_setup.md`). The key lives only in the Render environment; it is given to signed-in
+  users (the page needs it) and never by `/healthz` or to a signed-out browser.
+- Before anything is requested from Google, the signed-in user confirms that showing the project
+  location on Google Maps is authorised (per project source and session; another project asks again).
+- Given to Google: the map area viewed (project location), and — only when the user asks for elevation
+  estimates — the positions of those collars. Never given: pXRF values, drillhole names, element names,
+  sample data or Drive links. Markers, names and colours are drawn by the page itself; Google 3D markers
+  carry no names (tested by inspecting every option handed to the API in a real browser).
+- Nothing from Google is stored, cached or used to build terrain; Google attribution is never hidden.
+- Page error reports (`POST /api/client-error`) are logged as fixed tokens only (step, kind, endpoint name,
+  HTTP status, exception class, code); anything else is logged as `invalid`; 50 per session.
+
 **Drive**
 - Read-only scope; the connector uses only `files.get`, `files.list`, `export_media`, `get_media`
   and, in the connection test, `about.get` (tested). The connection test reads metadata and the
@@ -101,7 +123,8 @@ Persistent geological data files created by the system: **0** (enforced by tests
 - The master-project listing reads metadata only; it does not enter budget/finance/contract
   folders and drops photos, video and audio from the listing (metadata only, since v4.3 after the
   request rather than in the query), so unrelated content is not downloaded.
-- Rasters (DEM, orthophoto) are read with HTTP `Range` requests (`get_media`) through a
+- v4.9: by default no raster is listed or read (legacy switch `NGM_LEGACY_RASTER_TERRAIN`). With the
+  legacy switch on, rasters (DEM, orthophoto) are read with HTTP `Range` requests (`get_media`) through a
   read-only rasterio opener: no `/vsicurl` URL with a token, no file on disk. A write-mode open
   (e.g. GDAL trying to save a `.aux.xml`) is refused by the opener. Each run has a byte budget,
   a deadline and cancellation. Rasters are clipped to the drillhole areas and decimated; only

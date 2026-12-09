@@ -48,6 +48,7 @@ from .discovery.scope import TIER_PRIORITY, relevant_file
 from .discovery.tables import timed
 from .discovery.targeted import Plan, TargetedScope, TerrainScope, is_terrain_file
 from .discovery.targeted import locate as locate_drilling
+from .geo.wgs84 import decimate
 from .models import Issue, SourceFile
 from .normalization import (Overrides, detect_crs, normalize_collars, normalize_intervals, normalize_pxrf_tables,
                             normalize_surveys, unit_hints)
@@ -303,6 +304,35 @@ def _with_crs(req: "ProcessRequest", crs: dict[str, Any]) -> "ProcessRequest":
     return dataclasses.replace(req, mapping=mapping)
 
 
+def raster_terrain_disabled() -> TerrainResult:
+    """v4.9 default: project rasters are not used - the geographical view is Google Maps in the browser."""
+    return TerrainResult(status="DISABLED", message="Project DEM / orthophoto files are not read (v4.9): the "
+                                                    "geographical view is Google Maps satellite imagery in the browser.")
+
+
+def _apply_late_crs(tables: dict[str, Any], ctx: dict[str, Any]) -> bool:
+    """A collar CRS the user confirmed while this import ran (session only) - applied to the model's tables
+    unless the same EPSG is already applied. Returns True when the CRS changed."""
+    prov = ctx.get("crs_provider")
+    if prov is None:
+        return False
+    try:
+        confirmed = prov()
+    except Exception:  # noqa: BLE001 - a session callback never breaks processing
+        return False
+    if not confirmed or not confirmed.get("epsg"):
+        return False
+    cur = tables.get("crs") or {}
+    if cur.get("status") == "CONFIRMED_BY_USER" and cur.get("epsg") == int(confirmed["epsg"]):
+        return False
+    if cur.get("epsg") and cur.get("status") == "STATED_IN_SOURCE" and cur.get("epsg") == int(confirmed["epsg"]):
+        return False
+    ctx["req"] = _with_crs(ctx["req"], confirmed)
+    ctx["ov"] = Overrides.from_dict(ctx["req"].mapping)
+    tables["crs"] = detect_crs([], ctx["req"].mapping["crs"])
+    return True
+
+
 def _crs_evidence(disc: DiscoveryResult) -> list[str]:
     """What the collar and survey tables state about their coordinate system: preamble, headers,
     file / folder names, notes or metadata sheets, and values of CRS-like columns."""
@@ -335,7 +365,7 @@ def _early_info(disc: DiscoveryResult, ov: Overrides, ctx: dict[str, Any]) -> di
     return {"collar_tables": len(disc.by_kind("collar")), "crs": {k: crs.get(k) for k in ("status", "epsg", "text")},
             "crs_evidence": [str(x)[:120] for x in (crs.get("evidence") or [])[:4]],
             "needs_crs_confirmation": not crs.get("epsg"),
-            "repository": {"configured": len(repository_urls()),
+            "repository": {"configured": len(repository_urls()) if config.legacy_raster_terrain() else 0,
                            "searched": bool(ctx.get("repository_scanned")),
                            "statuses": [r.get("status") for r in rep.get("repositories") or []],
                            "projects": [p.get("name") for p in rep.get("projects") or []]},
@@ -846,7 +876,7 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
     # tables before the long pXRF reading - the collar CRS can then be confirmed while pXRF is read
     early_ctx: dict[str, Any] = {"root": root, "req": req, "files": files, "file_classes": dict(sel.classes),
                                  "terrain_files": [f for f in files if is_terrain_file(f)] + list(plan.loose_files)}
-    if repository_urls():
+    if repository_urls() and config.legacy_raster_terrain():  # v4.9: legacy raster workflow only
         clock.start("dem_precheck")
         try:
             _scan_dem_repositories(connector, early_ctx, step, clock)
@@ -917,12 +947,20 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
         ctx["terrain_files"] += [f for f in early_ctx["terrain_files"] if f.file_id not in seen]
 
     # C: the drillhole + pXRF model, published before any terrain work
-    candidates = bool(terrain_roots) or any(is_raster(f) for f in ctx["terrain_files"]) or bool(repository_urls())
-    pending = TerrainResult(status="PENDING" if candidates else "NO_TERRAIN",
-                            message="Terrain is searched and read after the drillhole model is shown." if candidates
-                            else "No raster (DEM, DSM or orthophoto) was found under the folder.")
-    if not candidates:
-        pending.dem_diagnosis = dem_diagnosis(pending, 0, False)
+    legacy = config.legacy_raster_terrain()
+    candidates = legacy and (bool(terrain_roots) or any(is_raster(f) for f in ctx["terrain_files"])
+                             or bool(repository_urls()))
+    if not legacy:  # v4.9: project rasters are never read - Google Maps in the browser is the geographical view
+        pending = raster_terrain_disabled()
+    else:
+        pending = TerrainResult(status="PENDING" if candidates else "NO_TERRAIN",
+                                message="Terrain is searched and read after the drillhole model is shown." if candidates
+                                else "No raster (DEM, DSM or orthophoto) was found under the folder.")
+        if not candidates:
+            pending.dem_diagnosis = dem_diagnosis(pending, 0, False)
+    # v4.9: a collar CRS confirmed while the tables were normalised is applied before the model is built
+    # (v4.8 applied it only at the terrain stage - without terrain the model kept CRS UNKNOWN)
+    _apply_late_crs(tables, ctx)
     step("qaqc_xyz")
     built = _finish(tables, pending, ctx)
     step("build_model")
@@ -964,21 +1002,20 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
                     diag_id: str, t0: float, area: str | None, retain: bool,
                     previous: TerrainResult | None = None) -> ModelResult:
     incomplete: list[str] = ctx["incomplete"]
-    prov = ctx.get("crs_provider")
-    if prov is not None and not tables["crs"].get("epsg"):  # confirmed while the import was running
-        confirmed = prov()
-        if confirmed and confirmed.get("epsg"):
-            ctx["req"] = _with_crs(ctx["req"], confirmed)
-            ctx["ov"] = Overrides.from_dict(ctx["req"].mapping)
-            tables["crs"] = detect_crs([], ctx["req"].mapping["crs"])
-            ctx["crs_late"] = True
+    if _apply_late_crs(tables, ctx):  # confirmed while the import was running
+        ctx["crs_late"] = True
     frames = ctx.pop("packed_frames", None)
     if retain and frames is None and built is None:
         # v4.8: a rebuild (Continue / terrain): packed before the model is built - not on top of it
         frames = _pack_frames(tables) or False
         release_memory()
     try:
-        if not clock.can_start_terrain():
+        if not config.legacy_raster_terrain():
+            # v4.9: no raster is listed, inspected or read (Google Maps in the browser); a Continue / CRS rebuild
+            # only rebuilds the drillhole model
+            terrain = raster_terrain_disabled()
+            st.skipped_stages = []
+        elif not clock.can_start_terrain():
             incomplete += ["D", "E", "F", "G"]
             st.skipped_stages = ["D", "E", "F", "G"]
             terrain = previous or TerrainResult(
@@ -1883,6 +1920,14 @@ def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict
                    f"{a.get('collars_dem_derived', 0)} DEM-derived elevations"},
         {"key": "model", "state": "done" if status == "MODEL_READY" else "missing", "count": None, "detail": status},
     ]
+    if terrain.status == "DISABLED":  # v4.9: rasters are not part of the workflow - never "missing"
+        steps = [x for x in steps if x["key"] not in ("dem", "ortho", "terrain")]
+        keys = [x["key"] for x in steps]
+        steps.insert(keys.index("holes") if "holes" in keys else len(steps), {
+            "key": "map", "state": "done" if crs.get("epsg") else "warning", "count": None,
+            "detail": ("Google Maps (browser): collars placed from " + f"EPSG:{crs['epsg']}" if crs.get("epsg") else
+                       "Google Maps (browser): the collar CRS is needed to place the drillholes on the map - "
+                       "confirm the EPSG code") + "; project DEM / orthophoto files are not read"})
     listing = {k: v for k, v in listing.items() if k not in ("access_issues", "file_tiers", "paths")}
     return {"source_type": root.source_type, "steps": steps, "listing": listing, "access_issues": access or [],
             "run_status": run_status}
@@ -1897,9 +1942,27 @@ def _geo_context(built: dict) -> dict[str, Any]:
         if r["Easting"] is not None and r["Northing"] is not None and pd.notna(r["Easting"]) and pd.notna(r["Northing"]):
             z = r["Elevation"] if r["Elevation"] is not None and pd.notna(r["Elevation"]) else None
             mode = "abs" if r["Included_Absolute_3D"] else "rel" if r["Relative_Preview_Only"] else "none"
+            zsrc = r.get("Elevation_Source") if hasattr(r, "get") else None
             holes.append({"id": r["Hole_ID"], "e": float(r["Easting"]), "n": float(r["Northing"]),
-                          "z": float(z) if z is not None else None, "mode": mode})
-    return {"crs": built["crs"], "holes": holes}
+                          "z": float(z) if z is not None else None, "mode": mode,
+                          "zsrc": zsrc if isinstance(zsrc, str) else None})
+    return {"crs": built["crs"], "holes": holes, "traces": _trace_xy(built.get("traces"))}
+
+
+def _trace_xy(traces: pd.DataFrame | None) -> dict[str, list[list[float]]]:
+    """v4.9: the plan projection of each drillhole trace (easting / northing, decimated) for the browser map -
+    a surface projection, never an underground position."""
+    if traces is None or not len(traces) or not {"Hole_ID", "Easting", "Northing"} <= set(traces.columns):
+        return {}
+    limit = int(config.maps_settings({}).get("trace_points_per_hole") or 60)
+    t = traces[traces["Easting"].notna() & traces["Northing"].notna()]
+    if "Depth_m" in t.columns:
+        t = t.sort_values(["Hole_ID", "Depth_m"])
+    out: dict[str, list[list[float]]] = {}
+    for hid, g in t.groupby("Hole_ID", sort=False):
+        pts = [[round(float(e), 2), round(float(n), 2)] for e, n in zip(g["Easting"], g["Northing"])]
+        out[str(hid)] = decimate(pts, limit)
+    return out
 
 
 def _no_model_reasons(disc: DiscoveryResult, built: dict, summary: dict) -> list[str]:

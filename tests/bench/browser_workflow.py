@@ -5,7 +5,13 @@ memory sampled throughout (v4.8). SYNTHETIC workload only (tests.bench.serve_wor
 
 Steps, as a user does them: open the page -> paste the folder link -> Generate -> confirm the collar
 EPSG while the import runs (the collar table states none) -> Continue processing until every file is
-read -> terrain (retry if needed) -> load the terrain of two more areas -> read the model.
+read -> then
+  v4.9 default (raster-free): the satellite map in split view - consent, collars placed from the confirmed
+      EPSG (the Maps JavaScript API is replaced by tests/bench/google_maps_stub.js: nothing reaches Google)
+      -> map type / element changes; the model must carry the confirmed CRS (the v4.8 production defect
+      was a confirmed CRS with a model showing CRS UNKNOWN), terrain DISABLED, no DEM read;
+  --legacy-terrain (v4.8): terrain (retry if needed) -> load the terrain of two more areas;
+-> read the model.
 
 Memory comes from the server's /healthz (container cgroup: working set, memory.peak) every second and,
 with --container, from `docker inspect` at the end (OOMKilled, restarts). The run fails when the
@@ -25,6 +31,8 @@ import urllib.request
 from typing import Any
 
 from tests.fixtures import workload as wl
+
+STUB = (__import__("pathlib").Path(__file__).with_name("google_maps_stub.js")).read_text(encoding="utf-8")
 
 
 class Sampler(threading.Thread):
@@ -107,6 +115,7 @@ def main() -> int:
     ap.add_argument("--max-peak-mb", type=float, default=480.0)
     ap.add_argument("--step-timeout", type=float, default=1500.0)
     ap.add_argument("--areas", type=int, default=2, help="additional area terrain requests")
+    ap.add_argument("--legacy-terrain", action="store_true", help="the v4.8 raster terrain workflow")
     a = ap.parse_args()
 
     from playwright.sync_api import sync_playwright
@@ -147,7 +156,19 @@ def main() -> int:
     t_start = time.time()
     with sync_playwright() as p:
         browser = p.chromium.launch(channel=a.channel, headless=True)
-        page = browser.new_page()
+        ctx = browser.new_context()
+        external: list[str] = []
+
+        def route(r):  # the Maps JavaScript API -> local stub; nothing else leaves the runner
+            url = r.request.url
+            if url.startswith("https://maps.googleapis.com/maps/api/js?"):
+                return r.fulfill(status=200, content_type="text/javascript", body=STUB)
+            if url.startswith(base.rstrip("/")):
+                return r.continue_()
+            external.append(url.split("?")[0])
+            return r.abort()
+        ctx.route("**/*", route)
+        page = ctx.new_page()
         page.on("dialog", lambda d: d.accept())  # the EPSG confirmation dialog
         page.goto(base)
         page.wait_for_selector("#fUrl")
@@ -165,21 +186,56 @@ def main() -> int:
 
         s = session(page)
         m = s.get("model") or {}
-        if not crs_done["v"] and visible(page, "#crsEpsg"):  # confirmed after the import instead
-            def crs_after():
-                page.fill("#crsEpsg", str(wl.EPSG))
-                page.click("#btnCrsConfirm")
-            step("crs_confirm", crs_after)
-            crs_done["v"] = True
-        elif (m.get("summary") or {}).get("terrain_status") != "READY" and visible(page, "#btnTerrain"):
-            step("terrain_retry", lambda: page.click("#btnTerrain"))
+        map_info: dict[str, Any] = {}
+        if not a.legacy_terrain:
+            if not crs_done["v"] and visible(page, "#gmSEpsg"):  # confirmed after the import instead (map group)
+                def crs_after_map():
+                    page.fill("#gmSEpsg", str(wl.EPSG))
+                    page.click("#gmSCrsBtn")
+                step("crs_confirm", crs_after_map)
+                crs_done["v"] = True
 
-        areas = page.evaluate("() => Array.from(document.querySelectorAll('#cArea option')).map(o => o.value)")
-        for v in [x for x in areas if x != ""][: a.areas]:
-            page.select_option("#cArea", v)
-            time.sleep(0.5)
-            if visible(page, "#btnTerrain"):
-                step(f"terrain_area_{v}", lambda: page.click("#btnTerrain"))
+            def show_map():
+                page.click("#cViewMode button[data-vm=split]")
+                page.wait_for_selector("#gmConsentChk", timeout=60_000)
+                page.check("#gmConsentChk")
+                page.click("#gmConsentBtn")
+            step("map_consent", show_map)
+            smp.step = "map_draw"
+            placed = page.evaluate("async () => (await (await fetch('api/map')).json()).holes.length")
+            t_map = time.time()
+            while time.time() - t_map < 120 and page.evaluate("() => document.querySelectorAll('#gmCanvas .gm-dot').length") != placed:
+                time.sleep(0.5)
+            dots = page.evaluate("() => document.querySelectorAll('#gmCanvas .gm-dot').length")
+            v0 = session(page)["model"]["model_version"]
+            page.click("#cMapType button[data-mt=hybrid]")
+            opts = page.evaluate("() => Array.from(document.querySelectorAll('#cElement option')).map(o => o.value)")
+            for el in opts[1:4]:  # recolour the map by other elements (browser only)
+                page.select_option("#cElement", el)
+                time.sleep(0.5)
+            page.click("#cMapType button[data-mt=satellite]")
+            time.sleep(1.0)
+            mp = page.evaluate("async () => { const r = await (await fetch('api/map')).json(); return {status: r.status, epsg: r.crs.epsg, holes: r.holes.length, traces: Object.keys(r.traces).length}; }")
+            map_info = {"placed": placed, "dots": dots, **mp, "model_version_unchanged": session(page)["model"]["model_version"] == v0,
+                        "notice": page.evaluate("() => { const n = document.getElementById('gmNotice'); return n.hidden ? '' : n.textContent.slice(0, 160); }"),
+                        "external_requests": sorted(set(external))}
+            print(json.dumps({"map": map_info}), flush=True)
+        else:
+            if not crs_done["v"] and visible(page, "#crsEpsg"):  # confirmed after the import instead
+                def crs_after():
+                    page.fill("#crsEpsg", str(wl.EPSG))
+                    page.click("#btnCrsConfirm")
+                step("crs_confirm", crs_after)
+                crs_done["v"] = True
+            elif (m.get("summary") or {}).get("terrain_status") != "READY" and visible(page, "#btnTerrain"):
+                step("terrain_retry", lambda: page.click("#btnTerrain"))
+
+            areas = page.evaluate("() => Array.from(document.querySelectorAll('#cArea option')).map(o => o.value)")
+            for v in [x for x in areas if x != ""][: a.areas]:
+                page.select_option("#cArea", v)
+                time.sleep(0.5)
+                if visible(page, "#btnTerrain"):
+                    step(f"terrain_area_{v}", lambda: page.click("#btnTerrain"))
 
         smp.step = "model_fetch"
         size = page.evaluate("async () => { const r = await fetch('api/model'); return r.ok ? (await r.arrayBuffer()).byteLength : -r.status; }")
@@ -217,6 +273,8 @@ def main() -> int:
                                           "readings_total", "readings_valid", "collars_dem_derived",
                                           "terrain_dem_used")},
         "boot_unchanged": boot0 is not None and boot0 == boot1,
+        "mode": "legacy_raster_terrain" if a.legacy_terrain else "raster_free_google_maps",
+        "crs": (final.get("model") or {}).get("crs"), "map": map_info,
         # baseline: the idle server with the benchmark's own fixture files in memory (not in production)
         "baseline_used_mb": smp.peak("start"),
         "peak_used_mb": peak_used,  # sampled working set (what an out-of-memory kill is decided on)
@@ -237,8 +295,20 @@ def main() -> int:
         errors.append(f"container: {docker}")
     if summ.get("readings_total") != exp["readings"]:
         errors.append(f"readings {summ.get('readings_total')} != {exp['readings']} (a valid measurement was lost)")
-    if summ.get("terrain_status") != "READY":
+    if a.legacy_terrain and summ.get("terrain_status") != "READY":
         errors.append(f"terrain {summ.get('terrain_status')}")
+    if not a.legacy_terrain:
+        crs = (final.get("model") or {}).get("crs") or {}
+        if summ.get("terrain_status") != "DISABLED" or summ.get("terrain_dem_used"):
+            errors.append(f"raster-free run read terrain: {summ.get('terrain_status')} {summ.get('terrain_dem_used')}")
+        if crs.get("epsg") != wl.EPSG or crs.get("status") != "CONFIRMED_BY_USER":
+            errors.append(f"the confirmed EPSG:{wl.EPSG} is not the model's CRS: {crs}")
+        if map_info.get("status") != "OK" or not map_info.get("placed") or map_info.get("dots") != map_info.get("placed"):
+            errors.append(f"map: {map_info}")
+        if not map_info.get("model_version_unchanged"):
+            errors.append("a map type / element change rebuilt the model")
+        if map_info.get("external_requests"):
+            errors.append(f"requests leaving the runner: {map_info['external_requests']}")
     if not (isinstance(size, int) and size > 0):
         errors.append(f"model fetch {size}")
     if int((docker.get("cgroup_events") or {}).get("oom_kill", 0)):

@@ -1,5 +1,126 @@
 # Implementation report
 
+## v4.9 — Google Maps in the browser, no Drive DEM / orthophoto, confirmed CRS fix (2026-12-09, engine 4.9.0)
+
+**Reported in production (v4.8).** The collar CRS EPSG:32649 was confirmed early and accepted, but the
+loaded model showed `CRS UNKNOWN` and the page said the model could not be loaded (memory 231 / 512 MB, so
+not a memory refusal).
+
+**Root cause (two defects, both reproduced).**
+1. *Server: the confirmed CRS never reached the model.* The engine reads a CRS confirmed during the import
+   in two places. The first is just before normalisation. The second (v4.7/v4.8) was only inside the
+   terrain stage, and that stage runs only when terrain candidates exist. A CRS confirmed while the tables
+   were normalised or the model was built therefore stayed in the session as "accepted" while the model
+   kept `UNKNOWN`. Without terrain candidates (always the case from v4.9) it was never applied.
+   `tests/test_raster_free.py::test_crs_confirmed_after_the_early_check_reaches_the_model[normalise]`
+   fails on the v4.8 logic and passes now.
+2. *Page: one failing drawing step made the whole model "not loaded".* `loadModel` treated every exception
+   as a load failure, including drawing errors in a single panel. Example: `Math.min(...array)` raises
+   `RangeError` on a large array, such as a terrain mesh. The pending-CRS follow-up after a run was then
+   skipped as well.
+
+The server log cannot show which of the two the production user hit: v4.8 logged no step of the page's
+load. That is now logged (below).
+
+**Fix.**
+- The engine applies a CRS confirmed at any point before the model is built (`engine._apply_late_crs`).
+- A CRS confirmed later, while the model is being built, is returned with the run (`crs_pending`). The page
+  then rebuilds the model from session memory with it: new job kind `crs`, no Google Drive request, no file
+  re-read. The confirmed CRS stays in the session mapping for every later operation (Continue, refresh,
+  rebuild). A CRS corrected by the user replaces the previous one and is never mixed with it.
+- The page loads the model step by step. Each panel draws inside its own guard, so a failed panel is
+  reported and the model stays. `Math.min/max(...array)` spreads are removed.
+- A load failure names the step, the endpoint, the HTTP status, the server's error code and a diagnostic
+  ID, with an action. `POST /api/client-error` logs one line of fixed tokens only: step, kind, endpoint
+  name, HTTP status, exception class and code. Free text is rejected, the log has no message text, and
+  reports are limited to 50 per session.
+
+**Raster terrain removed from the normal workflow.**
+- `terrain.legacy_raster_enabled: false`, overridable with env `NGM_LEGACY_RASTER_TERRAIN=1`.
+- By default the import lists no DEM repository and reads no DEM, orthophoto, ECW or GeoTIFF (not even its
+  metadata). It builds no raster mesh and runs no GDAL start-up probe. `NGM_DEM_REPOSITORY_URLS` is ignored.
+- Terrain status is `DISABLED`. The discovery checklist shows a "Map (Google)" step instead of DEM /
+  orthophoto / terrain, so they are never reported as "missing".
+- `POST /api/terrain` answers `409 LEGACY_TERRAIN_DISABLED` without touching the model. With a CRS it
+  runs the `crs` rebuild.
+- The legacy code is unchanged and isolated; the existing tests run it (`tests/conftest.py` sets the
+  switch on for them).
+
+**Google Maps (browser only).**
+- *Server:* `src/ngm3d/geo/wgs84.py` converts collar coordinates and the surface projection of each hole
+  trace to WGS84 with pyproj (PROJ). It accepts any horizontal EPSG code: tested 32646–32649 and 4326, none
+  hardcoded. A position outside the CRS's area of use (0.5° margin) is reported (`OUTSIDE_CRS_AREA`) and
+  never moved. Without a stated or confirmed EPSG nothing is placed (`CRS_REQUIRED`, form in the map pane).
+  `GET /api/map` serves only positions, Z, Z status and trajectory mode per hole; no pXRF value.
+- *Page:* Maps JavaScript API loaded on demand with env `NGM_GOOGLE_MAPS_API_KEY` (browser key, served to
+  signed-in users only).
+  - View modes: geological 3D, satellite (default) / hybrid map, split, Google 3D.
+  - Collars are drawn by the page as its own markers, coloured by the selected element's hole maximum under
+    the current filters, with names and an open marker where Z is unknown. Hole traces, area bounds
+    (click = area filter) and legend.
+  - Selection is synchronised both ways (map click ↔ geological focus) and the map pans to a hole selected
+    in the 3D viewer.
+  - Map type, zoom, camera, element and filter changes restyle the map only: no request, no rebuild.
+  - Errors are shown in the map pane only and never touch the model: missing key, refused key
+    (`gm_authFailure`), load error, timeout, CSP block (listed), Google 3D unavailable.
+- *Privacy:*
+  - The user confirms once per project and session that showing the project location on Google Maps is
+    authorised. Nothing is requested from Google before that.
+  - No drillhole name or geological value is given to the Maps API objects; Google 3D markers carry no
+    names.
+  - The page's referrer policy sends Google the origin only. The CSP is nonce-based (`strict-dynamic`) when
+    a key is configured, and unchanged otherwise.
+- *Elevation (`MEASURED` / `GOOGLE_ELEVATION_ESTIMATED` / `UNKNOWN`):*
+  - Estimates only on the user's request, in batches of 256 positions; only the unknown collars are sent
+    unless the user asks for a comparison.
+  - Kept in the page's memory only: never posted to the server, never stored, never used in the 3D model.
+    Measured values are never replaced.
+  - Labelled not survey-grade. The vertical datum is not assumed (no Baltic 1977 assumption), so the
+    absolute 3D model never mixes it with project elevations. The optional comparison with measured collars
+    shows an indicative median offset only.
+- *Google 3D, investigated:*
+  - Google's billing documentation lists it as "3D Maps in Maps JavaScript API" (SKU Immersive Maps).
+  - Google states that where no photorealistic 3D mesh exists it shows satellite imagery draped over
+    terrain. Its 3D overview example loads the `beta` channel; the dashboard uses `weekly` by default and
+    `NGM_GOOGLE_MAPS_VERSION` can change it.
+  - When the 3D library or element is missing, fails or never becomes steady (30 s), the page falls back to
+    the 2D satellite map automatically.
+  - Overlays are clamped to the ground surface (collars and trace projections). Underground geometry is
+    never drawn there: Google's absolute altitude is EGM96 / mean sea level while the collars use the
+    project datum. The geological 3D pane stays the underground model.
+  - **Not verified at the project location**: that needs the real key and a signed-in run.
+- *Setup and cost:* `docs/google_maps_setup.md`. Official prices read on 2026-12-09:
+  - Dynamic Maps: 10,000 free map loads / month, then USD 7.00 / 1,000.
+  - Immersive Maps (3D): 5,000 free, then USD 7.00 / 1,000.
+  - Elevation: 5,000 free, then USD 5.00 / 1,000.
+  - These free caps replaced the USD 200 credit on 1 March 2025.
+  - The guide also covers quotas, budget alerts and key restrictions. No paid service was activated and
+    the hosting plan is unchanged.
+
+**Tests.**
+- New: `tests/test_raster_free.py` (10), `tests/test_google_maps.py` (11), `tests/test_wgs84.py` (12).
+- Every existing test file passes unchanged, apart from `/healthz` gaining two keys.
+- `tests/bench/maps_browser.py` runs the page in a real browser. The Maps JavaScript API is replaced by a
+  local stub (`tests/bench/google_maps_stub.js`), so nothing reaches Google and no key is needed. 15 cases
+  passed locally in Edge: missing key, consent before any Google request, privacy of what is handed to the
+  API, synchronised selection, missing elevation, elevation estimate and quota/denied errors, map type /
+  element changes without a rebuild, Google 3D surface overlays, 3D missing / rejected / silent → 2D
+  fallback, refused key, load error + retry, and session continuity after a reload.
+- CI job `memory` now runs raster-free under `--memory=512m`:
+  - Import of the synthetic workload with EPSG:32649 confirmed during the import (the production case),
+    Continue, consent, then map type / element changes.
+  - It fails on a model without the confirmed CRS, a map not drawn, a rebuild on a map change, an OOM kill,
+    a restart or a peak ≥ 480 MB.
+  - The same workflow passed locally in Edge: the model carries `CONFIRMED_BY_USER` EPSG:32649, terrain
+    `DISABLED`, 75 / 75 collars on the map, 15,300 / 15,300 readings and no external request. The memory
+    figures are measured only in the container.
+
+**Not verified.**
+- The authenticated production run on the real project. The real project's success is not claimed until
+  it is done.
+- Google 3D at the project location (needs the key).
+- The CI secret `NGM_CONFIDENTIAL_TERMS` (still missing).
+
 ## v4.8 — Instance restart diagnosis, container memory budget, memory-safe terrain (2026-12-08, engine 4.8.0)
 
 **Reported in production (v4.7, diagnostic 07079448).** A signed-in run: sign-in, early check

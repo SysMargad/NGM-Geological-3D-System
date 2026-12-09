@@ -1,4 +1,4 @@
-# CLAUDE.md — working on the NGM Geological 3D Dashboard (v4, live Drive, zero persistence)
+# CLAUDE.md — working on the NGM Geological 3D Dashboard (v4, live Drive, zero persistence, Google Maps)
 
 ## Non-negotiable rules
 - **Zero persistent geological data.** No archive, versions, Parquet/CSV outputs, registry,
@@ -78,6 +78,19 @@
   deployment image under `--memory=512m` by the CI job `memory`, driven in Chrome by
   `browser_workflow.py`; the 1.3 GB DEM is written to the runner's temp dir, never committed).
   Tests: `tests/test_memory_budget.py`, `tests/test_compact_tables.py`.
+- v4.9: Google Maps in the BROWSER (`static/app.js` map module; key from env `NGM_GOOGLE_MAPS_API_KEY`,
+  served by `/api/maps-config` to signed-in users only; nonce CSP + origin referrer only when a key is set);
+  the server never calls Google Maps - `geo/wgs84.py` converts collars / trace projections to WGS84 with
+  pyproj for `/api/map`. Raster terrain is LEGACY and off (`config.legacy_raster_terrain()`, env
+  `NGM_LEGACY_RASTER_TERRAIN`; `tests/conftest.py` turns it on for the old tests): no DEM listing or read,
+  terrain `DISABLED`. A late confirmed CRS is applied before the model is built (`engine._apply_late_crs`)
+  or returned as `crs_pending` → job kind `crs` rebuilds from session memory (`_Offline` connector).
+  Map rules: consent per project before any Google request; never hand hole names / pXRF values to Google
+  objects; never store, cache or build terrain from Google content; never hide attribution; Google
+  elevations = `GOOGLE_ELEVATION_ESTIMATED`, page memory only, never in the model; Google 3D = surface
+  overlays only, 2D fallback. Page errors → `/api/client-error` (fixed tokens only). Tests:
+  `tests/test_raster_free.py`, `tests/test_google_maps.py`, `tests/test_wgs84.py`; real browser with a
+  stub Maps API: `python -m tests.bench.maps_browser --channel msedge`. Setup: `docs/google_maps_setup.md`.
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

@@ -54,6 +54,9 @@ exist only in Render, never in the repository):
 | `NGM_ALLOWED_DOMAINS` | company e-mail domain(s), comma separated | config |
 | `NGM_ALLOWED_EMAILS` | optional individual accounts, comma separated (may be left empty if domains are set) | config |
 | `NGM_PUBLIC_URL` | **not needed** — Render's `RENDER_EXTERNAL_URL` is used; set only for a custom domain | config |
+| `NGM_GOOGLE_MAPS_API_KEY` | v4.9: Google Maps **browser** key restricted to this site and to the Maps JavaScript (+ Elevation) API — see [google_maps_setup.md](google_maps_setup.md). Optional: without it the dashboard runs without satellite imagery | browser key (restricted) |
+| `NGM_GOOGLE_MAPS_MAP_ID`, `NGM_GOOGLE_MAPS_VERSION` | optional (Map ID; API channel, default `weekly`) | config |
+| `NGM_LEGACY_RASTER_TERRAIN`, `NGM_DEM_REPOSITORY_URLS` | **not needed** since v4.9 (legacy raster terrain, off by default) | config |
 
 Render sets `RENDER=true` (the approved-cloud marker) and `RENDER_EXTERNAL_URL` itself.
 

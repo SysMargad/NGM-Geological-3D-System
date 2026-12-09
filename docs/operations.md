@@ -5,8 +5,9 @@
 1. Самбарын хаягийг нээж **Google-ээр нэвтэрнэ** (компанийн бүртгэлээр).
 2. Төслийн **мастер Google Drive фолдерийн линкийг** (төслийн дээд фолдер) **эсвэл** түүний
    «Геологийн өгөгдөл цуглуулалт» (Geological Data Acquisition) фолдерын линкийг оруулна — аль
-   алинд нь ажиллана. Коллар, pXRF, хэмжилт (survey), DEM/DSM, ортофото файлуудыг систем өөрөө
-   хайж олно — тусад нь оруулах шаардлагагүй. Фолдер таны бүртгэлтэй хуваалцагдсан (Viewer) байх
+   алинд нь ажиллана. Коллар, pXRF, хэмжилт (survey) файлуудыг систем өөрөө хайж олно — тусад нь
+   оруулах шаардлагагүй. v4.9-өөс DEM, ортофото уншихгүй: газрын зураг нь Google Maps-ийн хиймэл
+   дагуулын зураг (доорх 7-р алхам). Фолдер таны бүртгэлтэй хуваалцагдсан (Viewer) байх
    ёстой. Public болгож болохгүй.
    - Хайлтын дараалал: **Өрөмдлөг** (коллар, survey, pXRF), **Дрон/UAV** (DEM, DTM, DSM,
      ортофото), **Raw data** фолдерыг эхэлж уншина. Бусад цуглуулгын фолдер (зураглал, канава,
@@ -37,13 +38,16 @@
    survey, pXRF), 3D-д орсон эсэх, ороогүй бол шалтгаан. «Илэрсэн бүх цооногийг харуулах» нь
    шүүлтүүрийг үл харгалзан бүгдийг харуулна. Амсрын өндөргүй цооног үнэмлэхүй 3D-д тасархай
    «Z?» шугамаар, харьцангуй горимд гүнээр харагдана.
-7. Газрын гадарга: DEM + ортофото олдвол бодит гадарга; зөвхөн DEM бол сүүдэрлэсэн рельеф;
-   зөвхөн ортофото бол «ХАВТГАЙ» гэж тэмдэглэсэн хавтгай зураг; аль нь ч үгүй бол зөвхөн цооног.
-   Зохиомол уул, рельеф хэзээ ч зурахгүй. Амсрын өндөр байхгүй цооногт DEM-ийн өндрийг зөвхөн
-   CRS баталгаажсан, DEM хэмжсэн амсруудтай таарсан үед автоматаар авна (`DEM_DERIVED` гэж
-   тэмдэглэнэ); хэмжсэн өндрийг хэзээ ч солихгүй. ECW файлыг энэ сервер уншиж чадахгүй —
-   GeoTIFF/COG (overview-тэй) хэлбэрээр экспортлохыг хүснэ. Растерын үүргийг (DEM/DSM/ортофото/
-   ашиглахгүй) «Өгөгдлийн бүрдэл» таб дээр засаж дахин боловсруулж болно.
+7. **Газрын зураг (v4.9)**: дээд талын товчоор «Геологийн 3D», «Хиймэл дагуул», «Хуваасан»,
+   «Google 3D» харагдацыг сонгоно. Эхний удаа төслийн байршлыг Google Maps-д харуулах зөвшөөрөл
+   танд байгааг баталгаажуулна (Google зөвхөн харж буй газрын хүрээг авна; pXRF утга, цооногийн
+   нэр илгээгдэхгүй). Амсрын координатын EPSG код эх файлд заагаагүй бол «Google газрын зураг»
+   хэсэгт кодыг оруулж батална — загвар Drive-аас дахин уншилгүй шинэчлэгдэнэ. Газрын зураг дээрх
+   амсар дээр дарахад тухайн цооног 3D-д тодорно, эсрэгээр ч мөн. Амсрын өндөр: хэмжсэн
+   (MEASURED) эсвэл тодорхойгүй (UNKNOWN); хүсвэл Google-ийн ойролцоо өндрийг
+   (GOOGLE_ELEVATION_ESTIMATED) харж болно — хадгалагдахгүй, 3D загварт орохгүй, геодезийн хэмжилт
+   биш. Google 3D дээр зөвхөн гадаргын тэмдэг харагдана, газар доорх загвар нь «Геологийн 3D»
+   цонхонд. Google Maps ажиллахгүй үед геологийн загвар хэвээр ажиллана.
 8. **Одоогийн өгөгдлийг шинэчлэх** — Drive дахь хамгийн сүүлийн өгөгдлийг дахин уншина.
    **Шинэ линк ачаалах** — өөр төсөл. Шинэ өгөгдөл баталгаажих хүртэл одоогийн загвар хэвээр.
    **Сессийг цэвэрлэх** — бүх өгөгдлийг серверээс устгана. Гарах эсвэл 30 минут идэвхгүй байхад
@@ -55,7 +59,8 @@ pXRF нь хээрийн скрининг хэмжилт — лаборатор�
 
 | Control | Effect |
 |---|---|
-| Master Project Google Drive URL + **Generate 3D Model** | Lists the whole project tree live, discovers collar/pXRF/survey/DEM/orthophoto files and builds the model in this session |
+| Master Project Google Drive URL + **Generate 3D Model** | Lists the whole project tree live, discovers collar/pXRF/survey files (no DEM / orthophoto since v4.9) and builds the model in this session |
+| View: **Geological 3D · Satellite · Split · Google 3D** (v4.9) | Google Maps satellite / hybrid imagery in the browser after the user confirms the project location may be shown; collars from the confirmed EPSG, selection synchronised with the 3D viewer; Google 3D = surface overlays only, automatic 2D fallback |
 | **Cancel** | Stops the running job; nothing is stored, the previous model stays |
 | Advanced (Options) | Hole filter, project label; raster roles are corrected in *Data Completeness* |
 | Options → Hole filter | IDs or patterns (`ABDH2601,ABDH2602`, `ABDH26*`) |
@@ -128,6 +133,8 @@ Workspace policy) stops the run.
 | `TOO_MANY_FILES`, `FILE_TOO_LARGE` | Limits in `config/system.yaml` (`discovery`, `google_drive`); a table over `max_file_mb` is skipped and reported (`SKIPPED_TOO_LARGE`), not fatal |
 | `CANCELLED` | The user stopped the job; nothing stored, previous model kept. Cancelled while terrain is read: the drillhole model is kept, terrain `CANCELLED` |
 | `DRIVE_API_DISABLED` | The Google Drive API is not enabled in the Cloud project of the sign-in client — an administrator enables it (APIs & Services → Library) |
+| `LEGACY_TERRAIN_DISABLED` (409) | v4.9: project DEM / orthophoto files are not read; the geographical view is Google Maps in the browser. The model is unchanged. (Administrators: `NGM_LEGACY_RASTER_TERRAIN=1` restores the v4.8 terrain stage) |
+| `NOTHING_LOADED` (409, map consent) | No model is loaded yet — generate it, then confirm the map consent |
 | `INTERNAL_ERROR` (HTTP 500) | A software defect at one processing stage. The answer names the **stage, exception type and diagnostic ID**; the Discovery panel keeps what was listed and read; the server log has the code location under the same ID. Nothing stored, previous model unchanged |
 | `OUT_OF_MEMORY` (503) | The instance ran out of memory at the named stage — see *Memory limits* below. A larger instance is a paid option and needs approval |
 | `TIME_LIMIT` (503) | The run exceeded `server.max_job_minutes` (20) — use the hole filter or a narrower folder |
@@ -426,6 +433,29 @@ Each DEM / orthophoto step in *Discovery & Processing* also shows one outcome: `
 | `RASTER_CRS_MISSING` | No CRS in the raster or sidecars — not overlaid |
 | `COLLAR_CRS_UNKNOWN` | Collar CRS not stated — confirm it (*Terrain → Confirm the collar CRS* or schema item `crs`); suggestions are shown, never applied |
 | `NO_OVERLAP` | The raster does not cover the drillholes |
+
+## Google Maps, collar CRS and load diagnostics (v4.9)
+
+- **Setup**: `docs/google_maps_setup.md` (APIs, key restrictions, quotas, budget alerts, Render variable
+  `NGM_GOOGLE_MAPS_API_KEY`). `/healthz` → `maps.configured` (never the key) and `legacy_raster_terrain`.
+- **Raster-free by default**: no DEM repository is listed, no raster is read, terrain status `DISABLED`;
+  the discovery checklist shows *Map (Google)* — done when the collar EPSG is known, warning otherwise.
+- **Collar CRS**: a CRS stated in the source or confirmed by the user — never guessed. Confirmed while an
+  import runs, it is applied before the model is built; confirmed while the model was being built, the
+  run's answer carries `crs_pending` and the page rebuilds the model from session memory (job `crs`, no
+  Drive request). Log lines: `crs confirmed during job`, `crs pending after run kind=… rebuild=…`.
+- **Page load diagnostics**: when the page cannot load or draw a model it shows the step, endpoint, HTTP
+  status, error code and a diagnostic ID; the server logs `client error diag=<id> stage=… kind=…
+  endpoint=… http=… exception=… code=… model_version=… boot=…` (fixed tokens only; free text is logged
+  as `invalid`). A drawing error in one panel is reported as such and the model stays loaded.
+- **Map statuses** (sidebar *Google map*): not configured · consent required · CRS required · no collars ·
+  loading · ready · key refused · load error · timed out · collars outside the CRS area. Google 3D:
+  loading · loaded · no response (30 s) · unavailable (2D map shown).
+- **Map errors never affect the model**: refused key (website restriction, API not enabled, billing),
+  load errors and 3D failures are shown in the map pane only; the page's map errors are logged with
+  `kind=google_maps` and a code (e.g. `AUTH_FAILURE`, `IMPORT_FAILED`, `OVER_QUERY_LIMIT`).
+- **Browser checks**: `python -m tests.bench.maps_browser --channel msedge` (local, synthetic, Google Maps
+  replaced by a stub — no key, nothing sent to Google).
 
 ## Administration
 

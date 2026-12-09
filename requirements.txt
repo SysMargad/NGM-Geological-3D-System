@@ -9,4 +9,5 @@ google-api-python-client>=2.100
 google-auth>=2.25
 requests>=2.31
 cryptography>=42
-rasterio>=1.4          # GeoTIFF/COG DEM and orthophoto reads (wheels bundle GDAL; ECW/MrSID not included)
+rasterio>=1.4          # legacy raster terrain only (off by default since v4.9; wheels bundle GDAL)
+pyproj>=3.6            # v4.9: collar CRS -> WGS84 for Google Maps (PROJ)

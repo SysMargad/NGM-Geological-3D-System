@@ -24,7 +24,13 @@ services:
         sync: false              # who may sign in, e.g. the company e-mail domain
       - key: NGM_ALLOWED_EMAILS
         sync: false              # optional individual accounts, comma separated
-      - key: NGM_DEM_REPOSITORY_URLS
-        sync: false              # optional: central DEM repository folder link(s), comma separated (read-only)
+      - key: NGM_GOOGLE_MAPS_API_KEY
+        sync: false              # v4.9: Google Maps browser key (Maps JavaScript API), restricted to this site's
+                                 # https://<name>.onrender.com/* referrer - docs/google_maps_setup.md. Without it the
+                                 # dashboard works without satellite imagery.
+      - key: NGM_GOOGLE_MAPS_MAP_ID
+        sync: false              # optional: a Map ID (vector map styling); not needed for satellite imagery
+      # Legacy only (v4.8 raster terrain, off by default since v4.9): NGM_LEGACY_RASTER_TERRAIN=1 and
+      # NGM_DEM_REPOSITORY_URLS (central DEM repository folder links). Not needed for the Google Maps workflow.
       # NGM_PUBLIC_URL is optional: Render's RENDER_EXTERNAL_URL (https://<name>.onrender.com) is used.
       # Set it only for a custom domain.

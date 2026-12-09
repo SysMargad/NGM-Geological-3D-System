@@ -4,7 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="ngm-template" content="NGM-3D-v1">
-<meta name="referrer" content="no-referrer">
 <title>NGM | Geological 3D Dashboard</title>
 <link rel="stylesheet" href="static/app.css">
 </head>
@@ -67,6 +66,21 @@
         <label><input id="cShowAll" type="checkbox"><span data-i18n="show_all">Show all discovered drillholes</span></label>
         <label><input id="cLabels" type="checkbox" checked><span data-i18n="labels">Drillhole labels</span></label>
       </div></div>
+    <div class="grp gm-grp" id="gmGrp"><label data-i18n="gm_grp">Map (Google Maps)</label>
+      <div id="gmState" class="small" role="status"></div>
+      <div class="seg" id="cMapType">
+        <button type="button" data-mt="satellite" data-i18n="gm_satellite">Satellite</button>
+        <button type="button" data-mt="hybrid" data-i18n="gm_hybrid">Hybrid</button>
+      </div>
+      <div class="checks">
+        <label><input id="gmCollars" type="checkbox" checked><span data-i18n="gm_l_collars">Collars</span></label>
+        <label><input id="gmTraces" type="checkbox" checked><span data-i18n="gm_l_traces">Surface traces (plan projection)</span></label>
+        <label><input id="gmAreas" type="checkbox" checked><span data-i18n="gm_l_areas">Area bounds</span></label>
+        <label><input id="gmColor" type="checkbox" checked><span data-i18n="gm_l_color">Colour collars by element</span></label>
+      </div>
+      <div id="gmCrs"></div>
+      <div id="gmElev"></div>
+    </div>
     <div class="grp"><label for="cArea" data-i18n="area">Area</label><select id="cArea"></select></div>
     <div class="grp"><label data-i18n="drillhole">Drillhole</label>
       <div class="pair" style="margin-bottom:4px"><button id="hAll" type="button" data-i18n="all">All</button><button id="hNone" type="button" data-i18n="none">None</button></div>
@@ -133,6 +147,12 @@
 
   <section class="viewport-wrap" id="vpWrap">
     <div class="toolbar">
+      <div class="vmode" id="cViewMode" role="group">
+        <button type="button" data-vm="model" data-i18n="vm_model">3D model</button>
+        <button type="button" data-vm="map" data-i18n="vm_map">Satellite map</button>
+        <button type="button" data-vm="split" data-i18n="vm_split">Split view</button>
+        <button type="button" data-vm="g3d" data-i18n="vm_g3d">Google 3D</button>
+      </div>
       <button type="button" data-cam="reset" data-i18n="reset">Reset</button>
       <button type="button" data-cam="top" data-i18n="top">Top</button>
       <button type="button" data-cam="north" data-i18n="side_n">Side (N)</button>
@@ -142,6 +162,12 @@
     </div>
     <div class="vp-title" id="vpTitle"></div>
     <div id="viewport"></div>
+    <div id="gmPane" class="gm-pane" hidden>
+      <div id="gmCanvas" class="gm-canvas"></div>
+      <div id="gmNotice" class="gm-notice" hidden></div>
+      <div id="gmLegend" class="gm-legend" hidden></div>
+      <div id="gmCard" class="gm-card" hidden></div>
+    </div>
     <div class="vp-info" id="vpInfo"></div>
     <div class="vp-hint muted" data-i18n="nav_hint">Drag: rotate · Right-drag: pan · Scroll: zoom</div>
     <div class="empty" id="emptyState">

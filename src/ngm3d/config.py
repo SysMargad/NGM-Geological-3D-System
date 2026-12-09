@@ -61,3 +61,26 @@ def engine_version() -> str:
 
 def template_id() -> str:
     return str(system().get("visualization_template", "NGM-3D-v1"))
+
+
+_TRUE = ("1", "true", "yes", "on")
+
+
+def legacy_raster_terrain() -> bool:
+    """v4.9: are project rasters (DEM / orthophoto) read at all? Off by default - the geographical view is
+    Google Maps in the browser. Env NGM_LEGACY_RASTER_TERRAIN (1/0) overrides config terrain.legacy_raster_enabled."""
+    env = (os.environ.get("NGM_LEGACY_RASTER_TERRAIN") or "").strip().lower()
+    if env:
+        return env in _TRUE
+    return bool((system().get("terrain") or {}).get("legacy_raster_enabled", False))
+
+
+def maps_settings(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """v4.9 Google Maps (browser) settings: the browser API key and map ID come from the environment only."""
+    env = os.environ if env is None else env
+    m = system().get("maps") or {}
+    key = (env.get("NGM_GOOGLE_MAPS_API_KEY") or "").strip()
+    return {"key": key, "map_id": (env.get("NGM_GOOGLE_MAPS_MAP_ID") or "").strip(),
+            "version": (env.get("NGM_GOOGLE_MAPS_VERSION") or str(m.get("version") or "weekly")).strip(),
+            "elevation": bool(m.get("elevation", True)), "maps3d": bool(m.get("maps3d", True)),
+            "trace_points_per_hole": int(m.get("trace_points_per_hole", 60))}

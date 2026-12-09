@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 4.8.0
+engine_version: 4.9.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -243,6 +243,10 @@ terrain:
   # Real terrain only: DEM/DTM/DSM geometry and RGB orthophoto texture read from the source.
   # Nothing is generated when a layer is missing; nothing is written to disk.
   enabled: true
+  # v4.9: project rasters (DEM / DSM / DTM / ECW / orthophoto from Drive or the central repository) are NOT
+  # used by the normal workflow - the geographical view is Google Maps in the browser. The legacy raster
+  # code below stays isolated and runs only when this is true (env NGM_LEGACY_RASTER_TERRAIN=1 overrides).
+  legacy_raster_enabled: false
   raster_extensions: [".tif", ".tiff", ".img", ".ecw", ".jp2", ".sid", ".asc", ".vrt"]
   sidecar_suffixes: [".ovr", ".aux.xml", ".tfw", ".tifw", ".tiffw", ".prj", ".ige", ".rrd", ".rde", ".msk",
                      ".wld", ".eww", ".ers", ".xml"]
@@ -318,3 +322,12 @@ terrain:
   # vertical datums are stated and equal.
   collar_dz_tolerance_m: 5
   min_reference_collars: 2
+
+maps:
+  # v4.9 Google Maps Platform in the BROWSER (Maps JavaScript API). The browser key comes from the env
+  # NGM_GOOGLE_MAPS_API_KEY (never from a file in this repository); without it the map is "not configured"
+  # and the geological viewer works as before. The server never calls Google Maps services.
+  version: weekly            # Maps JavaScript API channel (env NGM_GOOGLE_MAPS_VERSION)
+  elevation: true            # Google elevation estimates for collars WITHOUT a measured elevation, on request
+  maps3d: true               # offer the Google 3D map (Map3DElement) - shown as unverified until it loads
+  trace_points_per_hole: 60  # surface projection of each drillhole trace on the map (decimated)

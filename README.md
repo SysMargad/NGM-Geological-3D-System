@@ -1,17 +1,28 @@
 # NGM | Geological 3D Dashboard
 
 One dashboard + one authorised **master project** Google Drive link → a live interactive 3D
-model of drillholes, pXRF measurements and the real terrain (DEM + orthophoto) — with **zero
-persistent geological data storage**.
+model of drillholes and pXRF measurements, shown next to **Google Maps satellite imagery** of the
+project area — with **zero persistent geological data storage**.
 
 A geologist signs in with Google, pastes the master project folder link — or the project's
 geological data acquisition folder — and presses **Generate 3D Model**. The service lists the whole project tree live (read-only, metadata first), discovers
-collar, survey, pXRF, DEM/DSM and orthophoto files on its own, runs QA/QC and the trajectory
-calculation in memory, drapes the orthophoto on the DEM around the drillholes, and shows the
-model in the same standard template for every project. Nothing is archived, versioned, cached or committed: Google Drive
+collar, survey and pXRF files on its own, runs QA/QC and the trajectory calculation in memory, and
+shows the model in the same standard template for every project. Since v4.9 no DEM or orthophoto is
+read from Drive: the geographical view is the Google Maps JavaScript API in the browser (satellite /
+hybrid, split view, Google 3D where Google provides it), with the collars placed from their confirmed
+EPSG code (`docs/google_maps_setup.md`). Nothing is archived, versioned, cached or committed: Google Drive
 stays the single source of truth; this repository holds source code only.
 
 ## Guarantees / Баталгаа
+- **Google Maps in the browser, nothing geological sent (v4.9).** The map is loaded by the user's
+  browser only after the user confirms that showing the project location on Google Maps is
+  authorised. Google receives the map area viewed (and, only on request, collar positions for
+  elevation estimates) — never pXRF values, hole names or other attributes. Collars are converted
+  to WGS84 with PROJ on the server; nothing from Google is stored or used to build terrain. Google
+  elevations are labelled `GOOGLE_ELEVATION_ESTIMATED`, never replace measured values and never
+  enter the 3D model. Without a key, or when Google fails, the geological model works unchanged.
+  The v4.8 raster terrain workflow is off (`NGM_LEGACY_RASTER_TERRAIN`). / Хиймэл дагуулын зураг
+  хөтөч дээр ачаалагдана; геологийн утга Google руу илгээгдэхгүй.
 - **Nothing stored.** Data lives in the user's server session (memory) and browser tab only, and
   is removed on *Clear Session*, sign-out, replacement or 120 min inactivity. No files, database,
   cache, backups or commits. / Өгөгдөл хаана ч хадгалагдахгүй.
@@ -79,10 +90,13 @@ Master link ─▶ validate ─▶ verify access ─▶ list the project tree (b
   budget/admin folders and photos skipped; per-item Drive errors recorded, not fatal) ─▶ read tables (XLSX/XLS/CSV/Google Sheets/ZIP)
   ─▶ select sources (actual field data of the latest year; planned / historical / processing /
   marked-for-deletion listed, not read; equivalent exports once; validated integrated tables)
-  ─▶ normalise (collar, survey, pXRF, units, LOD, QC, duplicates) ─▶ CRS ─▶ terrain (windowed
-  ranged reads of GeoTIFF/COG DEM + orthophoto, clipped to the drillhole areas) ─▶ QA/QC + XYZ
-  ─▶ drillhole audit ─▶ model (template NGM-3D-v1) ─▶ this user's session ─▶ browser
+  ─▶ normalise (collar, survey, pXRF, units, LOD, QC, duplicates) ─▶ CRS (stated or confirmed by
+  the user, never guessed) ─▶ QA/QC + XYZ ─▶ drillhole audit ─▶ model (template NGM-3D-v1)
+  ─▶ this user's session ─▶ browser: geological 3D viewer + Google Maps (collars converted to
+  WGS84 on the server with PROJ; imagery loaded by the browser after the user's consent)
 ```
+(Legacy, off by default since v4.9: `NGM_LEGACY_RASTER_TERRAIN=1` restores the v4.8 terrain stage —
+windowed ranged reads of GeoTIFF/COG DEM + orthophoto from Drive.)
 Layout: top bar (URL + Generate, sign-in), actions (Load New Link · Refresh Current Data · Clear
 Session), left filters (area, drillhole, element, instrument, method, depth, concentration,
 linear/log, anomaly threshold, QA/QC status, absolute/relative mode, show all discovered holes,

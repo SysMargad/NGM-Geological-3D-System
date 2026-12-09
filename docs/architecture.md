@@ -8,14 +8,19 @@ Dashboard service (dashboard/server.py, one process, in-memory SessionStore)
    │  sign-in: Google OAuth (user's own read-only token)  |  or service account behind IAP
    ▼
 engine.process(connector, request)            ── everything in memory ──
-   validate_url → verify_access → discover_files → read_tables → normalise → terrain → qaqc_xyz → build_model
+   validate_url → verify_access → discover_files → read_tables → normalise → (late CRS) → qaqc_xyz → build_model
+   │  (terrain stage only with the legacy switch NGM_LEGACY_RASTER_TERRAIN=1 - off by default since v4.9)
    ▼
 ModelResult (payload gzip, model_config, QA/QC report, manifest, schema items, report,
              audit, discovery steps, terrain report, terrain patches gzip)
    │  stored in THIS session only; replaces the previous model only if MODEL_READY
    ▼
 GET /api/model | model_config | qaqc | manifest | schema | report | audit | discovery
-    | terrain | terrain_report   (no-store)          POST /api/cancel stops a running job
+    | terrain | terrain_report | map | maps-config   (no-store)     POST /api/cancel stops a running job
+   ▼
+Browser: geological 3D viewer (Plotly) + Google Maps JavaScript API (satellite / hybrid / Google 3D),
+loaded by the browser with a website-restricted key after the user's consent; the server never calls Google
+Maps (it converts collars to WGS84 with pyproj for GET /api/map)
 ```
 
 ## Principles
@@ -45,6 +50,7 @@ GET /api/model | model_config | qaqc | manifest | schema | report | audit | disc
 | `normalization/` | Collars (XY checks), surveys, pXRF readings and values, intervals, areas, CRS, session mapping (`overrides.py`) |
 | `validation/` | QA/QC (depth, hole, QC samples, duplicates vs repeats, units, LOD), completeness, drillhole inclusion audit (`audit.py`), Markdown report |
 | `terrain/` | `classify.py` (raster/sidecar/vector/point-cloud recognition, name/folder roles, derived products such as FeOx/indices/magnetics, which folders the master listing enters); `drive_io.py` (GDAL reads through a read-only rasterio opener over ranged Drive requests: LRU chunk cache, read-ahead, byte budget, deadline, cancellation; nothing written); `build.py` (content classification, CRS alignment, collar sampling, vertical check, patches around collar clusters, windowed decimated reads using overviews, virtual mosaic, hillshade, DEM-derived collar elevations) |
+| `geo/` | v4.9 `wgs84.py`: collar positions and trace surface projections → WGS84 with pyproj (PROJ) from a stated / confirmed EPSG (never guessed), area-of-use check (reported, never moved), elevation status, the `/api/map` payload |
 | `trajectory/` | Minimum curvature from surveys; `STRAIGHT_ASSUMED` from collar azimuth/dip; relative mode without elevation; optional confirmed DTM |
 | `visualization/` | Statistics, columnar payload, model config (P95 anomaly thresholds) |
 | `engine.py` | Orchestration in progressive phases (`process(..., on_model=)`: tables → drillhole model → terrain → updated model), per-table isolation (`_per_table`), run diagnostics (diagnostic ID, stage, last completed stage, exception type, code location for the log, memory, timing; `_failed_discovery` keeps what a failed run reached), schema report, mapping sanitising, `ModelResult` |
@@ -125,7 +131,23 @@ folder is tier 2, its hole tables are still relevant through the *Drilling* fold
   `PARTIAL_SUCCESS` (model built, some items unreadable) or `FAILED` (with the same diagnostics).
 - File metadata fetched during a run is cached in the connector object for that run only.
 
-## Terrain
+## Google Maps (v4.9)
+- The geographical view runs in the browser: `static/app.js` loads the Maps JavaScript API with
+  `NGM_GOOGLE_MAPS_API_KEY` (`/api/maps-config`, signed-in users only), `loading=async`,
+  `auth_referrer_policy=origin`, and draws collars (its own DOM markers in an `OverlayView`), trace
+  projections (`Polyline`) and area bounds (`Rectangle`). Google 3D: `Map3DElement` with markers and
+  polylines clamped to the ground - never underground geometry (Google altitude is EGM96 / MSL; the
+  collars use the project datum). Missing / failed 3D → the 2D satellite map.
+- The page's CSP is nonce-based (`strict-dynamic`) when a key is configured; the referrer policy sends
+  Google the origin only. Consent (per model source, session memory) gates every Google request.
+- Elevation estimates: `ElevationService` in the browser, on request only, kept in page memory, never
+  sent to the server or used in the model (`GOOGLE_ELEVATION_ESTIMATED`).
+- A map change (type, zoom, camera, element, filters, selection) restyles the map only - no request,
+  no model rebuild. A map failure never touches the model.
+
+## Terrain (legacy, off by default since v4.9)
+`NGM_LEGACY_RASTER_TERRAIN=1` (or `terrain.legacy_raster_enabled: true`) restores this stage; by default
+no raster is listed or read and the terrain status is `DISABLED`.
 Only real rasters found in the project are used; nothing is invented.
 1. Inventory: rasters + sidecars (`.prj .tfw .aux.xml .ovr …`); ECW/MrSID are reported
    `DRIVER_UNAVAILABLE` (not in the open GDAL build) with a request for a GeoTIFF/COG export.

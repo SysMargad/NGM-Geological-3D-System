@@ -25,6 +25,7 @@
     area: "", holes: new Set(), focus: [], slotMap: new Map(), element: null, inst: "", method: "",
     dmin: null, dmax: null, gmin: null, gmax: null, scale: prefs.scale, thr: null, size: prefs.size, ve: 1,
     mode: "points", show: { valid: true, lod: false, qc: false, excl: false }, relative: false, secAz: 0, secHalf: 50,
+    vm: prefs.vm || null, mapType: prefs.mapType === "hybrid" ? "hybrid" : "satellite", // v4.9 view mode / map type
     point: null, tab: "stats", plotKind: null, busy: false, poll: null, candidate: null, lastFailure: null,
     showAll: false, labels: true, view: "real", T: null, TR: null, AU: null, DS: null, origin: { x: 0, y: 0 },
     ter: { on: true, ov: true, ortho: true, hs: false, opacity: 100, res: 1, cutAxis: "n", cut: 50 } };
@@ -46,26 +47,39 @@
   const debounce = (fn, ms) => { let h; return (...a) => { clearTimeout(h); h = setTimeout(() => fn(...a), ms); }; };
   const savePrefs = () => localStorage.setItem("ngm3d.prefs", JSON.stringify(prefs));
 
+  // v4.9: a failed request says which endpoint, HTTP status and server error code (actionable diagnostics)
+  class LoadError extends Error {
+    constructor(endpoint, status, code, stage) { super(`${endpoint} HTTP ${status}${code ? ` ${code}` : ""}`); Object.assign(this, { endpoint: String(endpoint || "").replace(/^api\//, "").split("?")[0], status, code: code || "", stage: stage || "fetch" }); this.name = "LoadError"; }
+  }
+  async function failOf(url, r) { let code = ""; try { code = (await r.json()).error_code || ""; } catch (e) { /* not JSON */ } return new LoadError(url.replace(/^api\//, ""), r.status, code); }
   async function getJSON(url) {
-    const r = await fetch(url, { cache: "no-store", credentials: "same-origin" });
-    if (!r.ok) throw new Error(`${r.status}`);
+    let r;
+    try { r = await fetch(url, { cache: "no-store", credentials: "same-origin" }); }
+    catch (e) { throw new LoadError(url.replace(/^api\//, ""), 0, "NETWORK"); }
+    if (!r.ok) throw await failOf(url, r);
     return r.json();
   }
+  const amin = (a) => { let m = Infinity; for (const v of a) if (v != null && v < m) m = v; return m; }; // no spread: large arrays
+  const amax = (a) => { let m = -Infinity; for (const v of a) if (v != null && v > m) m = v; return m; };
   async function getText(url) {
     const r = await fetch(url, { cache: "no-store", credentials: "same-origin" });
     if (!r.ok) throw new Error(`${r.status}`);
     return r.text();
   }
   async function getGzJSON(url) {
-    const r = await fetch(url, { cache: "no-store", credentials: "same-origin" });
-    if (!r.ok) throw new Error(`${r.status}`);
-    const buf = await r.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
-      const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"));
-      return JSON.parse(await new Response(stream).text());
-    }
-    return JSON.parse(new TextDecoder().decode(bytes)); // a proxy already decoded it
+    let r;
+    try { r = await fetch(url, { cache: "no-store", credentials: "same-origin" }); }
+    catch (e) { throw new LoadError(url.replace(/^api\//, ""), 0, "NETWORK"); }
+    if (!r.ok) throw await failOf(url, r);
+    try {
+      const buf = await r.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+        const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"));
+        return JSON.parse(await new Response(stream).text());
+      }
+      return JSON.parse(new TextDecoder().decode(bytes)); // a proxy already decoded it
+    } catch (e) { throw new LoadError(url.replace(/^api\//, ""), r.status, `DECODE_${e.name || "ERROR"}`, "decode"); }
   }
   async function apiPost(path, body) {
     const r = await fetch(path, { method: "POST", cache: "no-store", credentials: "same-origin",
@@ -93,7 +107,7 @@
   }
   function setLang(l) {
     prefs.lang = l; savePrefs(); I18N = window.NGM_I18N[l] || I18N; applyI18n();
-    renderAuth(); renderMappingButton(); if (S.P) { renderInfo(); renderAll(); } else renderEmpty();
+    renderAuth(); renderMappingButton(); if (S.P) { renderInfo(); renderAll(); renderGmNotice(); renderGmGroup(); } else renderEmpty();
   }
 
   // ------------------------------------------------------------------ status line + progress
@@ -291,8 +305,8 @@
   async function run(path, body, isRefresh) {
     if (S.busy) return;
     setBusy(true, false);
-    if (isRefresh === "terrain" || isRefresh === "continue") showProgress(false); // the model stays usable meanwhile
-    setStatus("busy", t(isRefresh === "terrain" ? "terrain_running" : isRefresh === "continue" ? "continue_running" : "processing"));
+    if (isRefresh === "terrain" || isRefresh === "continue" || isRefresh === "crs") showProgress(false); // the model stays usable meanwhile
+    setStatus("busy", t(isRefresh === "terrain" ? "terrain_running" : isRefresh === "continue" ? "continue_running" : isRefresh === "crs" ? "crs_running" : "processing"));
     let res;
     try {
       res = await apiPost(path, Object.assign({}, body, { async: true }));
@@ -317,7 +331,7 @@
       let p;
       try { p = await getJSON("api/progress"); misses = 0; }
       catch (e) {
-        if (String(e.message) === "401") return { status: 401, data: { error_code: "NOT_SIGNED_IN", message: t("sign_in_first") } };
+        if (e.status === 401) return { status: 401, data: { error_code: "NOT_SIGNED_IN", message: t("sign_in_first") } };
         if (++misses >= 45) return lost; // about half a minute without an answer
         continue;
       }
@@ -345,9 +359,16 @@
     if (d.ok) {
       await loadSession();
       if (!isRefresh) S.tab = "discovery"; // show what the run discovered first
+      let loaded = true;
       try { await loadModel(); }
-      catch (e) { setStatus("error", t("model_load_failed")); return; }
-      const note = isRefresh === "terrain" ? t("terrain_done") : isRefresh === "continue" ? t("continue_done")
+      catch (e) { loaded = false; await modelLoadFailed(e); }
+      // v4.9: a CRS confirmed while this run was building the model is applied now (rebuild from session
+      // memory) - never left "accepted" while the model shows CRS UNKNOWN; also when drawing failed
+      const cp = d.crs_pending;
+      if (cp && cp.epsg && cp.rebuild) { await run("api/crs", { crs_epsg: cp.epsg }, "crs"); return; }
+      if (cp && cp.epsg && !cp.rebuild) { setStatus("warn", `${t("crs_pending_regenerate")} EPSG:${cp.epsg}`); return; }
+      if (!loaded) return;
+      const note = isRefresh === "terrain" ? t("terrain_done") : isRefresh === "continue" ? t("continue_done") : isRefresh === "crs" ? t("crs_done")
         : isRefresh ? (d.source_unchanged ? t("refreshed_unchanged") : t("refreshed")) : t("generated");
       const partial = d.model && d.model.summary && d.model.summary.run_status === "PARTIAL_SUCCESS";
       const dg = d.diagnostic && d.diagnostic.terrain ? linkButton(t("diag_btn"), () => showHtml(t("diag_title"), diagHtml(d.diagnostic.terrain))) : null;
@@ -355,8 +376,8 @@
       S.candidate = null;
       if ((S.schema && S.schema.needs_confirmation)) renderMappingButton();
       const pc = S.session && S.session.pending_crs, mm = S.session && S.session.model;
-      if (pc && pc.epsg && mm && mm.terrain_retry) { // confirmed after the import's terrain step: apply it now
-        await run("api/crs", { crs_epsg: pc.epsg }, "terrain");
+      if (pc && pc.epsg && mm && mm.rebuild && !(mm.crs && mm.crs.epsg === pc.epsg)) { // confirmed after the run: apply it now
+        await run("api/crs", { crs_epsg: pc.epsg }, "crs");
       }
       return;
     }
@@ -562,27 +583,54 @@
   }
 
   // ------------------------------------------------------------------ model load / reset
+  // v4.9: loading and drawing are separate steps. A failed request or payload says which endpoint, HTTP
+  // status and error code (and is logged on the server with a diagnostic ID); a part of the view that
+  // cannot be drawn is reported on its own while the rest of the model stays usable.
   async function loadModel() {
     showProgress(true);
     $("vpLoadingText").textContent = t("loading_model");
     try {
       const [cfg, P] = await Promise.all([getJSON("api/model_config"), getGzJSON("api/model")]);
       if (cfg.template_id !== TEMPLATE) console.warn("Model built for template", cfg.template_id);
+      if (!P || !Array.isArray(P.holes) || !P.readings || !P.traces) throw new LoadError("model", 200, "PAYLOAD_SHAPE", "decode");
       const [qa, manifest, schema] = await Promise.all([getJSON("api/qaqc").catch(() => null),
         getJSON("api/manifest").catch(() => null), getJSON("api/schema").catch(() => null)]);
       const pending = (((S.session || {}).model || {}).summary || {}).terrain_status === "PENDING"; // still being read
       const [AU, DS, TR, T] = await Promise.all([getJSON("api/audit").catch(() => null), getJSON("api/discovery").catch(() => null),
-        getJSON("api/terrain_report").catch(() => null), pending ? null : getGzJSON("api/terrain").catch(() => null)]);
+        getJSON("api/terrain_report").catch(() => null), pending || !(((S.session || {}).model || {}).summary || {}).terrain_patches ? null : getGzJSON("api/terrain").catch(() => null)]);
       Object.assign(S, { cfg, P, qa, manifest, schema, AU, DS, TR, T, point: null, focus: [], slotMap: new Map(), _traceIdx: null });
       S.origin = localOrigin(P);
-      initControls();
-      renderInfo();
-      renderHoleSummary();
-      renderTerrainStatus();
-      renderMappingButton();
-      $("emptyState").hidden = true;
-      renderAll();
     } finally { showProgress(false); }
+    S.renderErrorShown = false;
+    resetMap();
+    [["controls", initControls], ["info", renderInfo], ["holes", renderHoleSummary], ["terrain", renderTerrainStatus],
+      ["mapping", renderMappingButton]].forEach(([k, fn]) => guard(k, fn));
+    $("emptyState").hidden = true;
+    renderAll();
+    mapRefresh();
+  }
+  function guard(stage, fn) {
+    try { fn(); return true; }
+    catch (e) {
+      console.error(e);
+      if (!S.renderErrorShown) {
+        S.renderErrorShown = true;
+        reportClientError({ stage: `render_${stage}`, exception: (e && e.name) || "Error" }).then((id) =>
+          setStatus("warn", `${t("render_part_failed")} (${tr("ld_render_" + stage, stage)}: ${(e && e.name) || "Error"}${id ? ` · ${t("diag_id")} ${id}` : ""}). ${t("render_part_kept")}`));
+      }
+      return false;
+    }
+  }
+  async function modelLoadFailed(e) {
+    const d = { stage: (e && e.stage) || "unknown", endpoint: e && e.endpoint, http: e && e.status, code: e && e.code,
+      exception: (e && e.name) || "Error", kind: "model_load" };
+    const id = await reportClientError(d);
+    const hint = d.http === 401 ? "auth" : d.http === 404 ? "gone" : d.http === 0 ? "network" : d.http >= 500 ? "server" : d.stage === "decode" ? "decode" : "other";
+    const txt = `${t("model_load_failed")} ${t("ld_where")}: ${d.endpoint || d.stage}${d.http != null ? ` · HTTP ${d.http}` : ""}${d.code ? ` · ${d.code}` : ""}`
+      + `${id ? ` · ${t("diag_id")} ${id}` : ""}. ${t("ld_hint_" + hint)}`;
+    setStatus("error", txt, linkButton(t("retry_load"), async () => {
+      try { await loadSession(); await loadModel(); setStatus("ok", t("restored")); } catch (x) { await modelLoadFailed(x); }
+    }));
   }
   function resetView() {
     Object.assign(S, { cfg: null, P: null, qa: null, manifest: null, schema: null, point: null, focus: [], slotMap: new Map(),
@@ -594,6 +642,7 @@
     $("emptyState").hidden = false;
     renderMappingButton();
     renderEmpty();
+    resetMap();
   }
   function renderEmpty() {
     if (S.P) return;
@@ -639,7 +688,7 @@
       [t("project"), m.project_name], [t("source_folder"), (m.source || {}).name], [t("processed_at"), m.processed_at],
       [t("files"), sm.source_files], [t("holes_3d"), `${sm.holes_in_3d ?? "—"} / ${sm.holes_collar ?? "—"}`],
       [t("readings"), `${(sm.readings_valid ?? 0).toLocaleString("en-US")} ${t("valid_of")} ${(sm.readings_total ?? 0).toLocaleString("en-US")}`],
-      [t("elements"), (sm.elements || []).length], ["CRS", crs.epsg ? `EPSG:${crs.epsg}` : t("crs_unknown_short")],
+      [t("elements"), (sm.elements || []).length], ["CRS", crs.epsg ? `EPSG:${crs.epsg} (${tr("crs_st_" + String(crs.status || "").toLowerCase(), crs.status || "")})` : t("crs_unknown_short")],
     ];
     if (d.hole_filter) rows.push([t("holes_filter"), d.hole_filter]);
     $("dsInfo").innerHTML = `${m.synthetic ? `<div class="badge serious">${esc(t("demo_banner"))}</div>` : ""}
@@ -784,7 +833,7 @@
   function localOrigin(P) {
     const es = P.holes.map((h) => h.e).filter((v) => v != null), ns = P.holes.map((h) => h.n).filter((v) => v != null);
     if (!es.length) return { x: 0, y: 0 };
-    return { x: Math.floor(Math.min(...es) / 1000) * 1000, y: Math.floor(Math.min(...ns) / 1000) * 1000 };
+    return { x: Math.floor(amin(es) / 1000) * 1000, y: Math.floor(amin(ns) / 1000) * 1000 };
   }
   const lx = (v) => (v == null ? null : v - S.origin.x);
   const ly = (v) => (v == null ? null : v - S.origin.y);
@@ -895,7 +944,7 @@
           textfont: { color: C.warning, size: 13 }, hoverinfo: "skip", showlegend: false, name: "flat" });
       }
       const xs = m.x, ys = m.y, zs = m.z;
-      ext.x.push(Math.min(...xs), Math.max(...xs)); ext.y.push(Math.min(...ys), Math.max(...ys)); ext.z.push(Math.min(...zs), Math.max(...zs));
+      ext.x.push(amin(xs), amax(xs)); ext.y.push(amin(ys), amax(ys)); ext.z.push(amin(zs), amax(zs));
     });
     return { traces: out, ext };
   }
@@ -994,9 +1043,9 @@
     let geo = holesGeo;
     if (terr.ext.x.length) {
       const g0 = geo || { x: [Infinity, -Infinity], y: [Infinity, -Infinity], z: [Infinity, -Infinity] };
-      geo = { x: [Math.min(g0.x[0], ...terr.ext.x), Math.max(g0.x[1], ...terr.ext.x)],
-        y: [Math.min(g0.y[0], ...terr.ext.y), Math.max(g0.y[1], ...terr.ext.y)],
-        z: [Math.min(g0.z[0], ...terr.ext.z), Math.max(g0.z[1], ...terr.ext.z)] };
+      geo = { x: [Math.min(g0.x[0], amin(terr.ext.x)), Math.max(g0.x[1], amax(terr.ext.x))],
+        y: [Math.min(g0.y[0], amin(terr.ext.y)), Math.max(g0.y[1], amax(terr.ext.y))],
+        z: [Math.min(g0.z[0], amin(terr.ext.z)), Math.max(g0.z[1], amax(terr.ext.z))] };
     }
     // discovered holes that cannot be placed in absolute 3D are never silently hidden: position
     // known, elevation unknown -> dashed vertical marker; no trajectory -> open collar marker
@@ -1021,7 +1070,7 @@
     const [cx, cy, cz, tx, ty, tz] = arrs;
     const xs = cx.concat(tx).filter((v) => v != null), ys = cy.concat(ty).filter((v) => v != null), zs = cz.concat(tz).filter((v) => v != null);
     if (!xs.length || !zs.length) return null;
-    const mm = (a) => [Math.min(...a), Math.max(...a)];
+    const mm = (a) => [amin(a), amax(a)];
     return { x: mm(xs), y: mm(ys), z: mm(zs) };
   }
   function northAndScale(g) {
@@ -1208,6 +1257,7 @@
     renderTerrainActions(r);
     const has = S.T && (S.T.patches || []).length;
     ["tOn", "tOv", "tOrtho", "tHs", "tOpacity", "tRes", "tCutAxis", "tCut"].forEach((id) => { $(id).disabled = !has; });
+    $("terrainGrp").hidden = r.status === "DISABLED" && !has; // v4.9: project rasters are not read (Google Maps)
   }
 
   // Area-based terrain (v4.4): the initial import loads the terrain of one area (the largest collar
@@ -1268,12 +1318,15 @@
     const c = e.crs || {};
     const rep = e.repository || {};
     let html = `<b>${esc(t("early_title"))}</b><div>${esc(t("ts_crs"))}: ${esc(c.status || "—")}${c.epsg ? ` · EPSG:${esc(c.epsg)}` : ""}${c.text && !c.epsg ? ` · ${esc(c.text)}` : ""}</div>`;
-    html += `<div>${esc(t("repo_title"))}: ${rep.configured ? esc((rep.statuses || []).map((x) => tr("repo_st_" + String(x).toLowerCase(), x)).join(", ") || "—") : esc(t("repo_not_configured"))}`;
-    html += (e.dem_candidates || []).length ? ` · ${esc(t("early_dems"))}: ${esc(e.dem_candidates.map((d) => `${d.name} (${tr("rm_" + d.match, d.match)})`).join(", "))}` : (rep.searched ? ` · ${esc(t("early_no_dems"))}` : "");
-    html += "</div>";
+    const legacy = rep.configured || (G.cfg && G.cfg.legacy_raster_terrain); // v4.9: no DEM repository line by default
+    if (legacy) {
+      html += `<div>${esc(t("repo_title"))}: ${rep.configured ? esc((rep.statuses || []).map((x) => tr("repo_st_" + String(x).toLowerCase(), x)).join(", ") || "—") : esc(t("repo_not_configured"))}`;
+      html += (e.dem_candidates || []).length ? ` · ${esc(t("early_dems"))}: ${esc(e.dem_candidates.map((d) => `${d.name} (${tr("rm_" + d.match, d.match)})`).join(", "))}` : (rep.searched ? ` · ${esc(t("early_no_dems"))}` : "");
+      html += "</div>";
+    }
     if (pending && pending.epsg) html += `<div class="ok">${esc(t("early_crs_pending"))} EPSG:${esc(pending.epsg)}</div>`;
     else if (e.needs_crs_confirmation) {
-      html += `<div class="muted small">${esc(t("early_crs_help"))}</div><div><label for="earlyEpsg">EPSG</label> <input id="earlyEpsg" inputmode="numeric" pattern="[0-9]{4,5}" size="7">
+      html += `<div class="muted small">${esc(legacy ? t("early_crs_help") : t("early_crs_help_map"))}</div><div><label for="earlyEpsg">EPSG</label> <input id="earlyEpsg" inputmode="numeric" pattern="[0-9]{4,5}" size="7">
         <button type="button" id="btnEarlyCrs">${esc(t("crs_confirm_manual"))}</button></div>`;
     }
     box.innerHTML = html;
@@ -1291,7 +1344,13 @@
       else setStatus("error", (r.data && r.data.message) || t("crs_invalid"));
       return;
     }
-    await loadTerrain(selectedArea(), { crs_epsg: Number(code) });
+    G.showCrsForm = false;
+    if (!(S.session && S.session.model)) { // no model yet: kept in the session for the next import
+      const r = await apiPost("api/crs", { crs_epsg: Number(code) });
+      setStatus(r.status === 200 ? "ok" : "error", (r.data && r.data.message) || t("failed"));
+      return;
+    }
+    await run("api/crs", { crs_epsg: Number(code), area: selectedArea() }, "crs"); // rebuild from session memory
   }
   async function loadTerrain(area, extra) {
     if (S.busy) return;
@@ -1551,7 +1610,7 @@
     const lg = S.scale === "log";
     const xs = v.filter((x) => !lg || x > 0).map((x) => (lg ? Math.log10(x) : x));
     if (xs.length) {
-      const lo = Math.min(...xs), hi = Math.max(...xs), nb = Math.min(40, Math.max(8, Math.round(Math.sqrt(xs.length))));
+      const lo = amin(xs), hi = amax(xs), nb = Math.min(40, Math.max(8, Math.round(Math.sqrt(xs.length))));
       const w = (hi - lo) / nb || 1, counts = new Array(nb).fill(0);
       xs.forEach((x) => { counts[Math.min(nb - 1, Math.floor((x - lo) / w))]++; });
       const centers = counts.map((_, k) => lo + w * (k + 0.5));
@@ -1571,7 +1630,7 @@
     const pos = F.valid.map((i) => vals[i]).filter((x) => x > 0);
     let boxTicks;
     if (lg && pos.length) {
-      const lv = logTicks(Math.log10(Math.min(...pos)), Math.log10(Math.max(...pos)));
+      const lv = logTicks(Math.log10(amin(pos)), Math.log10(amax(pos)));
       boxTicks = { tickvals: lv.map((x) => Math.pow(10, x)), ticktext: lv.map((x) => fmtTick(Math.pow(10, x))) };
     }
     Plotly.react("chBox", holes.map((h) => ({ type: "box", y: byHole.get(h), name: S.P.holes[h].id, marker: { color: SLOTS[0], size: 3 },
@@ -1734,8 +1793,427 @@
     else if (S.tab === "qaqc") renderQaqc();
     else if (S.tab === "source") renderSource();
   }
-  function renderAll() { if (!S.P) return; renderViewport(); renderBottom(); }
+  function renderAll() { if (!S.P) return; guard("viewport", renderViewport); guard("bottom", renderBottom); guard("map", mapUpdate); }
   const update = debounce(renderAll, 120);
+
+  // ------------------------------------------------------------------ v4.9 Google Maps (browser)
+  // The satellite map runs in this browser with the Maps JavaScript API (a browser key restricted to this
+  // website). The server only converts collar coordinates to WGS84 (pyproj) and never calls Google Maps.
+  // Nothing geological is sent to Google: markers, names and colours are drawn by this page. Google receives
+  // the map area being viewed (the project location) and - only when the user asks for elevation estimates -
+  // the positions of those collars. Results stay in this page's memory. A map failure never touches the model.
+  const G = { cfg: null, state: "IDLE", detail: "", data: null, dataFor: null, loader: null, map: null, overlay: null,
+    lines: [], rects: [], fitted: null, fitArea: null, c3d: null, g3d: null, g3dItems: [], g3dState: "IDLE", g3dDetail: "",
+    elev: new Map(), elevState: "", elevCompare: false, csp: [], idx: null, colors: new Map(), lastFocus: [], showCrsForm: false };
+  const vmHasMap = () => S.vm === "map" || S.vm === "split" || S.vm === "g3d";
+  const modelKey = () => `${(S.session && S.session.model && S.session.model.model_version) || 0}/${S.P ? (S.P.dataset || {}).processed_at : ""}`;
+  document.addEventListener("securitypolicyviolation", (e) => { // the page's CSP blocked something (shown in map diagnostics)
+    let host = ""; try { host = new URL(e.blockedURI).host; } catch (x) { host = String(e.blockedURI || "").slice(0, 40); }
+    if (G.csp.length < 20) G.csp.push(`${e.effectiveDirective || e.violatedDirective} ${host}`);
+  });
+  async function reportClientError(d) { // one log line on the server (fixed tokens only) - returns its diagnostic ID
+    try {
+      const tok = (v, bad = /[^A-Za-z0-9_]/g) => String(v == null ? "" : v).replace(bad, "_").slice(0, 40) || "-";
+      const r = await apiPost("api/client-error", { stage: tok(d.stage), kind: tok(d.kind || "page"), endpoint: tok(d.endpoint, /[^a-z0-9_-]/g),
+        http_status: d.http || 0, exception: tok(d.exception), code: tok(d.code) });
+      return r.status === 200 ? r.data.diagnostic_id : null;
+    } catch (e) { return null; }
+  }
+  function setVm(vm) {
+    S.vm = vm; prefs.vm = vm; savePrefs();
+    applyVm();
+    if (S.P) mapRefresh();
+    setTimeout(() => { try { if (S.plotKind) Plotly.Plots.resize("viewport"); } catch (e) { /* not plotted */ } }, 60);
+  }
+  function applyVm() {
+    const w = $("vpWrap");
+    ["model", "map", "split", "g3d"].forEach((v) => w.classList.toggle("vm-" + v, S.vm === v));
+    document.querySelectorAll("#cViewMode button").forEach((b) => b.classList.toggle("active", b.dataset.vm === S.vm));
+    $("gmPane").hidden = !(S.P && vmHasMap());
+    const show3d = S.vm === "g3d" && !!G.g3d && G.g3dState !== "UNAVAILABLE";
+    if (G.c3d) G.c3d.hidden = !show3d;
+    $("gmCanvas").hidden = show3d;
+  }
+  function gmError(code, detail) { const e = new Error(code); e.gm = code; e.detail = detail || ""; return e; }
+  function gmSet(state, detail) { G.state = state; G.detail = detail || ""; renderGmNotice(); renderGmGroup(); }
+  // a panel is rebuilt only when its content changed: a ticked box or a typed EPSG code is never reset by a refresh
+  function setHtml(el, html) { if (el.__html !== html) { el.innerHTML = html; el.__html = html; } }
+  async function mapRefresh() {
+    applyVm();
+    renderGmGroup();
+    if (!S.P || !vmHasMap()) { renderGmNotice(); return; }
+    try {
+      if (!G.cfg) G.cfg = await getJSON("api/maps-config");
+      if (!G.data || G.dataFor !== modelKey()) {
+        G.data = await getJSON("api/map"); G.dataFor = modelKey(); G.fitted = null; G.elev.clear(); G.elevState = "";
+        G.idx = new Map(S.P.holes.map((h, i) => [h.id, i]));
+      }
+      if (!G.cfg.configured) return gmSet("NOT_CONFIGURED");
+      if (G.data.status === "CRS_UNKNOWN" || G.data.status === "CRS_UNSUPPORTED") return gmSet("CRS_REQUIRED", G.data.message);
+      if (!(G.data.holes || []).length) return gmSet("NO_COLLARS", G.data.message);
+      if (!G.data.consent) return gmSet("CONSENT_REQUIRED");
+      if (G.state === "AUTH_ERROR") return renderGmNotice();
+      if (!(window.google && google.maps && google.maps.importLibrary)) gmSet("LOADING");
+      await loadGoogle();
+      if (S.vm === "g3d" && G.cfg.maps3d && G.g3dState !== "UNAVAILABLE") await draw3D();
+      else await draw2D();
+    } catch (e) { gmFail(e); }
+  }
+  function gmFail(e) {
+    if (e && e.gm) return gmSet(e.gm, e.detail);
+    console.error(e);
+    const d = { stage: "map", kind: "google_maps", exception: (e && e.name) || "Error", http: e && e.status, endpoint: e && e.endpoint, code: e && e.code };
+    reportClientError(d).then((id) => gmSet("ERROR", `${d.exception}${d.endpoint ? ` · ${d.endpoint}` : ""}${d.http ? ` · HTTP ${d.http}` : ""}${id ? ` · ${t("diag_id")} ${id}` : ""}`));
+  }
+  function loadGoogle() {
+    if (window.google && google.maps && google.maps.importLibrary) return Promise.resolve();
+    if (G.loader) return G.loader;
+    G.loader = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(gmError("LOAD_TIMEOUT")), 25000);
+      window.__ngmMapsReady = () => { clearTimeout(timer); resolve(); };
+      // documented hook: Google calls it when the key is refused (website restriction, API not enabled, billing)
+      window.gm_authFailure = () => { clearTimeout(timer); reportClientError({ stage: "map_auth", kind: "google_maps", code: "AUTH_FAILURE" }); gmSet("AUTH_ERROR"); reject(gmError("AUTH_ERROR")); };
+      const q = new URLSearchParams({ key: G.cfg.key, v: G.cfg.version || "weekly", loading: "async", callback: "__ngmMapsReady",
+        auth_referrer_policy: "origin", language: prefs.lang === "mn" ? "mn" : "en" });
+      const s = document.createElement("script");
+      s.src = `https://maps.googleapis.com/maps/api/js?${q}`;
+      s.async = true;
+      s.onerror = () => { clearTimeout(timer); reject(gmError("LOAD_ERROR")); };
+      document.head.appendChild(s);
+    }).catch((e) => { G.loader = null; throw e; });
+    return G.loader;
+  }
+  // ---- 2D satellite / hybrid map
+  async function draw2D() {
+    const { Map } = await google.maps.importLibrary("maps");
+    if (!G.map) {
+      G.map = new Map($("gmCanvas"), Object.assign({ mapTypeId: S.mapType, tilt: 0, heading: 0, streetViewControl: false,
+        mapTypeControl: false, fullscreenControl: false, rotateControl: false, clickableIcons: false, gestureHandling: "greedy",
+        backgroundColor: C.navy }, G.cfg.map_id ? { mapId: G.cfg.map_id } : {}));
+      G.overlay = makeOverlay(); G.overlay.setMap(G.map);
+    }
+    G.map.setMapTypeId(S.mapType);
+    if (G.state === "AUTH_ERROR") return renderGmNotice();
+    gmSet(G.data.status === "OUTSIDE_CRS_AREA" ? "OUTSIDE_CRS_AREA" : "READY", G.data.status === "OUTSIDE_CRS_AREA" ? G.data.message : "");
+    drawMapLayers();
+  }
+  function makeOverlay() {
+    class CollarOverlay extends google.maps.OverlayView {
+      constructor() { super(); this.box = document.createElement("div"); this.box.style.position = "absolute"; this.nodes = []; }
+      onAdd() { this.getPanes().overlayMouseTarget.appendChild(this.box); }
+      onRemove() { this.box.remove(); }
+      draw() {
+        const pr = this.getProjection(); if (!pr) return;
+        for (const n of this.nodes) {
+          const p = pr.fromLatLngToDivPixel(n.ll); if (!p) continue;
+          n.dot.style.left = n.lbl.style.left = `${p.x}px`; n.dot.style.top = n.lbl.style.top = `${p.y}px`;
+        }
+      }
+      setHoles(rows) {
+        this.box.textContent = ""; this.nodes = [];
+        for (const r of rows) {
+          const dot = document.createElement("div"), lbl = document.createElement("div");
+          dot.className = `gm-dot${r.open ? " open" : ""}${r.sel ? " sel" : ""}`;
+          dot.style.background = r.color; dot.style.color = r.color; dot.title = r.title; dot.setAttribute("role", "button");
+          dot.dataset.hole = r.id;
+          lbl.className = `gm-lbl${r.sel ? " sel" : ""}`; lbl.textContent = S.labels ? r.id : "";
+          dot.addEventListener("click", (ev) => { ev.stopPropagation(); selectFromMap(r.i); });
+          google.maps.OverlayView.preventMapHitsAndGesturesFrom(dot);
+          this.box.append(dot, lbl);
+          this.nodes.push({ ll: new google.maps.LatLng(r.lat, r.lon), dot, lbl });
+        }
+        this.draw();
+      }
+    }
+    return new CollarOverlay();
+  }
+  function hexRgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  function rampColor(v, range) {
+    const x = Math.max(0, Math.min(1, (cval(v) - range[0]) / ((range[1] - range[0]) || 1))) * (RAMP.length - 1);
+    const k = Math.min(RAMP.length - 2, Math.floor(x)), f = x - k, a = hexRgb(RAMP[k]), b = hexRgb(RAMP[k + 1]);
+    return `rgb(${a.map((c, j) => Math.round(c + (b[j] - c) * f)).join(",")})`;
+  }
+  function holeMax(F) { // the selected element's highest valid concentration per hole, under the current filters
+    const out = new Map(), vals = S.P.values[S.element] || [], R = S.P.readings;
+    for (const i of F.valid) { const h = R.hole[i], v = vals[i]; if (v == null) continue; const c = out.get(h); if (c == null || v > c) out.set(h, v); }
+    return out;
+  }
+  function mapRows() {
+    const F = filtered(), range = colorRange(), mx = holeMax(F), rows = [];
+    G.colors = mx;
+    for (const h of G.data.holes || []) {
+      const i = G.idx.get(h.id);
+      if (i == null || !holeListed(i)) continue;
+      const v = mx.get(i), colored = $("gmColor").checked && range && v != null;
+      const ph = S.P.holes[i];
+      rows.push({ i, id: h.id, lat: h.lat, lon: h.lon, sel: S.focus.includes(i), open: h.z_status === "UNKNOWN",
+        color: colored ? rampColor(v, range) : (v == null && $("gmColor").checked ? C.lod : "#ffffff"),
+        title: `${h.id} · ${ph.n_valid} ${t("readings_shown")}${v != null ? ` · max ${S.element} ${fmt(v)} ppm` : ""} · Z ${t("zs_" + h.z_status.toLowerCase())}` });
+    }
+    return rows;
+  }
+  function drawMapLayers() {
+    if (!G.map || !G.data) return;
+    const rows = mapRows();
+    G.overlay.setHoles($("gmCollars").checked ? rows : []);
+    G.lines.forEach((l) => l.setMap(null)); G.lines = [];
+    if ($("gmTraces").checked) for (const r of rows) {
+      const pts = (G.data.traces || {})[r.id]; if (!pts) continue;
+      const line = new google.maps.Polyline({ path: pts.map(([lat, lng]) => ({ lat, lng })), map: G.map, clickable: true,
+        strokeColor: r.sel ? C.accent : "#ffffff", strokeOpacity: 0.9, strokeWeight: r.sel ? 4 : 2, zIndex: r.sel ? 3 : 1 });
+      line.addListener("click", () => selectFromMap(r.i));
+      G.lines.push(line);
+    }
+    G.rects.forEach((x) => x.setMap(null)); G.rects = [];
+    const groups = new Map();
+    for (const h of G.data.holes || []) { const i = G.idx.get(h.id); if (i == null) continue; const a = S.P.holes[i].area; if (a == null) continue;
+      if (!groups.has(a)) groups.set(a, []); groups.get(a).push(h); }
+    if ($("gmAreas").checked) for (const [a, hs] of groups) {
+      const b = boundsOf(hs, 60), sel = S.area !== "" && String(a) === S.area;
+      const rect = new google.maps.Rectangle({ bounds: b, map: G.map, clickable: true, fillOpacity: 0.04, fillColor: SLOTS[a % 8],
+        strokeColor: a < 8 ? SLOTS[a] : C.ink2, strokeOpacity: 0.95, strokeWeight: sel ? 3 : 1.5 });
+      rect.addListener("click", () => { $("cArea").value = String(a); S.area = String(a); renderHoleList(); update(); renderTerrainStatus(); fitMap(); });
+      G.rects.push(rect);
+    }
+    if (G.fitted !== modelKey() || G.fitArea !== S.area) fitMap();
+    panToNewFocus();
+    renderLegend(); renderCard();
+  }
+  function boundsOf(hs, padM) {
+    let s = Infinity, w = Infinity, n = -Infinity, e = -Infinity;
+    for (const h of hs) { s = Math.min(s, h.lat); n = Math.max(n, h.lat); w = Math.min(w, h.lon); e = Math.max(e, h.lon); }
+    const dLat = (padM || 0) / 111320, dLon = dLat / Math.max(0.2, Math.cos(((s + n) / 2) * Math.PI / 180));
+    return { south: s - dLat, west: w - dLon, north: n + dLat, east: e + dLon };
+  }
+  function fitMap() {
+    if (!G.map || !G.data) return;
+    const hs = (G.data.holes || []).filter((h) => { const i = G.idx.get(h.id); return i != null && (S.area === "" || String(S.P.holes[i].area) === S.area); });
+    if (!hs.length) return;
+    G.map.fitBounds(boundsOf(hs, 80), { top: 56, right: 270, bottom: 120, left: 40 }); // clear of the legend and the hole card
+    G.fitted = modelKey(); G.fitArea = S.area;
+  }
+  function panToNewFocus() { // a drillhole selected in the geological viewer is brought into the map view
+    const added = S.focus.filter((i) => !G.lastFocus.includes(i));
+    G.lastFocus = S.focus.slice();
+    if (!added.length || !G.map || !G.map.getBounds()) return;
+    const h = (G.data.holes || []).find((x) => G.idx.get(x.id) === added[added.length - 1]);
+    if (h && !G.map.getBounds().contains({ lat: h.lat, lng: h.lon })) G.map.panTo({ lat: h.lat, lng: h.lon });
+  }
+  function selectFromMap(i) { toggleFocus(i); }
+  function renderLegend() {
+    const box = $("gmLegend"), range = colorRange();
+    if (!G.data || !(G.state === "READY" || G.state === "OUTSIDE_CRS_AREA") || S.vm === "g3d") { box.hidden = true; return; }
+    const ramp = `linear-gradient(90deg, ${RAMP.join(",")})`;
+    const lo = range ? (S.scale === "log" ? Math.pow(10, range[0]) : range[0]) : null, hi = range ? (S.scale === "log" ? Math.pow(10, range[1]) : range[1]) : null;
+    box.innerHTML = ($("gmColor").checked && range ? `<b>${esc(t("gm_legend_max"))} ${esc(S.element)} (ppm${S.scale === "log" ? ", log" : ""})</b>
+      <div class="ramp" style="background:${ramp}"></div><div class="row"><span>${esc(fmt(lo))}</span><span style="margin-left:auto">${esc(fmt(hi))}</span></div>
+      <div class="row"><span class="gm-dot" style="position:static;margin:0;background:${C.lod}"></span>${esc(t("gm_legend_none"))}</div>` : "")
+      + `<div class="row"><span class="gm-dot open" style="position:static;margin:0;color:#fff"></span>${esc(t("gm_legend_open"))}</div>
+      <div class="row">${esc(t("gm_legend_traces"))}</div><div class="row">EPSG:${esc(G.data.crs.epsg)} → WGS84 (PROJ)</div>`;
+    box.hidden = false;
+  }
+  function renderCard() {
+    const box = $("gmCard");
+    const i = S.focus.length ? S.focus[S.focus.length - 1] : null;
+    const h = i == null || !G.data ? null : (G.data.holes || []).find((x) => G.idx.get(x.id) === i);
+    if (!h || !vmHasMap() || !(G.state === "READY" || G.state === "OUTSIDE_CRS_AREA")) { box.hidden = true; return; }
+    const ph = S.P.holes[i], ge = G.elev.get(h.id), v = G.colors.get(i);
+    const zRow = h.z_status === "UNKNOWN" ? t("zs_unknown") : `${fmt(h.z)} m · ${t("zs_" + h.z_status.toLowerCase())}`;
+    box.innerHTML = `<h4>${esc(h.id)}</h4><dl class="kv">
+      <dt>${esc(t("area"))}</dt><dd>${esc(ph.area != null ? S.P.areas[ph.area] : "—")}</dd>
+      <dt>E / N</dt><dd class="num">${esc(fmt(ph.e))} / ${esc(fmt(ph.n))} (EPSG:${esc(G.data.crs.epsg)})</dd>
+      <dt>${esc(t("gm_latlon"))}</dt><dd class="num">${esc(h.lat.toFixed(6))}, ${esc(h.lon.toFixed(6))}</dd>
+      <dt>${esc(t("gm_collar_z"))}</dt><dd>${esc(zRow)}</dd>
+      ${ge ? `<dt>${esc(t("gm_google_z"))}</dt><dd>≈ ${esc(fmt(ge.z))} m · GOOGLE_ELEVATION_ESTIMATED<div class="muted small">${esc(t("gm_google_z_note"))}</div></dd>` : ""}
+      <dt>${esc(t("trajectory"))}</dt><dd>${esc(ph.method)} · ${esc(ph.mode)}</dd>
+      <dt>${esc(t("readings"))}</dt><dd>${esc(ph.n_valid)}${v != null ? ` · max ${esc(S.element)} ${esc(fmt(v))} ppm` : ""}</dd></dl>
+      <div class="muted small">${esc(t("gm_card_note"))}</div>`;
+    box.hidden = false;
+  }
+  // ---- Google 3D (Map3DElement): only where the API loads it; surface overlays only, never underground
+  function g3dUnavailable(reason, detail) {
+    G.g3dState = "UNAVAILABLE"; G.g3dDetail = `${reason}${detail ? ` · ${detail}` : ""}`;
+    reportClientError({ stage: "map_3d", kind: "google_maps", code: reason, exception: detail });
+    applyVm();
+    return draw2D(); // satellite fallback in the same pane
+  }
+  async function draw3D() {
+    let lib;
+    try { lib = await google.maps.importLibrary("maps3d"); } catch (e) { return g3dUnavailable("IMPORT_FAILED", e && e.name); }
+    if (!lib || !lib.Map3DElement) return g3dUnavailable("NOT_IN_API");
+    if (!G.c3d) { G.c3d = document.createElement("div"); G.c3d.className = "gm-canvas"; $("gmPane").insertBefore(G.c3d, $("gmNotice")); }
+    const b = G.data.bounds, lat = (b.south + b.north) / 2, lng = (b.west + b.east) / 2;
+    const span = Math.max(400, 111320 * Math.max(b.north - b.south, (b.east - b.west) * Math.cos(lat * Math.PI / 180)));
+    if (G.g3d && G.g3dFor !== modelKey()) { G.g3d.center = { lat, lng, altitude: 0 }; G.g3d.range = span * 2.5; G.g3dFor = modelKey(); }
+    if (!G.g3d) {
+      let el;
+      try {
+        el = new lib.Map3DElement({ center: { lat, lng, altitude: 0 }, range: span * 2.5, tilt: 55, heading: 0 });
+        try { el.mode = S.mapType === "hybrid" ? "HYBRID" : "SATELLITE"; } catch (e) { /* older API: no mode */ }
+      } catch (e) { return g3dUnavailable("CREATE_FAILED", e && e.name); }
+      el.addEventListener("gmp-error", (ev) => { g3dUnavailable("MAP_ERROR", ev && ev.type); });
+      el.addEventListener("gmp-steadychange", (ev) => { if (ev && ev.isSteady && G.g3dState === "LOADING") { G.g3dState = "LOADED"; renderGmNotice(); renderGmGroup(); } });
+      G.c3d.appendChild(el); G.g3d = el; G.g3dFor = modelKey(); G.g3dState = "LOADING";
+      setTimeout(() => { if (G.g3dState === "LOADING") { G.g3dState = "NO_RESPONSE"; renderGmNotice(); renderGmGroup(); } }, 30000);
+    }
+    applyVm();
+    gmSet("READY");
+    draw3DLayers(lib);
+  }
+  function draw3DLayers(lib) {
+    if (!G.g3d) return;
+    G.g3dItems.forEach((x) => x.remove()); G.g3dItems = [];
+    const rows = mapRows();
+    const Marker = lib.Marker3DInteractiveElement || lib.Marker3DElement;
+    if (Marker && $("gmCollars").checked) for (const r of rows) {
+      // no drillhole name is handed to Google's elements: the name is shown in this page's own card (gmCard)
+      const m = new Marker(Object.assign({ position: { lat: r.lat, lng: r.lon }, altitudeMode: "CLAMP_TO_GROUND" }, r.sel ? { label: "●" } : {}));
+      m.addEventListener("gmp-click", () => selectFromMap(r.i));
+      G.g3d.appendChild(m); G.g3dItems.push(m);
+    }
+    if (lib.Polyline3DElement && $("gmTraces").checked) for (const r of rows) {
+      const pts = (G.data.traces || {})[r.id]; if (!pts) continue;
+      const path = pts.map(([lat, lng]) => ({ lat, lng }));
+      const pl = new lib.Polyline3DElement({ altitudeMode: "CLAMP_TO_GROUND", strokeColor: r.sel ? C.accent : "#ffffff", strokeWidth: r.sel ? 6 : 3 });
+      pl.path = path; if (!pl.path) pl.coordinates = path;
+      G.g3d.appendChild(pl); G.g3dItems.push(pl);
+    }
+  }
+  function mapUpdate() { // filters / selection / element changed: restyle only (no server call, no model rebuild)
+    if (!G.data || !vmHasMap()) return;
+    if (S.vm === "g3d" && G.g3d && G.g3dState !== "UNAVAILABLE") google.maps.importLibrary("maps3d").then(draw3DLayers).catch(() => {});
+    else if (G.map && (G.state === "READY" || G.state === "OUTSIDE_CRS_AREA")) drawMapLayers();
+    renderGmGroup();
+  }
+  // ---- notices: what the map needs or why it is not shown (the geological model is unaffected)
+  function renderGmNotice() {
+    const box = $("gmNotice");
+    if (!S.P || !vmHasMap()) { box.hidden = true; return; }
+    const st = G.state;
+    let cls = "", html = "";
+    if (st === "NOT_CONFIGURED") html = `<p><b>${esc(t("gm_nc_title"))}</b></p><p>${esc(t("gm_nc_text"))}</p>`;
+    else if (st === "CONSENT_REQUIRED") {
+      html = `<p><b>${esc(t("gm_consent_title"))}</b></p><p>${esc(t("gm_consent_text"))}</p><ul><li>${esc(t("gm_consent_sent"))}</li>
+        <li>${esc(t("gm_consent_not_sent"))}</li><li>${esc(t("gm_consent_elev"))}</li><li>${esc(t("gm_consent_terms"))}</li></ul>
+        <label class="chk"><input type="checkbox" id="gmConsentChk"> ${esc(t("gm_consent_check"))}</label>
+        <div class="actions"><button type="button" class="primary" id="gmConsentBtn" disabled>${esc(t("gm_consent_btn"))}</button>
+        <button type="button" id="gmConsentNo">${esc(t("gm_consent_no"))}</button></div>`;
+    } else if (st === "CRS_REQUIRED") { cls = "warn"; html = `<p><b>${esc(t("gm_crs_title"))}</b></p><p>${esc(t("gm_crs_text"))}</p>${crsFormHtml("gmN")}`; }
+    else if (st === "NO_COLLARS") { cls = "warn"; html = `<p>${esc(t("gm_no_collars"))}</p>`; }
+    else if (st === "LOADING") html = `<p>${esc(t("gm_loading"))}</p>`;
+    else if (st === "AUTH_ERROR") { cls = "err"; html = `<p><b>${esc(t("gm_auth_title"))}</b></p><p>${esc(t("gm_auth_text"))}</p><p class="muted small">${esc(t("gm_kept"))}</p>`; }
+    else if (st === "LOAD_ERROR" || st === "LOAD_TIMEOUT") {
+      cls = "err"; html = `<p><b>${esc(t("gm_load_title"))}</b> (${esc(st)})</p><p>${esc(t("gm_load_text"))}</p>${G.csp.length ? `<p class="muted small">CSP: ${esc(G.csp.join(" · "))}</p>` : ""}
+        <p class="muted small">${esc(t("gm_kept"))}</p><div class="actions"><button type="button" id="gmRetry">${esc(t("gm_retry"))}</button></div>`;
+    } else if (st === "ERROR") { cls = "err"; html = `<p><b>${esc(t("gm_error_title"))}</b> ${esc(G.detail)}</p><p class="muted small">${esc(t("gm_kept"))}</p><div class="actions"><button type="button" id="gmRetry">${esc(t("gm_retry"))}</button></div>`; }
+    else if (st === "OUTSIDE_CRS_AREA") { cls = "warn"; html = `<p><b>${esc(t("gm_outside_title"))}</b></p><p>${esc(G.detail)}</p>`; }
+    if (S.vm === "g3d" && (st === "READY" || st === "OUTSIDE_CRS_AREA")) {
+      if (G.g3dState === "UNAVAILABLE") { cls = "warn"; html += `<p><b>${esc(t("gm_3d_unavailable"))}</b> ${esc(G.g3dDetail)}</p><p>${esc(t("gm_3d_fallback"))}</p>`; }
+      else if (G.g3dState === "NO_RESPONSE") { cls = "warn"; html += `<p>${esc(t("gm_3d_no_response"))}</p><div class="actions"><button type="button" id="gmTo2d">${esc(t("vm_map"))}</button></div>`; }
+      else if (G.g3dState === "LOADING") html += `<p>${esc(t("gm_3d_loading"))}</p>`;
+      if (G.g3dState !== "UNAVAILABLE") html += `<p class="muted small">${esc(t("gm_3d_surface_only"))}</p>`;
+    }
+    box.className = `gm-notice ${cls}`;
+    setHtml(box, html);
+    box.hidden = !html;
+    const chk = $("gmConsentChk"), btn = $("gmConsentBtn");
+    if (chk && btn) chk.onchange = () => { btn.disabled = !chk.checked; };
+    if (btn) btn.onclick = giveConsent;
+    const no = $("gmConsentNo"); if (no) no.onclick = () => setVm("model");
+    const rt = $("gmRetry"); if (rt) rt.onclick = () => { G.state = "IDLE"; G.csp = []; mapRefresh(); };
+    const to2 = $("gmTo2d"); if (to2) to2.onclick = () => setVm("map");
+    bindCrsForm("gmN");
+    if (S.vm === "g3d" && G.g3dState === "LOADED") box.hidden = !html;
+  }
+  async function giveConsent() {
+    const r = await apiPost("api/map-consent", { given: true });
+    if (r.status !== 200) { setStatus("error", (r.data && r.data.message) || t("failed")); return; }
+    if (G.data) G.data.consent = true;
+    G.state = "IDLE";
+    mapRefresh();
+  }
+  // ---- collar CRS: needed to place the drillholes (never guessed; the user confirms an EPSG code)
+  function crsFormHtml(p) {
+    return `<div class="optrow"><label for="${p}Epsg">EPSG</label> <input id="${p}Epsg" list="${p}List" inputmode="numeric" pattern="[0-9]{4,5}" size="8">
+      <datalist id="${p}List"><option value="32646">WGS 84 / UTM 46N</option><option value="32647">WGS 84 / UTM 47N</option>
+      <option value="32648">WGS 84 / UTM 48N</option><option value="32649">WGS 84 / UTM 49N</option><option value="4326">WGS 84 (lat/lon)</option></datalist>
+      <button type="button" id="${p}CrsBtn">${esc(t("crs_confirm_manual"))}</button></div><div class="muted small">${esc(t("gm_crs_help"))}</div>`;
+  }
+  function bindCrsForm(p) { const b = $(`${p}CrsBtn`); if (b) b.onclick = () => confirmCrs($(`${p}Epsg`).value); }
+  function renderGmGroup() {
+    const st = $("gmState");
+    if (!st) return;
+    const has = !!S.P;
+    $("gmGrp").hidden = !has;
+    if (!has) return;
+    const label = tr("gms_" + String(G.state).toLowerCase(), G.state);
+    setHtml(st, `<span class="st">${esc(label)}</span>${S.vm === "g3d" ? ` · ${esc(t("vm_g3d"))}: ${esc(tr("g3s_" + String(G.g3dState).toLowerCase(), G.g3dState))}` : ""}`);
+    document.querySelectorAll("#cMapType button").forEach((b) => b.classList.toggle("active", b.dataset.mt === S.mapType));
+    const crs = (S.P.dataset || {}).crs || {};
+    let ch = "";
+    if (!crs.epsg || G.showCrsForm) {
+      ch = `<div class="notice"><b>${esc(t("gm_crs_title"))}</b>${crs.epsg ? "" : `<div class="muted small">${esc(t("gm_crs_text"))}</div>`}${crsFormHtml("gmS")}</div>`;
+    } else {
+      ch = `<div class="small">CRS: EPSG:${esc(crs.epsg)} · ${esc(tr("crs_st_" + String(crs.status || "").toLowerCase(), crs.status || ""))} <button type="button" class="link" id="gmCrsChange">${esc(t("gm_crs_change"))}</button></div>`;
+    }
+    setHtml($("gmCrs"), ch);
+    bindCrsForm("gmS");
+    const cc = $("gmCrsChange"); if (cc) cc.onclick = () => { G.showCrsForm = true; renderGmGroup(); };
+    setHtml($("gmElev"), elevHtml());
+    const eb = $("gmElevBtn"); if (eb) eb.onclick = () => estimateElevations($("gmElevCmp") && $("gmElevCmp").checked);
+  }
+  // ---- collar elevations: MEASURED / GOOGLE_ELEVATION_ESTIMATED (approximate, on request) / UNKNOWN
+  function elevHtml() {
+    if (!G.data || !(G.data.holes || []).length) return "";
+    const hs = G.data.holes, n = (s) => hs.filter((h) => h.z_status === s).length;
+    const unknown = hs.filter((h) => h.z_status === "UNKNOWN"), est = unknown.filter((h) => G.elev.has(h.id));
+    let html = `<table class="grid gm-elev"><tr><th>${esc(t("gm_collar_z"))}</th><th>n</th></tr>
+      <tr><td>MEASURED</td><td class="n">${n("MEASURED")}</td></tr>${n("DEM_DERIVED") ? `<tr><td>DEM_DERIVED</td><td class="n">${n("DEM_DERIVED")}</td></tr>` : ""}
+      <tr><td>UNKNOWN</td><td class="n">${unknown.length}</td></tr><tr><td>GOOGLE_ELEVATION_ESTIMATED</td><td class="n">${est.length}</td></tr></table>`;
+    const ready = (G.state === "READY" || G.state === "OUTSIDE_CRS_AREA") && G.cfg && G.cfg.elevation;
+    if (ready && unknown.length) {
+      html += `<button type="button" id="gmElevBtn"${G.elevState === "RUNNING" ? " disabled" : ""}>${esc(t("gm_elev_btn"))}</button>
+        ${n("MEASURED") ? `<label class="chk"><input type="checkbox" id="gmElevCmp"${G.elevCompare ? " checked" : ""}> ${esc(t("gm_elev_compare"))}</label>` : ""}`;
+    }
+    if (G.elevState && G.elevState !== "DONE") html += `<div class="muted small">${esc(tr("gme_" + G.elevState.split(":")[0].toLowerCase(), G.elevState))}${G.elevState.includes(":") ? ` (${esc(G.elevState.split(":")[1])})` : ""}</div>`;
+    if (est.length) html += `<table class="grid gm-elev"><tr><th>${esc(t("drillhole"))}</th><th>≈ m</th></tr>${est.map((h) => `<tr><td>${esc(h.id)}</td><td class="n">${esc(fmt(G.elev.get(h.id).z))}</td></tr>`).join("")}</table>`;
+    const cmp = hs.filter((h) => h.z_status === "MEASURED" && G.elev.has(h.id)).map((h) => G.elev.get(h.id).z - h.z).sort((a, b) => a - b);
+    if (cmp.length) html += `<div class="small">${esc(t("gm_elev_offset"))}: ${esc(fmt(percentile(cmp, 50)))} m (n=${cmp.length}, ${esc(fmt(cmp[0]))} … ${esc(fmt(cmp[cmp.length - 1]))} m)</div>`;
+    if (est.length || cmp.length || (ready && unknown.length)) html += `<div class="muted small">${esc(t("gm_google_z_note"))}</div>`;
+    return html;
+  }
+  async function estimateElevations(compare) {
+    if (!(window.google && google.maps && G.data)) return;
+    G.elevCompare = !!compare;
+    const hs = G.data.holes.filter((h) => h.z_status === "UNKNOWN" || (compare && h.z_status === "MEASURED"));
+    if (!hs.length) return;
+    G.elevState = "RUNNING"; renderGmGroup();
+    try {
+      const { ElevationService } = await google.maps.importLibrary("elevation");
+      const svc = new ElevationService();
+      for (let k = 0; k < hs.length; k += 256) { // well below the documented 512 locations per request
+        const batch = hs.slice(k, k + 256);
+        const r = await svc.getElevationForLocations({ locations: batch.map((h) => ({ lat: h.lat, lng: h.lon })) });
+        (r && r.results ? r.results : []).forEach((x, j) => { if (x && Number.isFinite(x.elevation)) G.elev.set(batch[j].id, { z: x.elevation, res: x.resolution }); });
+      }
+      G.elevState = "DONE";
+    } catch (e) {
+      const code = (e && (e.code || e.name)) || "UNKNOWN_ERROR";
+      G.elevState = `ERROR:${code}`;
+      reportClientError({ stage: "map_elevation", kind: "google_maps", code, exception: e && e.name });
+    }
+    renderGmGroup(); renderCard();
+  }
+  function resetMap() { // a new model / cleared session: nothing of the previous project stays on the map
+    G.data = null; G.dataFor = null; G.fitted = null; G.elev.clear(); G.elevState = ""; G.colors = new Map(); G.lastFocus = []; G.showCrsForm = false;
+    if (G.overlay) G.overlay.setHoles([]);
+    G.lines.forEach((l) => l.setMap(null)); G.lines = []; G.rects.forEach((x) => x.setMap(null)); G.rects = [];
+    G.g3dItems.forEach((x) => x.remove()); G.g3dItems = [];
+    if (G.state !== "AUTH_ERROR") G.state = "IDLE";
+    $("gmCard").hidden = true; $("gmLegend").hidden = true; $("gmNotice").hidden = true;
+    ["gmNotice", "gmCrs", "gmElev"].forEach((id) => { $(id).__html = null; }); // a new project's questions start blank
+    applyVm(); renderGmGroup();
+  }
 
   // ------------------------------------------------------------------ schema mapping dialog
   let MAP = null; // { schema, request } while the dialog is open (memory only)
@@ -1912,6 +2390,17 @@
     $("btnFull").onclick = () => { const w = $("vpWrap"); (document.fullscreenElement ? document.exitFullscreen() : w.requestFullscreen()).catch(() => {}); };
     document.addEventListener("fullscreenchange", () => setTimeout(() => { if (S.plotKind) Plotly.Plots.resize("viewport"); }, 100));
     $("modalClose").onclick = () => $("modal").classList.remove("open");
+    // v4.9 view mode (3D model / satellite map / split / Google 3D), map type and map layers - display only
+    document.querySelectorAll("#cViewMode button").forEach((b) => { b.onclick = () => setVm(b.dataset.vm); });
+    document.querySelectorAll("#cMapType button").forEach((b) => {
+      b.onclick = () => {
+        S.mapType = b.dataset.mt; prefs.mapType = S.mapType; savePrefs();
+        if (G.map) G.map.setMapTypeId(S.mapType);
+        if (G.g3d) { try { G.g3d.mode = S.mapType === "hybrid" ? "HYBRID" : "SATELLITE"; } catch (e) { /* older API */ } }
+        renderGmGroup();
+      };
+    });
+    ["gmCollars", "gmTraces", "gmAreas", "gmColor"].forEach((id) => { $(id).onchange = () => guard("map", mapUpdate); });
   }
 
   async function start() {
@@ -1930,6 +2419,11 @@
     if (TABS.includes(hp.tab)) S.tab = hp.tab;
     await loadSession();
     renderEmpty();
+    if (S.session && S.session.authenticated) { // v4.9: the default view is split (map + model) when Google Maps is set up
+      try { G.cfg = await getJSON("api/maps-config"); } catch (e) { G.cfg = null; }
+    }
+    if (!S.vm) S.vm = G.cfg && G.cfg.configured ? "split" : "model";
+    applyVm();
     if (hp.auth_error) {
       const key = "auth_" + String(hp.auth_error).toLowerCase().replace(/[^a-z_]/g, "");
       setStatus("error", I18N[key] || t("auth_failed"));

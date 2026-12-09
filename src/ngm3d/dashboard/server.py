@@ -23,6 +23,10 @@ Routes
   POST /api/activity          the user is active in the page (renews the idle timeout)
   POST /api/crs               confirm the collar CRS {crs_epsg} - also while an import runs (applied before terrain)
   POST /api/resume            run the action interrupted by an expired Google sign-in (same account signed in again)
+  GET  /api/maps-config       v4.9 Google Maps (browser) settings: browser key, map ID, consent state - signed in only
+  GET  /api/map               v4.9 WGS84 collar positions + surface traces of the loaded model (pyproj; no Google call)
+  POST /api/map-consent       v4.9 the user confirms the project location may be shown on Google Maps {given}
+  POST /api/client-error      v4.9 the page reports which step of loading / drawing failed (codes only, logged)
 """
 
 from __future__ import annotations
@@ -37,7 +41,7 @@ import threading
 import time
 import urllib.parse
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -45,6 +49,7 @@ from typing import Any, Callable, Mapping
 
 from .. import TEMPLATE_ID, config
 from .. import memory as memwatch
+from ..geo import map_payload
 from ..cloud_guard import require_cloud
 from ..connectors.base import SourceAccessError, SourceConnector
 from ..connectors.urls import InvalidSourceURL, parse_drive_url
@@ -62,6 +67,30 @@ COOKIE = "ngm_sid"
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+
+
+
+def maps_csp(nonce: str) -> str:
+    """v4.9: the page's CSP when Google Maps is configured - Google's recommended strict (nonce-based) policy:
+    only this page's own nonced scripts run, and the scripts they load (the Maps JavaScript API) are trusted by
+    'strict-dynamic'; images / data from the Google Maps hosts only (Maps JavaScript API CSP guide)."""
+    return (f"default-src 'self'; script-src 'nonce-{nonce}' 'strict-dynamic' 'unsafe-eval' blob: https:; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "img-src 'self' data: blob: https://*.googleapis.com https://*.gstatic.com *.google.com *.googleusercontent.com; "
+            "connect-src 'self' https://*.googleapis.com *.google.com https://*.gstatic.com data: blob:; "
+            "font-src 'self' https://fonts.gstatic.com; frame-src *.google.com; worker-src blob:; object-src 'none'; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+
+
+_SCRIPT_TAG = re.compile(rb"<script(?=[\s>])")
+_CLIENT_TOKEN = re.compile(r"^[A-Za-z0-9_]{1,40}$")  # codes / exception class names only
+_CLIENT_ENDPOINT = re.compile(r"^[a-z0-9_\-]{1,40}$")  # one of this server's API path names, no query
+
+
+class _Offline:
+    """v4.9: no Google Drive access - a CRS rebuild from the session's packed tables reads nothing."""
+
+
 SECURITY_HEADERS = {
     "Content-Security-Policy": CSP,
     "X-Content-Type-Options": "nosniff",
@@ -85,7 +114,8 @@ ERROR_HTTP = {"INVALID_URL": 400, "NOT_A_FOLDER": 400, "NOT_SIGNED_IN": 401, "AU
               "DOWNLOAD_QUOTA_EXCEEDED": 429, "SHORTCUT_BROKEN": 422, "RANGE_UNSUPPORTED": 422,
               # this server's own limits (memory of the instance, processing time)
               "OUT_OF_MEMORY": 503, "TIME_LIMIT": 503, "NO_TERRAIN_CONTEXT": 409,
-              "MEMORY_BUDGET": 503}  # v4.8: a job not started / stopped to keep the instance alive
+              "MEMORY_BUDGET": 503,  # v4.8: a job not started / stopped to keep the instance alive
+              "LEGACY_TERRAIN_DISABLED": 409}  # v4.9: project rasters are not read (Google Maps in the browser)
 AUDIT_KEYS = ("holes_discovered", "holes_absolute_3d", "holes_relative_only", "holes_excluded", "holes_filtered_out",
               "holes_by_exclusion_reason", "collars_dem_derived", "collars_measured_elevation")
 _HOLE_TOKEN = re.compile(r"^[A-Za-z0-9*?_.\-]{1,40}$")
@@ -103,6 +133,15 @@ def _versioned_assets(html: bytes) -> bytes:
             return m.group(0)
         return m.group(1) + b'="' + m.group(2) + b"?v=" + digest.encode() + b'"'
     return _ASSET_RE.sub(ver, html)
+
+
+def _consent_key(m: Any) -> str:
+    src = getattr(m, "source", None) or {}
+    return hashlib.sha256(f"{src.get('type')}|{src.get('id')}".encode()).hexdigest()[:16]
+
+
+def _consent_ok(s: Session) -> bool:
+    return bool(s.model is not None and s.map_consent and s.map_consent == _consent_key(s.model))
 
 
 def plotly_js_path() -> Path | None:
@@ -141,6 +180,8 @@ class ServerConfig:
     job_result_seconds: float = 15 * 60  # a finished background job's answer is kept this long
     max_terrain_contexts: int = 2  # sessions that keep a terrain-retry context (memory bound)
     hard_stop_grace_s: float = 60  # a single step that overruns the job limit is stopped after this
+    # v4.9 Google Maps in the browser (key from the environment only; empty = not configured)
+    maps: dict[str, Any] = field(default_factory=lambda: config.maps_settings({}))
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "ServerConfig":
@@ -162,7 +203,8 @@ class ServerConfig:
                    max_body=int(srv.get("max_request_kb", 256)) * 1024,
                    max_job_seconds=num("NGM_MAX_JOB_MINUTES", srv.get("max_job_minutes", 20)) * 60,
                    job_result_seconds=float(srv.get("job_result_minutes", 15)) * 60,
-                   max_terrain_contexts=int(srv.get("max_terrain_contexts", 2)))
+                   max_terrain_contexts=int(srv.get("max_terrain_contexts", 2)),
+                   maps=config.maps_settings(env))
 
 
 ConnectorFactory = Callable[[Session], SourceConnector]
@@ -370,7 +412,8 @@ class Handler(BaseHTTPRequestHandler):
         if cache == NO_STORE:
             self.send_header("Pragma", "no-cache")
         for k, v in SECURITY_HEADERS.items():
-            self.send_header(k, v)
+            if k not in (headers or {}):  # v4.9: the page may carry its own CSP / referrer policy
+                self.send_header(k, v)
         if self._secure():
             self.send_header("Strict-Transport-Security", "max-age=31536000")
         if self._set_cookie is not None:
@@ -395,14 +438,22 @@ class Handler(BaseHTTPRequestHandler):
                  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}.get(target.suffix,
                                                                                "application/octet-stream")
         body = target.read_bytes()
+        extra: dict[str, str] | None = None
         if target.suffix == ".html":
             # every script / stylesheet URL carries its content hash: a new deployment is never mixed
             # with an older cached file (v4.3 showed the raw key "drive_test" for that reason)
             body = _versioned_assets(body)
             cache = NO_STORE
+            if self.app.cfg.maps.get("key"):
+                # v4.9: Google Maps - a nonce-based CSP for this response, and the page's origin (never its path)
+                # sent with requests to Google so the browser key's website restriction can be checked
+                nonce = secrets.token_urlsafe(18)
+                body = _SCRIPT_TAG.sub(b'<script nonce="' + nonce.encode() + b'"', body)
+                extra = {"Content-Security-Policy": maps_csp(nonce),
+                         "Referrer-Policy": "strict-origin-when-cross-origin"}
         else:
             cache = "private, max-age=31536000, immutable" if versioned else "no-cache"
-        self._send(200, body, ctype, cache)
+        self._send(200, body, ctype, cache, headers=extra)
 
     # ------------------------------------------------------------------ sessions
     def _session(self, create: bool = False, touch: bool = True) -> Session | None:
@@ -468,6 +519,11 @@ class Handler(BaseHTTPRequestHandler):
                                                      "max_hours": round(cfg.max_age_seconds / 3600, 2),
                                                      "persistent": False},
                                         "dem_repositories_configured": len(repository_urls()),
+                                        # v4.9: whether the map can work (never the key) and whether project
+                                        # rasters are read at all (legacy workflow, off by default)
+                                        "maps": {"configured": bool(cfg.maps.get("key")),
+                                                 "map_id": bool(cfg.maps.get("map_id"))},
+                                        "legacy_raster_terrain": config.legacy_raster_terrain(),
                                         "memory": self._memory_health()})
             if path == "/auth/login":
                 return self._login()
@@ -501,6 +557,8 @@ class Handler(BaseHTTPRequestHandler):
                 out["session_lost"] = self.app.store.end_reason(sid)
             return self._json(200, out)
         s = self._require_session()
+        if name == "maps-config":
+            return self._json(200, self._maps_config(s))
         if name == "progress":
             p = dict(s.progress or {"running": False})
             p["model_version"] = s.model_version
@@ -539,6 +597,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, m.discovery)
         if name == "terrain_report":
             return self._json(200, m.terrain_report)
+        if name == "map":
+            return self._json(200, self._map(s, m))
         if name == "terrain":
             if not m.terrain_gz:
                 return self._json(404, {"error": "No terrain was built for this dataset.", "error_code": "NO_TERRAIN",
@@ -592,6 +652,29 @@ class Handler(BaseHTTPRequestHandler):
                 "target_mb", "soft_mb", "hard_mb", "peak_since_start_mb", "running_jobs")
         return {k: m.get(k) for k in keys}
 
+    def _maps_config(self, s: Session) -> dict[str, Any]:
+        """v4.9: what the page needs to load Google Maps in the browser. The browser key is meant to be public
+        (restricted to this website by the key's HTTP-referrer restriction) but is served to signed-in users only."""
+        mp = self.app.cfg.maps
+        return {"configured": bool(mp.get("key")), "key": mp.get("key") or None, "map_id": mp.get("map_id") or None,
+                "version": mp.get("version") or "weekly", "elevation": bool(mp.get("elevation")),
+                "maps3d": bool(mp.get("maps3d")), "consent": _consent_ok(s),
+                "legacy_raster_terrain": config.legacy_raster_terrain()}
+
+    @staticmethod
+    def _map(s: Session, m: ModelResult) -> dict[str, Any]:
+        """v4.9: the model's collars in WGS84 (pyproj) and the surface projection of each trace - computed here,
+        sent only to this session's page; no Google service is called by the server."""
+        crs = (m.geo_context or {}).get("crs") or {}
+        key = (crs.get("epsg"), crs.get("status"), m.processed_at)
+        cached = getattr(m, "_map_cache", None)
+        if cached is not None and cached[0] == key:
+            out = cached[1]
+        else:
+            out = map_payload(m.geo_context or {}, crs)
+            m._map_cache = (key, out)  # type: ignore[attr-defined] - small (collars + decimated traces)
+        return {**out, "consent": _consent_ok(s), "model_version": s.model_version}
+
     @staticmethod
     def _model_info(s: Session | None) -> dict[str, Any] | None:
         m = s.model if s else None
@@ -606,6 +689,10 @@ class Handler(BaseHTTPRequestHandler):
                 "diagnostic_id": (m.diagnostic or {}).get("id"),
                 # terrain can be retried / loaded for another area without re-reading the drillholes
                 "terrain_retry": bool(getattr(s, "terrain_ctx", None)) and m.phase == "complete",
+                # v4.9: the collar CRS of this model (the map needs an EPSG code) and whether it can be rebuilt
+                # from session memory (CRS confirmation without re-reading Drive)
+                "crs": {k: ((m.geo_context or {}).get("crs") or {}).get(k) for k in ("status", "epsg", "text")},
+                "rebuild": bool(getattr(s, "terrain_ctx", None)) and m.phase == "complete",
                 # v4.5: selected files not read yet (time / memory budget) that Continue processing reads
                 "files_waiting": files_waiting(getattr(s, "terrain_ctx", None)) if m.phase == "complete" else 0}
 
@@ -705,15 +792,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "timing": self._timing(s)})
             if path == "/api/crs":
                 return self._confirm_crs(s, body)
+            if path == "/api/map-consent":
+                return self._map_consent(s, body)
+            if path == "/api/client-error":
+                return self._client_error(s, body)
             if path == "/api/resume":
                 r = s.resume
                 if not r:
                     return self._json(409, {"ok": False, "error_code": "NOTHING_TO_RESUME",
                                             "message": "No interrupted step is waiting in this session."})
-                if r.get("kind") == "terrain" and getattr(s, "terrain_ctx", None):
+                kind = r.get("kind")
+                if kind == "terrain" and not config.legacy_raster_terrain():
+                    kind = "crs" if r.get("crs") else None  # v4.9: nothing of a raster retry is resumed
+                if kind in ("terrain", "crs") and getattr(s, "terrain_ctx", None):
                     s.resume = None
                     return self._run_job(s, dict(s.request or {}), refresh=False, background=body.get("async") is True,
-                                         kind="terrain", area=r.get("area"), crs=r.get("crs"), dem=r.get("dem"))
+                                         kind=kind, area=r.get("area"), crs=r.get("crs"), dem=r.get("dem"))
                 if r.get("kind") == "continue" and (getattr(s, "terrain_ctx", None) or s.pending_ctx):
                     s.resume = None
                     req = dict((s.pending_request if s.pending_ctx else s.request) or {})
@@ -762,6 +856,13 @@ class Handler(BaseHTTPRequestHandler):
                     extra["dem"] = dem
                 if extra.get("crs"):
                     s.pending_crs = None  # applied by this terrain run
+                if not config.legacy_raster_terrain():
+                    if extra.get("crs"):  # v4.9: a CRS confirmation rebuilds the model; no raster is read
+                        return self._run_job(s, dict(s.request or {}), refresh=False,
+                                             background=body.get("async") is True, kind="crs", crs=extra["crs"])
+                    return self._json(409, {"ok": False, "error_code": "LEGACY_TERRAIN_DISABLED",
+                                            "message": "Project DEM / orthophoto files are not read in this version: "
+                                                       "the geographical view is Google Maps in the browser."})
                 return self._run_job(s, dict(s.request or {}), refresh=False, background=body.get("async") is True,
                                      kind="terrain", area=area, **extra)
             if path == "/api/continue":  # v4.5: read the files the last run did not reach, nothing twice
@@ -840,11 +941,49 @@ class Handler(BaseHTTPRequestHandler):
                                     "message": f"EPSG:{crs['epsg']} is applied to the import that is running."})
         if s.model is not None and s.model.ok and getattr(s, "terrain_ctx", None):
             s.pending_crs = None
+            # v4.9: the loaded model is rebuilt from session memory with the confirmed CRS (no Drive read; with the
+            # legacy raster workflow on, terrain is retried as before)
+            kind = "terrain" if config.legacy_raster_terrain() else "crs"
             return self._run_job(s, dict(s.request or {}), refresh=False, background=body.get("async") is True,
-                                 kind="terrain", area=_clean(body.get("area"), 200) or None, crs=crs)
+                                 kind=kind, area=_clean(body.get("area"), 200) or None, crs=crs)
         s.pending_crs = crs
+        log.info("crs confirmed applied=PENDING_NEXT_IMPORT model=%s", s.model is not None)
         return self._json(200, {"ok": True, "applied": "PENDING_NEXT_IMPORT",
-                                "message": f"EPSG:{crs['epsg']} will be applied to the next import in this session."})
+                                "message": f"EPSG:{crs['epsg']} will be applied to the next import in this session"
+                                           + (" (the loaded model's processing context is no longer held in server "
+                                              "memory: generate the model again to apply it)." if s.model else ".")})
+
+    def _map_consent(self, s: Session, body: dict) -> None:
+        """v4.9: the signed-in user confirms that showing this project's location on Google Maps is authorised
+        (memory only, for the loaded model's source; a different project asks again)."""
+        if s.model is None or not s.model.ok:
+            return self._json(409, {"ok": False, "error_code": "NOTHING_LOADED",
+                                    "message": "No drillhole model is loaded."})
+        given = body.get("given") is True
+        s.map_consent = _consent_key(s.model) if given else None
+        log.info("map consent given=%s", given)
+        return self._json(200, {"ok": True, "consent": given})
+
+    def _client_error(self, s: Session, body: dict) -> None:
+        """v4.9: the page reports which step of loading or drawing the model failed (fixed tokens only: stage,
+        kind, endpoint, HTTP status, exception class) - one log line, no message text, no data."""
+        if s.client_errors >= 50:
+            return self._json(429, {"ok": False, "error_code": "RATE_LIMITED"})
+        s.client_errors += 1
+        fields = {}
+        for k in ("stage", "kind", "endpoint", "exception", "code"):
+            v = str(body.get(k) or "")
+            pattern = _CLIENT_ENDPOINT if k == "endpoint" else _CLIENT_TOKEN
+            fields[k] = (v if pattern.match(v) else "invalid") if v and v != "-" else "-"
+        try:
+            http = int(body.get("http_status") or 0)
+        except (TypeError, ValueError):
+            http = 0
+        diag = secrets.token_hex(4)
+        log.warning("client error diag=%s stage=%s kind=%s endpoint=%s http=%s exception=%s code=%s model_version=%s "
+                    "boot=%s", diag, fields["stage"], fields["kind"], fields["endpoint"], http, fields["exception"],
+                    fields["code"], s.model_version, self.app.boot_id)
+        return self._json(200, {"ok": True, "diagnostic_id": diag})
 
     def _drive_test(self, body: dict, s: Session) -> None:
         """Google Drive connection test for the signed-in user (connectors/drive_check.py). Bounded,
@@ -886,9 +1025,11 @@ class Handler(BaseHTTPRequestHandler):
         handed_off = False
         try:
             try:
-                connector = app.connector_for(s)
+                # v4.9: a CRS rebuild without raster terrain reads nothing from Google Drive (session memory only)
+                connector = (_Offline() if kind == "crs" and not config.legacy_raster_terrain()  # type: ignore[assignment]
+                             else app.connector_for(s))
             except AuthError as exc:
-                if exc.code == "AUTH_EXPIRED" and kind in ("terrain", "continue"):
+                if exc.code == "AUTH_EXPIRED" and kind in ("terrain", "continue", "crs"):
                     s.resume = {"kind": kind, "area": area, "crs": crs, "dem": dem}
                 raise
             if not app.jobs.acquire(blocking=False):
@@ -903,7 +1044,7 @@ class Handler(BaseHTTPRequestHandler):
                 app.jobs.release()
                 log.warning("job refused code=MEMORY_BUDGET kind=%s need_mb=%s used_mb=%s soft_mb=%s hard_mb=%s",
                             kind, decision["need_mb"], decision["used_mb"], decision["soft_mb"], decision["hard_mb"])
-                if kind in ("terrain", "continue"):
+                if kind in ("terrain", "continue", "crs"):
                     s.resume = {"kind": kind, "area": area, "crs": crs, "dem": dem}
                 return self._json(503, {"ok": False, "error_code": "MEMORY_BUDGET", "memory": decision,
                                         "message": memwatch.describe(decision), "model": Handler._model_info(s)})
@@ -972,7 +1113,8 @@ class Job:
         s.cancel_requested = False
         s.job = {"id": self.id, "state": "running", "phase": None, "http_status": None, "result": None,
                  "started": self.started, "finished": None, "background": background, "kind": kind}
-        self.progress({"import": STAGES[0], "continue": "read_tables"}.get(kind, "terrain_search"), None)
+        self.progress({"import": STAGES[0], "continue": "read_tables", "crs": "qaqc_xyz"}.get(kind, "terrain_search"),
+                      None)
 
     # ------------------------------------------------------------------ callbacks from the engine
     def current(self) -> bool:
@@ -1034,7 +1176,7 @@ class Job:
     # ------------------------------------------------------------------ run
     def run(self) -> tuple[int, dict[str, Any]]:
         try:
-            if self.kind == "terrain":
+            if self.kind in ("terrain", "crs"):
                 result = terrain_update(self.connector, self.s.terrain_ctx, self.area, self.progress,
                                         cancelled=self.cancelled, deadline=self.deadline, crs=self.crs, dem=self.dem)
             elif self.kind == "continue":
@@ -1105,7 +1247,7 @@ class Job:
                         snap.get("used_mb"), snap.get("hard_mb"))
         if result.error_code == "AUTH_EXPIRED":
             s.auth = None
-            if self.kind in ("terrain", "continue"):
+            if self.kind in ("terrain", "continue", "crs"):
                 s.resume = {"kind": self.kind, "area": self.area, "crs": self.crs, "dem": self.dem}
         self.app.store.touch(s)  # the end of a job counts as activity (a long run never ends the session)
         seconds = time.time() - self.started
@@ -1119,8 +1261,10 @@ class Job:
         if result.ok:
             result.release_tables()
             ctx, result.retained = result.retained, None
-            if self.kind == "terrain" and self.crs:  # a later Refresh keeps the confirmed collar CRS
+            if self.kind in ("terrain", "crs") and self.crs:  # a later Refresh keeps the confirmed collar CRS
                 req = {**req, "mapping": {**(req.get("mapping") or {}), "crs": self.crs}}
+                if s.pending_crs and s.pending_crs.get("epsg") == self.crs.get("epsg"):
+                    s.pending_crs = None
             gc_crs = result.geo_context.get("crs") or {}
             applied = self.applied_crs if (self.applied_crs and gc_crs.get("status") == "CONFIRMED_BY_USER"
                                            and gc_crs.get("epsg") == self.applied_crs.get("epsg")) else None
@@ -1134,6 +1278,12 @@ class Job:
                 self.app.keep_context(s, ctx)  # a new import replaces (or drops) the terrain context
             if self.kind == "import" or self.from_pending:
                 s.pending_ctx = s.pending_request = None
+            if s.pending_crs and s.pending_crs.get("epsg") != (result.geo_context.get("crs") or {}).get("epsg"):
+                # v4.9: confirmed too late for this run (while the model was being built): the page applies it now
+                # by a rebuild from session memory - never left as "accepted" while the model shows CRS UNKNOWN
+                failure_extra["crs_pending"] = {"epsg": s.pending_crs.get("epsg"),
+                                                "rebuild": bool(getattr(s, "terrain_ctx", None))}
+                log.info("crs pending after run kind=%s rebuild=%s", self.kind, bool(getattr(s, "terrain_ctx", None)))
         else:
             pending = result.retained if result.error_code == "READ_INCOMPLETE" else None
             result.retained = None
@@ -1235,7 +1385,8 @@ def serve(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str] | No
     srv = make_server(host, port, env)
     from ..terrain import capability
 
-    capability.check_at_startup_async()  # child process: raster support known before the first job
+    if config.legacy_raster_terrain():  # v4.9: project rasters are not read by default - no GDAL probe
+        capability.check_at_startup_async()  # child process: raster support known before the first job
     mode = srv.app.mode
     note = "SYNTHETIC DEMO DATA ONLY" if mode == "demo" else f"auth={mode}, cloud={srv.app.cloud_env}"
     print(f"NGM | Geological 3D Dashboard on http://{host}:{srv.server_address[1]}  ({note})", flush=True)

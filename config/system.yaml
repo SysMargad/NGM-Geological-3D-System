@@ -93,6 +93,10 @@ memory:
   import_job_mb: 60
   rebuild_mb_per_1000_values: 0.15
   rebuild_base_mb: 30
+  # v5.0: loading another area's terrain onto the loaded model does not rebuild the drillhole model (the collar
+  # table only is unpacked): GDAL block cache (terrain.gdal_cache_mb) + the grids, which terrain.memory_plan
+  # fits to the measured headroom.
+  terrain_area_job_mb: 80
 
 server:
   # Sessions live in server memory only and are destroyed on logout, clear, expiry or restart.

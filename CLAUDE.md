@@ -103,8 +103,10 @@
   (`SUPERSEDED_BY_OPTIMISED`), `selection_reasons` in the terrain report, `NO_SURVEYED_COLLARS` vertical
   status (all collars `DEM_DERIVED`, labelled estimates). Project aliases only from env
   `NGM_PROJECT_ALIASES` (hints, never proof). Page: 7 progress steps (`#runSteps`), manual actions under
-  `#advOpts`, area selection loads its terrain (`autoAreaTerrain`). Tests: `tests/test_one_click.py`,
-  `tests/test_v5_terrain.py`; browser: `python -m tests.bench.serve_workload --cluster-m 1000` +
+  `#advOpts`, area selection loads its terrain (`autoAreaTerrain`). An area load never rebuilds the
+  drillhole model: `engine.area_reuse` → collar table only, the session's model reused (`_with_terrain`),
+  admitted with `memory.terrain_area_job_mb`; new DEM values at collars → an admitted rebuild. Tests:
+  `tests/test_one_click.py`, `tests/test_v5_terrain.py`, `tests/test_area_reuse.py`; browser: `python -m tests.bench.serve_workload --cluster-m 1000` +
   `python -m tests.bench.browser_workflow <url> --channel msedge --areas 3 --expect-area-load`
   (both need `PYTHONPATH=src;.` outside pytest).
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).

@@ -335,6 +335,8 @@ def job_need_mb(kind: str, value_rows: int = 0) -> float:
     c = config.system().get("memory", {}) or {}
     if kind == "import":
         return float(c.get("import_job_mb", 60))
+    if kind == "terrain_area":  # v5.0: an area's terrain added to the loaded model (no drillhole rebuild)
+        return float(c.get("terrain_area_job_mb", 80))
     return float(c.get("rebuild_base_mb", 30)) + float(c.get("rebuild_mb_per_1000_values", 0.15)) * value_rows / 1000
 
 

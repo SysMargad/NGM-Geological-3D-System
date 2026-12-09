@@ -67,11 +67,14 @@ from .discovery.classify import KW as _CLASSIFY_KW
 from .discovery.provenance import DATASETS, is_integrated, select_sources
 
 PXRF_KW = _CLASSIFY_KW["pxrf"]
+from .memory import MemoryBudgetExceeded, admit, job_need_mb, require
 from .memory import current as memory_now
+from .memory import describe as memory_refusal
 from .util import fingerprint, memory_mb, release_memory, scrub_secrets, utcnow
 from .validation.audit import audit_summary, hole_audit, holes_in_paths
 from .validation.completeness import completeness
 from .validation.qaqc import apply_qaqc
+from .validation.report import refresh_terrain as refresh_terrain_report
 from .validation.report import render_report
 from .visualization.model import audit_records, build_payload, encode_payload
 from .visualization.model import model_config as build_model_config
@@ -311,22 +314,31 @@ def raster_terrain_disabled() -> TerrainResult:
                                                     "switched off in this deployment (NGM_RASTER_TERRAIN=0).")
 
 
-def _apply_late_crs(tables: dict[str, Any], ctx: dict[str, Any]) -> bool:
-    """A collar CRS the user confirmed while this import ran (session only) - applied to the model's tables
-    unless the same EPSG is already applied. Returns True when the CRS changed."""
+def _late_crs(tables: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any] | None:
+    """A collar CRS the user confirmed while this run was going (session only) that differs from the one the
+    tables have; None otherwise. Nothing is applied here."""
     prov = ctx.get("crs_provider")
     if prov is None:
-        return False
+        return None
     try:
         confirmed = prov()
     except Exception:  # noqa: BLE001 - a session callback never breaks processing
-        return False
+        return None
     if not confirmed or not confirmed.get("epsg"):
-        return False
+        return None
     cur = tables.get("crs") or {}
     if cur.get("status") == "CONFIRMED_BY_USER" and cur.get("epsg") == int(confirmed["epsg"]):
-        return False
+        return None
     if cur.get("epsg") and cur.get("status") == "STATED_IN_SOURCE" and cur.get("epsg") == int(confirmed["epsg"]):
+        return None
+    return confirmed
+
+
+def _apply_late_crs(tables: dict[str, Any], ctx: dict[str, Any]) -> bool:
+    """A collar CRS the user confirmed while this import ran (session only) - applied to the model's tables
+    unless the same EPSG is already applied. Returns True when the CRS changed."""
+    confirmed = _late_crs(tables, ctx)
+    if confirmed is None:
         return False
     ctx["req"] = _with_crs(ctx["req"], confirmed)
     ctx["ov"] = Overrides.from_dict(ctx["req"].mapping)
@@ -763,16 +775,37 @@ def terrain_update(connector: SourceConnector, retained: dict[str, Any], area: s
                    progress: ProgressFn | None = None, cancelled: Callable[[], bool] | None = None,
                    deadline: float | None = None, crs: dict[str, Any] | None = None,
                    dem: str | None = None,
-                   crs_provider: Callable[[], dict[str, Any] | None] | None = None) -> ModelResult:
+                   crs_provider: Callable[[], dict[str, Any] | None] | None = None,
+                   model: ModelResult | None = None) -> ModelResult:
     """Retry the terrain stages, or load the terrain of another exploration area, for the model
     of a previous run - without re-reading the drillhole files: the normalised tables come from
     `retained` (process(..., retain=True)). Terrain already loaded for other areas is kept.
     v4.6: `crs` = the collar CRS the user confirmed ({"epsg", "confirmed_by"}) - applied to this
     session's model only; `dem` = the repository DEM the user chose when the project match was
-    ambiguous (file ID). v5.0: `crs_provider` - a collar CRS confirmed while this step runs (one-click run)."""
+    ambiguous (file ID). v5.0: `crs_provider` - a collar CRS confirmed while this step runs (one-click run);
+    `model` = the session's model of `retained`: another area's terrain is added to it without rebuilding
+    the drillhole model when `area_reuse` allows it."""
     return _run("terrain", connector, progress, cancelled, deadline,
                 lambda step, st, clock, diag_id, t0: _terrain_retry(connector, retained, area, step, st, diag_id,
-                                                                    t0, clock, crs, dem, crs_provider))
+                                                                    t0, clock, crs, dem, crs_provider, model))
+
+
+def area_reuse(retained: dict[str, Any] | None, area: str | None, crs: dict[str, Any] | None = None,
+               dem: str | None = None, model: ModelResult | None = None) -> bool:
+    """v5.0: may this terrain step load an area's terrain onto the session's model WITHOUT rebuilding the
+    drillhole model? Only for an area request with the area of each hole known, no collar CRS or DEM choice
+    to apply, terrain already read for this model, and the model built from exactly these tables (same
+    collar CRS). The server sizes the job's memory estimate with the same answer."""
+    if not area or not retained or model is None or not model.ok or (crs and crs.get("epsg")) or dem:
+        return False
+    c, t = retained.get("ctx") or {}, retained.get("tables") or {}
+    prev = c.get("terrain")
+    if not c.get("hole_areas") or prev is None or prev.status in ("PENDING", "NOT_STARTED", "DISABLED"):
+        return False
+    kind, crs_now = t.get("crs", (None, None))
+    if (t.get("collars") or (None,))[0] != "frame" or kind != "value":
+        return False
+    return (model.geo_context.get("crs") or {}).get("epsg") == (crs_now or {}).get("epsg")
 
 
 def _run(kind: str, connector: SourceConnector, progress, cancelled, deadline, body) -> ModelResult:
@@ -809,6 +842,10 @@ def _run(kind: str, connector: SourceConnector, progress, cancelled, deadline, b
         result = ModelResult("FAILED", "Processing was cancelled. Nothing was stored; the previous model "
                                        "(if any) is unchanged.", "CANCELLED")
         result.diagnostic = _diagnostic(diag_id, "cancelled", step, st, exc, t0)
+        result.discovery = _failed_discovery(connector, st, [], result.diagnostic)
+    except MemoryBudgetExceeded as exc:  # v5.0: a rebuild not started inside a step (the session's model stays)
+        result = ModelResult("FAILED", memory_refusal(exc.decision), "MEMORY_BUDGET")
+        result.diagnostic = _diagnostic(diag_id, "memory", step, st, exc, t0)
         result.discovery = _failed_discovery(connector, st, [], result.diagnostic)
     except MemoryError as exc:
         gc.collect()
@@ -1039,9 +1076,12 @@ def _area_holes(areas: dict | None, area: str | None) -> set[str] | None:
 
 def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: _RunState, clock: StageClock,
                     diag_id: str, t0: float, area: str | None, retain: bool,
-                    previous: TerrainResult | None = None) -> ModelResult:
+                    previous: TerrainResult | None = None,
+                    reuse: tuple[ModelResult, dict[str, Any]] | None = None) -> ModelResult:
+    """D-G. `reuse` (v5.0, area loads - `area_reuse`): (the session's model, its retained context); `tables`
+    then holds the collar table only and the model is reused, not rebuilt (`_with_terrain`)."""
     incomplete: list[str] = ctx["incomplete"]
-    if _apply_late_crs(tables, ctx):  # confirmed while the import was running
+    if reuse is None and _apply_late_crs(tables, ctx):  # confirmed while the import was running
         ctx["crs_late"] = True
     frames = ctx.pop("packed_frames", None)
     if retain and frames is None and built is None:
@@ -1119,7 +1159,26 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
         # G: DEM samples / derived elevations change collars and audit reasons: recompute; otherwise
         # only the terrain state changes
         step("terrain_model")
-        if built is None or terrain.filled or terrain.samples or ctx.get("crs_late"):
+        if reuse is not None and (terrain.samples != previous.samples or terrain.filled != previous.filled):
+            # v5.0: this area load found DEM values at collars the model does not have yet (a raster inspected only
+            # now): the drillhole model changes - rebuilt from the session's tables when memory allows it
+            # (estimated like any rebuild), otherwise the model's elevations stay as they are and the user is told
+            rows = context_rows(reuse[1])
+            decision = admit(job_need_mb("terrain", rows), "terrain_job")
+            if decision["ok"]:
+                tables = _restore(reuse[1])[0]
+                reuse = None
+            else:
+                new = sum(1 for h in terrain.filled if h not in previous.filled)
+                terrain.samples, terrain.filled = previous.samples, previous.filled
+                terrain.hints.append(
+                    f"DEM values at collars changed in this step ({new} new DEM-derived collar elevation(s)) but the "
+                    f"drillhole model was not rebuilt to keep the server within memory ({memory_refusal(decision)}) - "
+                    "the model keeps its earlier elevations; use 'Retry terrain' to apply them.")
+        if reuse is not None:
+            # v5.0: the drillhole model is unchanged - reused as it is; only the terrain is new
+            final = _with_terrain(reuse[0], ctx, terrain)
+        elif built is None or terrain.filled or terrain.samples or ctx.get("crs_late"):
             # v4.8: the pre-terrain tables go before the model is rebuilt (never two full sets in memory);
             # a failure from here falls back to the published model or rebuilds without terrain
             built = None
@@ -1139,6 +1198,9 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
                                 "without it.")
     except Exception as exc:  # incl. MemoryError and Drive errors: terrain never removes the model
         gc.collect()
+        if reuse is not None:
+            # an area load onto the session's model: a failure leaves that model (and its terrain) as it is
+            raise
         d = _diagnostic(diag_id, "memory" if isinstance(exc, MemoryError) else "internal", step, st, exc, t0)
         log.error("terrain stage failed diag=%s exception=%s location=%s", diag_id, type(exc).__name__,
                   " <- ".join(reversed(d["location"])) or "-")
@@ -1261,7 +1323,8 @@ def _pack_frame(df: pd.DataFrame) -> dict[str, Any]:
             codes, uniques = pd.factorize(col, use_na_sentinel=False)
             codes = np.ascontiguousarray(codes.astype(np.int32))
             cols.append((name, "o", dt, zlib.compress(codes.tobytes(), 6), list(uniques)))
-    index = None if isinstance(df.index, pd.RangeIndex) and df.index.start == 0 and df.index.step == 1         else list(df.index)
+    plain = isinstance(df.index, pd.RangeIndex) and df.index.start == 0 and df.index.step == 1
+    index = None if plain else list(df.index)
     return {"n": len(df), "cols": cols, "index": index, "attrs": dict(df.attrs)}
 
 
@@ -1363,6 +1426,8 @@ def _retain(connector, tables: dict, ctx: dict, result: ModelResult,
             packed[k] = pf[k]
         else:
             packed[k] = ("value", v)
+    for k, v in pf.items():  # v5.0: an area load restored the collar table only - the other frames stay packed
+        packed.setdefault(k, v)
     keep = {k: v for k, v in ctx.items() if k not in ("filt", "ov", "disc", "crs_provider")}
     keep["disc"] = _light_disc(ctx["disc"])
     keep["terrain"] = terrain
@@ -1383,8 +1448,10 @@ def context_rows(retained: dict[str, Any] | None) -> int:
     return n
 
 
-def _restore(retained: dict[str, Any]) -> tuple[dict, dict]:
-    tables = {k: (_unpack_frame(v) if kind == "frame" else v) for k, (kind, v) in retained["tables"].items()}
+def _restore(retained: dict[str, Any], only: tuple[str, ...] | None = None) -> tuple[dict, dict]:
+    """The session's tables unpacked (`only`: just these frames - the other values are always included)."""
+    tables = {k: (_unpack_frame(v) if kind == "frame" else v) for k, (kind, v) in retained["tables"].items()
+              if kind != "frame" or only is None or k in only}
     return tables, dict(retained["ctx"])
 
 
@@ -1519,7 +1586,8 @@ def _continue(connector, retained: dict[str, Any], step: _Progress, st: _RunStat
     crs_changed = _apply_late_crs(merged, ctx)
     if crs_changed:
         ctx["crs_late"] = True
-    if previous is not None and previous.status not in ("PENDING", "NOT_STARTED") and not new_collars             and not crs_changed:
+    if (previous is not None and previous.status not in ("PENDING", "NOT_STARTED") and not new_collars
+            and not crs_changed):
         # no new collar: the terrain already read for this model stays valid - not read again
         ctx["incomplete"] += [x for x in was if x in "DEFG"]
         frames = _pack_frames(merged) or False  # v4.8: before the model is built, not on top of it
@@ -1536,10 +1604,18 @@ def _continue(connector, retained: dict[str, Any], step: _Progress, st: _RunStat
 def _terrain_retry(connector, retained: dict[str, Any], area: str | None, step: _Progress, st: _RunState, diag_id: str,
                    t0: float, clock: StageClock, crs: dict[str, Any] | None = None,
                    dem: str | None = None,
-                   crs_provider: Callable[[], dict[str, Any] | None] | None = None) -> ModelResult:
+                   crs_provider: Callable[[], dict[str, Any] | None] | None = None,
+                   model: ModelResult | None = None) -> ModelResult:
     step("verify_access")
-    tables, ctx = _restore(retained)
+    # v5.0: an area load onto the session's model needs the collar table only (the drillhole model is reused)
+    light = area_reuse(retained, area, crs, dem, model)
+    tables, ctx = _restore(retained, ("collars",) if light else None)
     ctx["crs_provider"] = crs_provider
+    if light and _late_crs(tables, ctx) is not None:
+        # a collar CRS confirmed meanwhile changes the drillhole model: a full rebuild, admitted on its own
+        require(job_need_mb("terrain", context_rows(retained)), "terrain_job")
+        light = False
+        tables = _restore(retained)[0]
     # v4.8: the frames are restored and never changed by a terrain retry: the session's packed copy is
     # kept as it is (repacking would hold a second copy while the model is built)
     pf = {k: v for k, v in retained["tables"].items() if v[0] == "frame"}
@@ -1566,7 +1642,7 @@ def _terrain_retry(connector, retained: dict[str, Any], area: str | None, step: 
     # tables in memory); only an area request without the stored area of each hole builds it first
     built = _finish(tables, TerrainResult(status="PENDING"), ctx) if area and not ctx.get("hole_areas") else None
     return _terrain_stages(connector, tables, ctx, built, None, step, st, clock, diag_id, t0, area, True,
-                           previous=previous)
+                           previous=previous, reuse=(model, retained) if light else None)
 
 
 # ----------------------------------------------------------------------------- performance report
@@ -1705,10 +1781,7 @@ def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
 
     placeable = summary["readings_valid"] + summary["readings_relative_only"]
     status, code = "MODEL_READY", None
-    message = (f"{summary['holes_discovered']} drillholes discovered: {summary['holes_absolute_3d']} in absolute 3D, "
-               f"{summary['holes_relative_only']} in relative preview only, {summary['holes_excluded']} not drawn "
-               f"(reasons in the drillhole inclusion audit); {summary['readings_valid']} pXRF readings placed in 3D "
-               f"({len(summary['elements'])} elements/oxides).")
+    message = _model_sentence(summary)
     if filt and built["collar"].empty and summary["readings_total"] == 0:
         status, code = "NO_MODEL", "NO_HOLES_MATCH_FILTER"
         message = "No drillhole in the source matches the hole filter."
@@ -1725,32 +1798,9 @@ def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
                        f"already read are not read again.")
         elif status == "NEEDS_MAPPING":
             message += " Confirm the schema mapping to continue."
-    problems = len(access) + summary["tables_not_processed"] + len(limited) + len(incomplete)
-    run_status = ("FAILED" if status != "MODEL_READY" and not placeable else
-                  "PARTIAL_SUCCESS" if problems else "SUCCESS")
+    run_status, message = _run_outcome(status, placeable, summary, access, limited, incomplete, disc, terrain,
+                                       message)
     summary["run_status"] = run_status
-    if status == "MODEL_READY" and problems:
-        essential = sum(1 for i in access if i.get("essential"))
-        parts = []
-        if access:
-            parts.append(f"{len(access)} Google Drive item(s) could not be read"
-                         + (f", {essential} of them in drilling/terrain folders" if essential else ""))
-        if summary["tables_not_processed"]:
-            parts.append(f"{summary['tables_not_processed']} table(s) could not be processed")
-        if limited:
-            parts.append(f"{len(limited)} table file(s) exceeded this server's memory limits and were not used")
-        if incomplete:
-            parts.append(f"stage(s) {', '.join(incomplete)} stopped at their time budget "
-                         f"({summary['folders_not_listed_time_budget']} folder(s) not listed, "
-                         f"{disc.not_read} file(s) not read"
-                         + ("; 'Continue processing' reads them" if disc.not_read else "") + ")"
-                         if set(incomplete) & {"A", "B"} else
-                         "terrain was not started: the job time limit was too close (Retry terrain)"
-                         if terrain.status == "NOT_STARTED" else
-                         f"terrain stage(s) {', '.join(incomplete)} stopped at their time budget (Retry terrain)")
-        message = "Partial success: " + "; ".join(parts) + " - see Discovery & Processing. " + message
-    if terrain.status == "PENDING" and status == "MODEL_READY":
-        message += " Terrain (DEM / orthophoto) is being added."
     meta["status"] = ("validated" if summary["readings_valid"] > 0 else
                       "relative_only" if summary["readings_relative_only"] > 0 else "no_3d_model")
 
@@ -1827,6 +1877,85 @@ def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
                        discovery=discovery, base_tables=base)
 
 
+def _model_sentence(summary: dict[str, Any]) -> str:
+    return (f"{summary['holes_discovered']} drillholes discovered: {summary['holes_absolute_3d']} in absolute 3D, "
+            f"{summary['holes_relative_only']} in relative preview only, {summary['holes_excluded']} not drawn "
+            f"(reasons in the drillhole inclusion audit); {summary['readings_valid']} pXRF readings placed in 3D "
+            f"({len(summary['elements'])} elements/oxides).")
+
+
+def _run_outcome(status: str, placeable: int, summary: dict[str, Any], access: list[dict], limited: list,
+                 incomplete: list[str], disc: DiscoveryResult, terrain: TerrainResult,
+                 message: str) -> tuple[str, str]:
+    """Run status (SUCCESS / PARTIAL_SUCCESS / FAILED) and the model message with what did not complete."""
+    problems = len(access) + summary["tables_not_processed"] + len(limited) + len(incomplete)
+    run_status = ("FAILED" if status != "MODEL_READY" and not placeable else
+                  "PARTIAL_SUCCESS" if problems else "SUCCESS")
+    if status == "MODEL_READY" and problems:
+        essential = sum(1 for i in access if i.get("essential"))
+        parts = []
+        if access:
+            parts.append(f"{len(access)} Google Drive item(s) could not be read"
+                         + (f", {essential} of them in drilling/terrain folders" if essential else ""))
+        if summary["tables_not_processed"]:
+            parts.append(f"{summary['tables_not_processed']} table(s) could not be processed")
+        if limited:
+            parts.append(f"{len(limited)} table file(s) exceeded this server's memory limits and were not used")
+        if incomplete:
+            parts.append(f"stage(s) {', '.join(incomplete)} stopped at their time budget "
+                         f"({summary['folders_not_listed_time_budget']} folder(s) not listed, "
+                         f"{disc.not_read} file(s) not read"
+                         + ("; 'Continue processing' reads them" if disc.not_read else "") + ")"
+                         if set(incomplete) & {"A", "B"} else
+                         "terrain was not started: the job time limit was too close (Retry terrain)"
+                         if terrain.status == "NOT_STARTED" else
+                         f"terrain stage(s) {', '.join(incomplete)} stopped at their time budget (Retry terrain)")
+        message = "Partial success: " + "; ".join(parts) + " - see Discovery & Processing. " + message
+    if terrain.status == "PENDING" and status == "MODEL_READY":
+        message += " Terrain (DEM / orthophoto) is being added."
+    return run_status, message
+
+
+# the discovery steps that describe the terrain (and the access check, which includes raster reads)
+_TERRAIN_STEPS = ("access", "dem", "ortho", "terrain")
+
+
+def _with_terrain(prev: ModelResult, ctx: dict[str, Any], terrain: TerrainResult) -> ModelResult:
+    """v5.0: the session's model with the terrain of another exploration area added. The drillhole model is
+    unchanged (same collars, collar CRS and DEM elevations), so its tables are neither restored nor rebuilt
+    (a 512 MB instance could not hold them again next to the loaded model): only the terrain, the terrain
+    parts of the summary, discovery checklist and report, and the run status are new."""
+    _label_patches(terrain, ctx["hole_areas"])
+    listing, disc = ctx["listing"], ctx["disc"]
+    summary = {k: v for k, v in prev.summary.items() if k != "stages"}
+    summary.update(_terrain_fields(terrain))
+    access = _access_issues(listing, disc, terrain, ctx["files"], ctx["file_tiers"])
+    summary.update(_access_summary(listing, access))
+    incomplete = sorted(set(ctx.get("incomplete") or []))
+    summary["incomplete_stages"] = incomplete
+    limited = _limited_files(disc)
+    run_status, message = _run_outcome("MODEL_READY", 1, summary, access, limited, incomplete, disc, terrain,
+                                       _model_sentence(summary))
+    summary["run_status"] = run_status
+    summary["peak_rss_mb"] = peak_rss_mb()
+    summary["container_peak_mb"] = memory_now().get("container_peak_mb")
+    fresh = _discovery_checklist(ctx["root"], listing, disc, {"crs": prev.geo_context.get("crs") or {}}, summary,
+                                 terrain, "MODEL_READY", access, run_status)
+    by_key = {x["key"]: x for x in fresh["steps"] if x["key"] in _TERRAIN_STEPS}
+    discovery = {**prev.discovery, "steps": [by_key.get(x.get("key"), x) for x in prev.discovery.get("steps") or []],
+                 "access_issues": fresh["access_issues"], "run_status": run_status,
+                 "terrain_listing": {k: v for k, v in (ctx.get("terrain_listing") or {}).items()
+                                     if k not in ("access_issues", "deferred")}}
+    discovery.pop("stages", None)
+    qaqc = {**prev.qaqc_report, "summary": json.loads(json.dumps(summary, default=str))}
+    return dataclasses.replace(
+        prev, message=message, summary=summary, qaqc_report=qaqc, discovery=discovery,
+        report_md=refresh_terrain_report(prev.report_md, summary, terrain),
+        terrain_report=json.loads(json.dumps(terrain.report(), default=str)),
+        terrain_gz=encode_payload(terrain.payload()) if terrain.patches else None,
+        timings={}, diagnostic={}, phase="complete", retained=None, base_tables={}, payload=None)
+
+
 def _label_patches(terrain: TerrainResult, areas: dict[str, tuple[str, str]]) -> None:
     for p in list(terrain.patches) + list(terrain.groups):
         names = [areas.get(h, ("", ""))[0] for h in p["holes"]]
@@ -1835,16 +1964,21 @@ def _label_patches(terrain: TerrainResult, areas: dict[str, tuple[str, str]]) ->
         p["areas"] = sorted(set(names))
 
 
-def _terrain_summary(terrain: TerrainResult, built: dict) -> dict[str, Any]:
+def _terrain_fields(terrain: TerrainResult) -> dict[str, Any]:
+    """The summary fields of the terrain alone (no drillhole table needed)."""
     used = lambda what: sorted({r["name"] for r in terrain.rasters if what in r.get("used_for", [])})  # noqa: E731
-    c = built["collar"]
     return {"terrain_status": terrain.status,
             "terrain_rasters_found": len(terrain.rasters),
             "terrain_dem_used": used("terrain geometry"), "terrain_texture_used": used("terrain texture"),
             "terrain_patches": len(terrain.patches),
-            "collars_dem_derived": int((c["Elevation_Source"] == "DEM_DERIVED").sum()) if len(c) else 0,
-            "collars_measured_elevation": int((c["Elevation_Source"] == "SURVEY_MEASURED").sum()) if len(c) else 0,
             "terrain_read_mb": round(terrain.bytes_read / 1048576, 1)}
+
+
+def _terrain_summary(terrain: TerrainResult, built: dict) -> dict[str, Any]:
+    c = built["collar"]
+    return {**_terrain_fields(terrain),
+            "collars_dem_derived": int((c["Elevation_Source"] == "DEM_DERIVED").sum()) if len(c) else 0,
+            "collars_measured_elevation": int((c["Elevation_Source"] == "SURVEY_MEASURED").sum()) if len(c) else 0}
 
 
 def peak_rss_mb() -> float | None:

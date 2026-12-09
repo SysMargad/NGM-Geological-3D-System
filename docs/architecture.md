@@ -222,6 +222,14 @@ second rendering stack for the same view.
    instances) - refused → `503 MEMORY_BUDGET`, session and model unchanged. A watch thread samples
    the container every 2 s (log `memory state=`), and a job is stopped at its next step when the hard
    limit is reached. A process restart (new boot ID) loses every session: RAM only, by design.
+   v5.0 area loads: selecting another area reads that area's terrain only. The drillhole model is
+   unchanged (same collars, CRS and DEM elevations; every collar was sampled by the first terrain run),
+   so the job unpacks the collar table alone and reuses the loaded model (`engine.area_reuse`,
+   `_with_terrain`; summary, checklist and report sections 1 and 7 refreshed) and is admitted with
+   `memory.terrain_area_job_mb` instead of a full rebuild estimate. If the area's rasters give DEM values at
+   collars that the model does not yet have, the model is rebuilt, admitted like any rebuild; if that is
+   refused, the model keeps its elevations and the terrain report says so. A failed area load leaves the
+   loaded model and its terrain unchanged.
 
 ## Statuses
 `MODEL_READY` (placeable readings and valid values exist) · `NEEDS_MAPPING` (blocking schema

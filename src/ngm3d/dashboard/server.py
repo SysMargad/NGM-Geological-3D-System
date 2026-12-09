@@ -54,7 +54,8 @@ from ..cloud_guard import require_cloud
 from ..connectors.base import SourceAccessError, SourceConnector
 from ..connectors.urls import InvalidSourceURL, parse_drive_url
 from ..discovery.provenance import DATASETS
-from ..engine import (RESOLUTIONS, STAGES, ModelResult, ProcessRequest, code_location, context_rows, continue_update,
+from ..engine import (RESOLUTIONS, STAGES, ModelResult, ProcessRequest, area_reuse, code_location, context_rows,
+                      continue_update,
                       files_waiting, process, public_diagnostic, sanitize_mapping, terrain_update)
 from ..util import release_memory, scrub_secrets
 from .auth import DRIVE_READONLY, WRITE_SCOPES, AuthError, AuthSettings, ConfigError, GoogleOAuth, iap_identity
@@ -1042,7 +1043,10 @@ class Handler(BaseHTTPRequestHandler):
             # v4.8: a job starts only with its estimated memory under the budget (never merely because
             # current use is below the limit); the session and its model are unchanged when refused
             ctx = (s.pending_ctx if kind == "continue" and s.pending_ctx else getattr(s, "terrain_ctx", None))
-            need = memwatch.job_need_mb(kind, context_rows(ctx) if kind != "import" else 0)
+            # v5.0: an area load onto the loaded model reads terrain only - the drillhole model is not rebuilt
+            light = kind == "terrain" and area_reuse(ctx, area, crs, dem, s.model)
+            need = memwatch.job_need_mb("terrain_area" if light else kind,
+                                        context_rows(ctx) if kind != "import" else 0)
             decision = memwatch.admit(need, f"{kind}_job")
             if not decision["ok"]:
                 app.jobs.release()
@@ -1193,7 +1197,7 @@ class Job:
         if self.kind in ("terrain", "crs"):
             return terrain_update(self.connector, self.s.terrain_ctx, self.area, self.progress,
                                   cancelled=self.cancelled, deadline=self.deadline, crs=self.crs, dem=self.dem,
-                                  crs_provider=self.crs_provider)
+                                  crs_provider=self.crs_provider, model=self.s.model)
         if self.kind == "continue":
             pending = self.s.pending_ctx if self.s.pending_ctx and files_waiting(self.s.pending_ctx) else None
             self.from_pending = pending is not None

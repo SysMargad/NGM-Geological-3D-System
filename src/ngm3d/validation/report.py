@@ -40,17 +40,7 @@ def render_report(meta: dict[str, Any], built: dict[str, Any], summary: dict[str
     w("> pXRF results are field screening measurements. They are **not laboratory assay results** and "
       "**not verified mineral resources**.\n")
 
-    w("## 1. Summary / Хураангуй\n")
-    keys = ["folders_listed", "folders_skipped", "source_files", "holes_discovered", "holes_absolute_3d",
-            "holes_relative_only", "holes_excluded", "holes_filtered_out", "collars_measured_elevation",
-            "collars_dem_derived", "terrain_status", "holes_collar", "holes_with_pxrf", "holes_in_3d",
-            "readings_total", "readings_valid",
-            "readings_relative_only", "readings_qc", "readings_excluded", "export_duplicates_removed",
-            "repeat_readings", "pxrf_values", "values_valid", "values_below_lod", "values_unit_unknown",
-            "survey_holes"]
-    w(_md_table(pd.DataFrame([{"Metric": k, "Value": summary.get(k)} for k in keys])))
-    w(f"Areas: {', '.join(summary.get('areas', [])) or '—'}  \n")
-    w(f"Elements/oxides detected ({len(summary.get('elements', []))}): {', '.join(summary.get('elements', []))}\n")
+    out += _summary_section(summary)
 
     w("## 2. Source discovery / Файл илрүүлэлт\n")
     st = Counter(r["status"].split(":")[0].split(" (")[0] for r in disc.file_reports)
@@ -118,26 +108,7 @@ def render_report(meta: dict[str, Any], built: dict[str, Any], summary: dict[str
                 "Possible_Typo_Of"]
         w(_md_table(audit[cols], 2000))
 
-    w("## 7. Terrain / Газрын гадарга\n")
-    tr = built.get("terrain")
-    if tr is not None:
-        cc = tr.collar_crs or {}
-        w(f"- Status: **{tr.status}** — {tr.message}  ")
-        w(f"- Collar CRS: {cc.get('status')} {('EPSG:' + str(cc['epsg'])) if cc.get('epsg') else ''}  ")
-        w(f"- Read from Drive: {round(tr.bytes_read / 1048576, 1)} MB in {tr.requests} ranged requests\n")
-        if tr.rasters:
-            w(_md_table(pd.DataFrame([{k: r.get(k) for k in ("path", "name", "size_mb", "content", "role", "status",
-                                                              "crs", "alignment", "collars_valid", "used_for",
-                                                              "note")} for r in tr.rasters])))
-        if tr.vertical:
-            w("Vertical check of each DEM against measured collars:\n")
-            w(_md_table(pd.DataFrame(tr.vertical)))
-        if tr.other_files:
-            w(_md_table(pd.DataFrame(tr.other_files)[["path", "name", "kind", "status", "note"]]))
-        for h in tr.hints:
-            w(f"- {h}  ")
-        w("\nNo terrain is generated where data is missing: an orthophoto without a DEM is a labelled flat "
-          "preview; a raster without a CRS, or collars without a confirmed CRS, are not overlaid.\n")
+    out += _terrain_section(built.get("terrain"))
 
     w("## 8. Issues / Анхааруулга\n")
     issues = built["issues"]
@@ -159,3 +130,61 @@ def render_report(meta: dict[str, Any], built: dict[str, Any], summary: dict[str
       "- Unknown/below-LOD values are never replaced with 0; incompatible units are never mixed.\n"
       "- This report and the model exist only in the dashboard session; nothing is stored.\n")
     return "\n".join(out)
+
+
+# v5.0: sections 1 (summary) and 7 (terrain) are also rendered on their own: an area's terrain added to the
+# session's model refreshes them without the drillhole tables (`refresh_terrain`)
+SUMMARY_KEYS = ["folders_listed", "folders_skipped", "source_files", "holes_discovered", "holes_absolute_3d",
+                "holes_relative_only", "holes_excluded", "holes_filtered_out", "collars_measured_elevation",
+                "collars_dem_derived", "terrain_status", "holes_collar", "holes_with_pxrf", "holes_in_3d",
+                "readings_total", "readings_valid",
+                "readings_relative_only", "readings_qc", "readings_excluded", "export_duplicates_removed",
+                "repeat_readings", "pxrf_values", "values_valid", "values_below_lod", "values_unit_unknown",
+                "survey_holes"]
+_S1, _S2, _S7, _S8 = "## 1. Summary", "## 2. Source discovery", "## 7. Terrain", "## 8. Issues"
+
+
+def _summary_section(summary: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    w = out.append
+    w(f"{_S1} / Хураангуй\n")
+    w(_md_table(pd.DataFrame([{"Metric": k, "Value": summary.get(k)} for k in SUMMARY_KEYS])))
+    w(f"Areas: {', '.join(summary.get('areas', [])) or '—'}  \n")
+    w(f"Elements/oxides detected ({len(summary.get('elements', []))}): {', '.join(summary.get('elements', []))}\n")
+    return out
+
+
+def _terrain_section(tr) -> list[str]:
+    out: list[str] = []
+    w = out.append
+    w(f"{_S7} / Газрын гадарга\n")
+    if tr is None:
+        return out
+    cc = tr.collar_crs or {}
+    w(f"- Status: **{tr.status}** — {tr.message}  ")
+    w(f"- Collar CRS: {cc.get('status')} {('EPSG:' + str(cc['epsg'])) if cc.get('epsg') else ''}  ")
+    w(f"- Read from Drive: {round(tr.bytes_read / 1048576, 1)} MB in {tr.requests} ranged requests\n")
+    if tr.rasters:
+        w(_md_table(pd.DataFrame([{k: r.get(k) for k in ("path", "name", "size_mb", "content", "role", "status",
+                                                          "crs", "alignment", "collars_valid", "used_for",
+                                                          "note")} for r in tr.rasters])))
+    if tr.vertical:
+        w("Vertical check of each DEM against measured collars:\n")
+        w(_md_table(pd.DataFrame(tr.vertical)))
+    if tr.other_files:
+        w(_md_table(pd.DataFrame(tr.other_files)[["path", "name", "kind", "status", "note"]]))
+    for h in tr.hints:
+        w(f"- {h}  ")
+    w("\nNo terrain is generated where data is missing: an orthophoto without a DEM is a labelled flat "
+      "preview; a raster without a CRS, or collars without a confirmed CRS, are not overlaid.\n")
+    return out
+
+
+def refresh_terrain(md: str, summary: dict[str, Any], tr) -> str:
+    """The report of a model with new terrain: sections 1 and 7 rendered again, every other section kept as
+    it was (the drillhole model is unchanged). A report without these sections is returned unchanged."""
+    i1, i2, i7, i8 = (md.find("\n" + h) for h in (_S1, _S2, _S7, _S8))
+    if min(i1, i2, i7, i8) < 0 or not i1 < i2 < i7 < i8:
+        return md
+    return (md[:i1 + 1] + "\n".join(_summary_section(summary)) + "\n" + md[i2 + 1:i7 + 1]
+            + "\n".join(_terrain_section(tr)) + "\n" + md[i8 + 1:])

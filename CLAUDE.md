@@ -1,4 +1,4 @@
-# CLAUDE.md — working on the NGM Geological 3D Dashboard (v4, live Drive, zero persistence, Google Maps)
+# CLAUDE.md — working on the NGM Geological 3D Dashboard (v5, one click, live Drive, zero persistence)
 
 ## Non-negotiable rules
 - **Zero persistent geological data.** No archive, versions, Parquet/CSV outputs, registry,
@@ -81,9 +81,7 @@
 - v4.9: Google Maps in the BROWSER (`static/app.js` map module; key from env `NGM_GOOGLE_MAPS_API_KEY`,
   served by `/api/maps-config` to signed-in users only; nonce CSP + origin referrer only when a key is set);
   the server never calls Google Maps - `geo/wgs84.py` converts collars / trace projections to WGS84 with
-  pyproj for `/api/map`. Raster terrain is LEGACY and off (`config.legacy_raster_terrain()`, env
-  `NGM_LEGACY_RASTER_TERRAIN`; `tests/conftest.py` turns it on for the old tests): no DEM listing or read,
-  terrain `DISABLED`. A late confirmed CRS is applied before the model is built (`engine._apply_late_crs`)
+  pyproj for `/api/map`. (v4.9 turned raster terrain off; v5.0 turned it back on - see below.) A late confirmed CRS is applied before the model is built (`engine._apply_late_crs`)
   or returned as `crs_pending` → job kind `crs` rebuilds from session memory (`_Offline` connector).
   Map rules: consent per project before any Google request; never hand hole names / pXRF values to Google
   objects; never store, cache or build terrain from Google content; never hide attribution; Google
@@ -91,6 +89,24 @@
   overlays only, 2D fallback. Page errors → `/api/client-error` (fixed tokens only). Tests:
   `tests/test_raster_free.py`, `tests/test_google_maps.py`, `tests/test_wgs84.py`; real browser with a
   stub Maps API: `python -m tests.bench.maps_browser --channel msedge`. Setup: `docs/google_maps_setup.md`.
+- v5.0 one click: raster terrain ON by default (`config.raster_terrain()`, env `NGM_RASTER_TERRAIN`, legacy
+  name `NGM_LEGACY_RASTER_TERRAIN`); Google Maps OFF unless `NGM_GOOGLE_MAPS_ENABLED=1` + key
+  (`config.maps_settings`) - never required. `dashboard/server.Job` coordinates one Generate: after each step
+  `_next_step` picks continue (files waiting) / terrain or crs (a confirmed CRS differing from the model's) /
+  terrain retry, BOUNDED by `config.auto_settings()` (config `auto`: max_batches, run_minutes,
+  terrain_retries, env `NGM_AUTO_CONTINUE`) and stopped on NO_PROGRESS (the waiting count must fall),
+  memory refusal, expired sign-in, cancel or session end - never an endless loop; a failed follow-up never
+  replaces the last good model. `continue_update` / `terrain_update` take `crs_provider`. Engine early
+  precheck: `terrain.build.early_footprints` (DEM headers only: CRS + bounds) → `crs_candidates` offered with
+  the one CRS question, never applied without the user. Terrain: automatic DEM choice from verified
+  coverage (`NOT_SELECTED_AUTO`; a true tie stays a user choice), optimised copy preferred
+  (`SUPERSEDED_BY_OPTIMISED`), `selection_reasons` in the terrain report, `NO_SURVEYED_COLLARS` vertical
+  status (all collars `DEM_DERIVED`, labelled estimates). Project aliases only from env
+  `NGM_PROJECT_ALIASES` (hints, never proof). Page: 7 progress steps (`#runSteps`), manual actions under
+  `#advOpts`, area selection loads its terrain (`autoAreaTerrain`). Tests: `tests/test_one_click.py`,
+  `tests/test_v5_terrain.py`; browser: `python -m tests.bench.serve_workload --cluster-m 1000` +
+  `python -m tests.bench.browser_workflow <url> --channel msedge --areas 3 --expect-area-load`
+  (both need `PYTHONPATH=src;.` outside pytest).
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

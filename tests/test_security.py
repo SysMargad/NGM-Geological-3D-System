@@ -279,6 +279,10 @@ def test_render_blueprint_holds_no_secrets_or_storage():
     assert env["NGM_AUTH_MODE"]["value"] == "oauth"
     for secret in ("GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "NGM_ALLOWED_DOMAINS"):
         assert env[secret].get("sync") is False and "value" not in env[secret]  # entered in Render, not here
+    # v5.0: the DEM repository link(s) and project aliases are deployment settings - declared, never written here
+    for key in ("NGM_DEM_REPOSITORY_URLS", "NGM_PROJECT_ALIASES"):
+        assert env[key].get("sync") is False and "value" not in env[key]
+    assert "NGM_GOOGLE_MAPS_ENABLED" not in env  # the optional map is never switched on by the Blueprint
 
 
 def test_env_secret_never_printed(capsys, local_machine, monkeypatch):

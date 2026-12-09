@@ -95,7 +95,7 @@ Persistent geological data files created by the system: **0** (enforced by tests
   request ID and a message with IDs, quoted names, e-mail addresses and links removed. The
   connection test logs the same shape per step. No access token or credential is ever logged.
 
-**Google Maps (v4.9)**
+**Google Maps (v4.9, optional — off unless `NGM_GOOGLE_MAPS_ENABLED=1` and a key; never required since v5.0)**
 - The server never calls Google Maps; the browser loads the Maps JavaScript API with a browser key that
   is restricted to the dashboard's website and to the Maps JavaScript / Elevation APIs
   (`docs/google_maps_setup.md`). The key lives only in the Render environment; it is given to signed-in
@@ -123,8 +123,8 @@ Persistent geological data files created by the system: **0** (enforced by tests
 - The master-project listing reads metadata only; it does not enter budget/finance/contract
   folders and drops photos, video and audio from the listing (metadata only, since v4.3 after the
   request rather than in the query), so unrelated content is not downloaded.
-- v4.9: by default no raster is listed or read (legacy switch `NGM_LEGACY_RASTER_TERRAIN`). With the
-  legacy switch on, rasters (DEM, orthophoto) are read with HTTP `Range` requests (`get_media`) through a
+- v5.0: raster terrain is on by default again (`NGM_RASTER_TERRAIN=0` = the v4.9 raster-free mode).
+  Rasters (DEM, orthophoto) are read with HTTP `Range` requests (`get_media`) through a
   read-only rasterio opener: no `/vsicurl` URL with a token, no file on disk. A write-mode open
   (e.g. GDAL trying to save a `.aux.xml`) is refused by the opener. Each run has a byte budget,
   a deadline and cancellation. Rasters are clipped to the drillhole areas and decimated; only

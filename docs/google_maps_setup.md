@@ -1,9 +1,14 @@
-# Google Maps setup (v4.9)
+# Google Maps setup (v4.9, optional — off since v5.0)
+
+> **v5.0: not needed.** The dashboard's 3D scene is built from the project's own DEM and orthophoto. The
+> Google map is off by default, even when a key is set, and no Google Maps key, billing account or Google
+> service is required. It is shown only when the deployment sets **both** `NGM_GOOGLE_MAPS_ENABLED=1` and
+> `NGM_GOOGLE_MAPS_API_KEY`. The geological view stays the default view; the map is offered as an extra
+> view mode. Everything below applies only if the owner decides to turn it on.
 
 This guide is for the administrator of the dashboard deployment. It covers the Google Cloud project, the
-browser API key, billing safeguards and the Render setting. Without a key the dashboard still works: the
-geological 3D model, filters, charts and QA/QC are unaffected, and the map pane only shows "Google Maps is
-not configured".
+browser API key, billing safeguards and the Render setting. Without the map the dashboard works fully: the
+geological 3D model, terrain, filters, charts and QA/QC are unaffected, and no map control is shown.
 
 > **Approval first.** Google Maps Platform needs a billing account linked to the Cloud project, even when
 > usage stays inside the free monthly caps. Creating or linking a billing account, enabling the APIs and

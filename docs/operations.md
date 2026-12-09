@@ -6,9 +6,10 @@
 2. Төслийн **мастер Google Drive фолдерийн линкийг** (төслийн дээд фолдер) **эсвэл** түүний
    «Геологийн өгөгдөл цуглуулалт» (Geological Data Acquisition) фолдерын линкийг оруулна — аль
    алинд нь ажиллана. Коллар, pXRF, хэмжилт (survey) файлуудыг систем өөрөө хайж олно — тусад нь
-   оруулах шаардлагагүй. v4.9-өөс DEM, ортофото уншихгүй: газрын зураг нь Google Maps-ийн хиймэл
-   дагуулын зураг (доорх 7-р алхам). Фолдер таны бүртгэлтэй хуваалцагдсан (Viewer) байх
-   ёстой. Public болгож болохгүй.
+   оруулах шаардлагагүй. v5.0: төслийн DEM болон ортофотог (төслийн фолдер, төв DEM сан) мөн
+   өөрөө олно — DEM-ийг CRS, хүрээ, доторх амсрын тоо, нарийвчлал, өндрийн шалгалтаар сонгож,
+   шалтгааныг харуулна. Фолдер таны бүртгэлтэй хуваалцагдсан (Viewer) байх ёстой. Public болгож
+   болохгүй.
    - Хайлтын дараалал: **Өрөмдлөг** (коллар, survey, pXRF), **Дрон/UAV** (DEM, DTM, DSM,
      ортофото), **Raw data** фолдерыг эхэлж уншина. Бусад цуглуулгын фолдер (зураглал, канава,
      геохими, геофизик, тайлан, фото...) зөвхөн цооног/гадаргатай холбоотой нэртэй файлыг уншина;
@@ -25,8 +26,16 @@
      64 KB) ба аль Google хүсэлт унаж байгааг HTTP төлөв, шалтгаан, Google хүсэлтийн ID-тай
      харуулна. Юу ч хадгалахгүй. Импорт Google-ийн серверийн алдаа (HTTP 500 `internalError`) өгвөл
      эхлээд үүнийг ажиллуулж, оношилгооны ID-г илгээнэ үү.
-3. **3D загвар үүсгэх** товчийг дарна. Систем фолдерыг шууд уншиж, санах ойд боловсруулна.
-   Явцыг **Илрүүлэлт ба боловсруулалт** таб дээр харна (олдсон файл, тоо, Drive линк).
+3. **3D загвар үүсгэх** товчийг **нэг удаа** дарна (v5.0). Систем фолдерыг шууд уншиж, санах ойд
+   боловсруулж, хүснэгт → загвар → газрын гадарга → ортофото гэсэн бүх шатыг өөрөө үргэлжлүүлнэ:
+   шатны хугацаа дуусвал уншсан өгөгдлөө хадгалж, санах ойг чөлөөлөөд, үлдсэн файлуудаас л
+   үргэлжилнэ (нэг файлыг хоёр удаа уншихгүй). Явц 7 алхмаар харагдана: 1 Төслийн өгөгдөл хайх,
+   2 Координат шалгах, 3 Газрын гадарга ачаалах, 4 Цооног боловсруулах, 5 pXRF боловсруулах,
+   6 3D загвар бүрдүүлэх, 7 Дууссан / хэсэгчлэн амжилттай. Амсрын EPSG код эх файлд заагаагүй бол
+   эхэнд **нэг удаа** асууна: DEM-ийн хүрээнд амсар орж буй кодыг санал болгоно — энэ нь тоон
+   шалгалт, нотолгоо биш тул судалгааны баримттай тулгаад батална; ажил өөрөө үргэлжилнэ.
+   Үргэлжлүүлэлт хязгаартай (багцын тоо, нийт хугацаа, ахиц гараагүй бол зогсоно); зогсвол шалтгаан
+   ба үлдсэн ажлыг харуулж, **Нэмэлт тохиргоо → Боловсруулалтыг үргэлжлүүлэх** товч гарна.
    Удаан бол **Зогсоох** товчоор зогсооно.
 4. Систем багана, нэгж эсвэл хүснэгтийн төрлийг итгэлтэй тодорхойлж чадаагүй бол **Схем
    баталгаажуулах** цонх гарна. Таамаглахгүй — та баталгаажуулна. Баталгаажуулалт зөвхөн энэ
@@ -38,7 +47,8 @@
    survey, pXRF), 3D-д орсон эсэх, ороогүй бол шалтгаан. «Илэрсэн бүх цооногийг харуулах» нь
    шүүлтүүрийг үл харгалзан бүгдийг харуулна. Амсрын өндөргүй цооног үнэмлэхүй 3D-д тасархай
    «Z?» шугамаар, харьцангуй горимд гүнээр харагдана.
-7. **Газрын зураг (v4.9)**: дээд талын товчоор «Геологийн 3D», «Хиймэл дагуул», «Хуваасан»,
+7. **Google газрын зураг (v4.9, сонголттой — v5.0-оос анхдагчаар унтраалттай;** зөвхөн
+   `NGM_GOOGLE_MAPS_ENABLED=1` ба түлхүүр тохируулсан үед): дээд талын товчоор «Геологийн 3D», «Хиймэл дагуул», «Хуваасан»,
    «Google 3D» харагдацыг сонгоно. Эхний удаа төслийн байршлыг Google Maps-д харуулах зөвшөөрөл
    танд байгааг баталгаажуулна (Google зөвхөн харж буй газрын хүрээг авна; pXRF утга, цооногийн
    нэр илгээгдэхгүй). Амсрын координатын EPSG код эх файлд заагаагүй бол «Google газрын зураг»
@@ -48,9 +58,9 @@
    (GOOGLE_ELEVATION_ESTIMATED) харж болно — хадгалагдахгүй, 3D загварт орохгүй, геодезийн хэмжилт
    биш. Google 3D дээр зөвхөн гадаргын тэмдэг харагдана, газар доорх загвар нь «Геологийн 3D»
    цонхонд. Google Maps ажиллахгүй үед геологийн загвар хэвээр ажиллана.
-8. **Одоогийн өгөгдлийг шинэчлэх** — Drive дахь хамгийн сүүлийн өгөгдлийг дахин уншина.
+8. **Нэмэлт тохиргоо** (v5.0: гар ажиллагаа бүгд энд): **Одоогийн өгөгдлийг шинэчлэх** — Drive дахь хамгийн сүүлийн өгөгдлийг дахин уншина.
    **Шинэ линк ачаалах** — өөр төсөл. Шинэ өгөгдөл баталгаажих хүртэл одоогийн загвар хэвээр.
-   **Сессийг цэвэрлэх** — бүх өгөгдлийг серверээс устгана. Гарах эсвэл 30 минут идэвхгүй байхад
+   **Сессийг цэвэрлэх** — бүх өгөгдлийг серверээс устгана. Гарах эсвэл 120 минут идэвхгүй байхад
    мөн устна. Юу ч хадгалагдахгүй.
 
 pXRF нь хээрийн скрининг хэмжилт — лабораторийн шинжилгээ эсвэл баталгаажсан нөөц биш.
@@ -59,12 +69,14 @@ pXRF нь хээрийн скрининг хэмжилт — лаборатор�
 
 | Control | Effect |
 |---|---|
-| Master Project Google Drive URL + **Generate 3D Model** | Lists the whole project tree live, discovers collar/pXRF/survey files (no DEM / orthophoto since v4.9) and builds the model in this session |
-| View: **Geological 3D · Satellite · Split · Google 3D** (v4.9) | Google Maps satellite / hybrid imagery in the browser after the user confirms the project location may be shown; collars from the confirmed EPSG, selection synchronised with the 3D viewer; Google 3D = surface overlays only, automatic 2D fallback |
+| Master Project Google Drive URL + **Generate 3D Model** (click once) | Lists the project tree live, discovers collar / pXRF / survey files and the project's DEM / orthophoto (project folder + central DEM repository), and continues by itself — tables, model, terrain, orthophoto — in bounded batches until the model is complete (v5.0). Progress: 7 steps (finding project data · checking coordinates · loading terrain · drillholes · pXRF · completing the 3D model · complete / partial success) |
+| Early collar CRS question (only when the source does not state it) | Asked once at the start. The DEM headers say inside which DEM the collars fall in its CRS: that EPSG is offered and pre-filled as evidence (a numeric check, not proof - confirm it against the survey documentation). The confirmed code is applied by the same run |
+| Area filter | Selecting an area loads its finer terrain automatically when it is not loaded yet |
+| View: **Geological 3D · Satellite · Split · Google 3D** (v4.9, optional) | Shown only when the deployment enables the map (`NGM_GOOGLE_MAPS_ENABLED=1` + key); off by default since v5.0. Google Maps imagery in the browser after the user confirms the project location may be shown; Google 3D = surface overlays only |
 | **Cancel** | Stops the running job; nothing is stored, the previous model stays |
-| Advanced (Options) | Hole filter, project label; raster roles are corrected in *Data Completeness* |
-| Options → Hole filter | IDs or patterns (`ABDH2601,ABDH2602`, `ABDH26*`) |
-| Options → Project label | Overrides the detected project name (display only) |
+| **Advanced options** (v5.0) | Every manual action: Continue processing, Refresh Current Data, Load New Link, Clear Session, Test Google Drive connection, Load / Retry terrain, hole filter, project label, datasets |
+| Advanced → Hole filter | IDs or patterns (`ABDH2601,ABDH2602`, `ABDH26*`) |
+| Advanced → Project label | Overrides the detected project name (display only) |
 | **Refresh Current Data** | Re-reads the same link and filter; reports whether the source changed |
 | **Load New Link** | Prepares a new link; the current model stays until the new one validates |
 | **Clear Session** | Drops the model and confirmations from the server and the page |
@@ -456,6 +468,96 @@ Each DEM / orthophoto step in *Discovery & Processing* also shows one outcome: `
   `kind=google_maps` and a code (e.g. `AUTH_FAILURE`, `IMPORT_FAILED`, `OVER_QUERY_LIMIT`).
 - **Browser checks**: `python -m tests.bench.maps_browser --channel msedge` (local, synthetic, Google Maps
   replaced by a stub — no key, nothing sent to Google).
+
+## One click, automatic continuation and terrain sources (v5.0)
+
+- **One run per Generate.** The server coordinates one job and builds the model progressively:
+  - import;
+  - *continue* steps while table files are still waiting, reading only those files, never one twice;
+  - a *terrain* step when a confirmed collar CRS differs from the model's (*crs* in raster-free mode);
+  - one *terrain* retry when terrain did not finish.
+
+  Between steps the job keeps the session's packed tables, frees memory and publishes the model
+  (page phase `partial`). It also renews the Google token before each Drive step. The log shows one
+  line per step (`auto step job=… kind=… step=n batches=n files_waiting=n`) and one at the end
+  (`auto run done …`). Neither contains a name, link or value.
+- **Bounded.** Config `auto` sets the limits:
+  - `max_batches` (12);
+  - `terrain_retries` (1);
+  - `run_minutes` (60, the whole run);
+  - a minimum time per step.
+
+  `NGM_AUTO_CONTINUE=0` turns automatic continuation off. The job stops with a reason and keeps the last
+  good model:
+
+  | Reason | Meaning |
+  |---|---|
+  | `NO_PROGRESS` | A batch read no file. |
+  | `MAX_BATCHES` | The batch limit was reached. |
+  | `RUN_TIME_LIMIT` | The overall run time was used up. |
+  | `MEMORY_BUDGET` | The next step's estimate does not fit (the session is kept for *Continue*). |
+  | `AUTH_EXPIRED` | Sign in again; the run resumes. |
+  | `CANCELLED` | The user cancelled the run. |
+  | `SESSION_CLEARED` | The session was cleared. |
+
+  The page shows the reason, how many files are still waiting, and *Advanced options → Continue
+  processing*.
+- **Collar CRS.** A CRS stated in the collar table is used. Otherwise the early precheck runs after the
+  collar tables are read and before pXRF:
+  - it reads only the header of up to three candidate DEMs (CRS and bounds, a few KB to a few MB in
+    range requests, at most 16 MB and 20 s);
+  - it reports how many collars fall inside each DEM when read in that DEM's CRS;
+  - that EPSG is offered and pre-filled. It is evidence for the user, never applied alone, and the DEM's
+    file name is never evidence. A confirmed code is applied by the same run.
+- **DEM choice.** A candidate is found:
+  - by name (project folder name, its parents and the env `NGM_PROJECT_ALIASES` hints);
+  - or by footprint.
+
+  It is then verified by its metadata: CRS alignment, collars inside its bounds and on valid cells,
+  resolution, the vertical check against measured collars, and layout (tiled / striped, overviews).
+  - When several projects match by name, the DEM with the most valid collars is chosen automatically
+    (`NOT_SELECTED_AUTO` for the others). A true tie stays a user choice (*Use this DEM*).
+  - The reasons are listed in *Data Completeness → Selected rasters and why*.
+  - An optimised copy beside the original (same name plus `_COG`, `cog`, `optimised` or `cloud optimised`,
+    tiled with overviews) is used instead of a striped original (`SUPERSEDED_BY_OPTIMISED`).
+- **Orthophoto.** An orthophoto must be a real RGB / RGBA image. FeOx, index, geophysics, geological or
+  classification maps are derived products and never drape the terrain.
+  - ECW and MrSID cannot be decoded by the image's GDAL. They are reported `DRIVER_UNAVAILABLE` with the
+    GeoTIFF/COG needed, and a GeoTIFF/COG equivalent in the folder is used.
+  - Without one, the DEM is shown without an image. No image is ever invented, and Google imagery is never
+    used.
+- **Collar elevations.** A missing RL is sampled from the DEM only after the CRS and vertical checks:
+  `DEM_DERIVED`, an estimate, never survey-grade. Measured elevations are never replaced. When the collar
+  table has no measured elevation at all (`NO_SURVEYED_COLLARS`), every collar takes the DEM's vertical
+  reference, so no datum is mixed. The report says so.
+- **Resolution.**
+  - Overview: about 20 m (`terrain.overview_cell_m`).
+  - Selected area: 2–5 m (`terrain.target_cell_m`), never finer than the DEM.
+  - Collars: sampled at native resolution.
+  - Selecting an area in the filter loads its terrain automatically.
+- **Preparing a large DEM once (recommended for striped / overview-less files such as a 1.3 GB LiDAR
+  export).** A Cloud-Optimised GeoTIFF is read in small windows and overviews instead of row samples.
+  The conversion must run in an **authorised cloud environment**, never on a personal computer. The
+  result is added to Drive only with the data owner's approval; the dashboard never writes to Drive.
+  ```bash
+  gdal_translate -of COG -co COMPRESS=DEFLATE -co PREDICTOR=3 -co BLOCKSIZE=512 -co OVERVIEWS=AUTO \
+    -co BIGTIFF=IF_SAFER  <DEM>.tif  <DEM>_COG.tif          # float elevation grid
+  gdal_translate -of COG -co COMPRESS=JPEG -co QUALITY=90 -co OVERVIEWS=AUTO \
+    <ortho>.ecw  <ortho>_COG.tif                          # needs a GDAL build with the ECW driver
+  ```
+  Put the `_COG.tif` file next to the original. It is found and preferred automatically, with no
+  setting.
+- **Deployment settings.**
+  - `NGM_DEM_REPOSITORY_URLS`: the central DEM repository folder link(s). On Render it is entered in the
+    dashboard (Environment). `/healthz → dem_repositories_configured` shows how many are set.
+  - `NGM_RASTER_TERRAIN=0`: the v4.9 raster-free mode.
+  - `NGM_GOOGLE_MAPS_ENABLED=1` + `NGM_GOOGLE_MAPS_API_KEY`: the optional map.
+- **Browser checks (synthetic):**
+  ```bash
+  python -m tests.bench.serve_workload --port 8080 --read-budget 8 --cluster-m 1000
+  python -m tests.bench.browser_workflow http://127.0.0.1:8080 --channel msedge --areas 3 --expect-area-load
+  ```
+  Set `PYTHONPATH=src;.` (Windows) or `src:.` (Linux) outside pytest.
 
 ## Administration
 

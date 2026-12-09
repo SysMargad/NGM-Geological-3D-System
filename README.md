@@ -1,28 +1,37 @@
 # NGM | Geological 3D Dashboard
 
-One dashboard + one authorised **master project** Google Drive link → a live interactive 3D
-model of drillholes and pXRF measurements, shown next to **Google Maps satellite imagery** of the
-project area — with **zero persistent geological data storage**.
+One dashboard + one authorised **master project** Google Drive link + **one click** → a live
+interactive 3D model of the project's own terrain (DEM + RGB orthophoto), drillholes and pXRF
+measurements — with **zero persistent geological data storage**.
 
 A geologist signs in with Google, pastes the master project folder link — or the project's
-geological data acquisition folder — and presses **Generate 3D Model**. The service lists the whole project tree live (read-only, metadata first), discovers
-collar, survey and pXRF files on its own, runs QA/QC and the trajectory calculation in memory, and
-shows the model in the same standard template for every project. Since v4.9 no DEM or orthophoto is
-read from Drive: the geographical view is the Google Maps JavaScript API in the browser (satellite /
-hybrid, split view, Google 3D where Google provides it), with the collars placed from their confirmed
-EPSG code (`docs/google_maps_setup.md`). Nothing is archived, versioned, cached or committed: Google Drive
-stays the single source of truth; this repository holds source code only.
+geological data acquisition folder — and presses **Generate 3D Model** once. The service lists the
+project tree live (read-only, metadata first), discovers collar, survey and pXRF files and the
+project's DEM / orthophoto (project folder and the central DEM repository) on its own, asks at most
+one question at the start (the collar EPSG code, when the source does not state it — pre-filled from
+the DEM footprint as evidence), and continues by itself in bounded batches until the model is
+complete. QA/QC, trajectories and terrain run in memory; the model is shown progressively in the same
+standard template for every project. Google Maps is optional and off (`docs/google_maps_setup.md`).
+Nothing is archived, versioned, cached or committed: Google Drive stays the single source of truth;
+this repository holds source code only.
 
 ## Guarantees / Баталгаа
-- **Google Maps in the browser, nothing geological sent (v4.9).** The map is loaded by the user's
-  browser only after the user confirms that showing the project location on Google Maps is
-  authorised. Google receives the map area viewed (and, only on request, collar positions for
-  elevation estimates) — never pXRF values, hole names or other attributes. Collars are converted
-  to WGS84 with PROJ on the server; nothing from Google is stored or used to build terrain. Google
-  elevations are labelled `GOOGLE_ELEVATION_ESTIMATED`, never replace measured values and never
-  enter the 3D model. Without a key, or when Google fails, the geological model works unchanged.
-  The v4.8 raster terrain workflow is off (`NGM_LEGACY_RASTER_TERRAIN`). / Хиймэл дагуулын зураг
-  хөтөч дээр ачаалагдана; геологийн утга Google руу илгээгдэхгүй.
+- **One click, bounded (v5.0).** One *Generate* runs the whole job: tables → model → terrain →
+  orthophoto. When a stage reaches its time budget, the server keeps what was read, frees the
+  memory and continues with exactly the files still waiting (never one twice); a confirmed collar
+  CRS is applied by the same job. Every continuation is bounded (batch count, terrain retries, an
+  overall run time, and "no progress" stops it); the reason is shown with the remaining work, and
+  *Continue* / *Retry terrain* stay under *Advanced options*. / Нэг товшилтоор бүх ажлыг дуусгана;
+  давталт хязгаартай, шалтгааныг харуулна.
+- **The project's own terrain (v5.0).** The DEM is chosen from verified metadata (CRS, bounds,
+  collars inside, resolution, vertical check, layout) and the reasons are listed; an optimised copy
+  (`…_COG.tif`, tiled + overviews) is preferred to its original; the orthophoto must be a real RGB
+  image (FeOx, geological or classified maps never are); an unsupported ECW is reported with the
+  GeoTIFF/COG it needs and the DEM is used without an image — no image is ever invented. Collars
+  without an elevation get `DEM_DERIVED` values (marked as estimates, never survey-grade).
+- **Google Maps is optional and off (v5.0).** No key, billing or Google service is needed. With
+  `NGM_GOOGLE_MAPS_ENABLED=1` and a key, the v4.9 map can be shown beside the model: loaded by the
+  browser only after consent, never given hole names or pXRF values, never stored or used for terrain.
 - **Nothing stored.** Data lives in the user's server session (memory) and browser tab only, and
   is removed on *Clear Session*, sign-out, replacement or 120 min inactivity. No files, database,
   cache, backups or commits. / Өгөгдөл хаана ч хадгалагдахгүй.
@@ -91,12 +100,14 @@ Master link ─▶ validate ─▶ verify access ─▶ list the project tree (b
   ─▶ select sources (actual field data of the latest year; planned / historical / processing /
   marked-for-deletion listed, not read; equivalent exports once; validated integrated tables)
   ─▶ normalise (collar, survey, pXRF, units, LOD, QC, duplicates) ─▶ CRS (stated or confirmed by
-  the user, never guessed) ─▶ QA/QC + XYZ ─▶ drillhole audit ─▶ model (template NGM-3D-v1)
-  ─▶ this user's session ─▶ browser: geological 3D viewer + Google Maps (collars converted to
-  WGS84 on the server with PROJ; imagery loaded by the browser after the user's consent)
+  the user, never guessed; DEM header footprints offered as evidence at the start) ─▶ QA/QC + XYZ
+  ─▶ drillhole audit ─▶ model (template NGM-3D-v1) ─▶ terrain: DEM + RGB orthophoto, windowed
+  range reads of GeoTIFF/COG (~20 m overview, 2–5 m for the selected area, native at the collars)
+  ─▶ this user's session ─▶ browser: one geological 3D scene (terrain + drillholes + pXRF)
+  [automatic continuation: unread files → next batch; confirmed CRS → applied; terrain → retried once]
 ```
-(Legacy, off by default since v4.9: `NGM_LEGACY_RASTER_TERRAIN=1` restores the v4.8 terrain stage —
-windowed ranged reads of GeoTIFF/COG DEM + orthophoto from Drive.)
+(`NGM_RASTER_TERRAIN=0` restores the v4.9 raster-free mode; `NGM_AUTO_CONTINUE=0` stops after each
+batch.)
 Layout: top bar (URL + Generate, sign-in), actions (Load New Link · Refresh Current Data · Clear
 Session), left filters (area, drillhole, element, instrument, method, depth, concentration,
 linear/log, anomaly threshold, QA/QC status, absolute/relative mode, show all discovered holes,

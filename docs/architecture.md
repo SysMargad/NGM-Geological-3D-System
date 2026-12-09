@@ -131,7 +131,9 @@ folder is tier 2, its hole tables are still relevant through the *Drilling* fold
   `PARTIAL_SUCCESS` (model built, some items unreadable) or `FAILED` (with the same diagnostics).
 - File metadata fetched during a run is cached in the connector object for that run only.
 
-## Google Maps (v4.9)
+## Google Maps (v4.9, optional - off by default since v5.0)
+- Shown only with `NGM_GOOGLE_MAPS_ENABLED=1` and a key (`config.maps_settings`); otherwise
+  `/api/maps-config` serves no key and the page shows no map control.
 - The geographical view runs in the browser: `static/app.js` loads the Maps JavaScript API with
   `NGM_GOOGLE_MAPS_API_KEY` (`/api/maps-config`, signed-in users only), `loading=async`,
   `auth_referrer_policy=origin`, and draws collars (its own DOM markers in an `OverlayView`), trace
@@ -145,10 +147,36 @@ folder is tier 2, its hole tables are still relevant through the *Drilling* fold
 - A map change (type, zoom, camera, element, filters, selection) restyles the map only - no request,
   no model rebuild. A map failure never touches the model.
 
-## Terrain (legacy, off by default since v4.9)
-`NGM_LEGACY_RASTER_TERRAIN=1` (or `terrain.legacy_raster_enabled: true`) restores this stage; by default
-no raster is listed or read and the terrain status is `DISABLED`.
-Only real rasters found in the project are used; nothing is invented.
+## One-click coordinator (v5.0)
+`dashboard/server.Job` runs one Generate as a sequence of engine steps in one background thread. Each step
+publishes its model (progress phase `partial`) and frees memory. `_next_step` decides what follows:
+- table files still waiting → `continue_update` (only those files, never one twice);
+- a confirmed collar CRS that differs from the model's → `terrain_update(crs=…)` (`crs` rebuild when raster
+  terrain is off);
+- terrain not finished → one `terrain_update` retry.
+
+Bounds (`config.auto_settings()`, config `auto`, env `NGM_AUTO_CONTINUE`):
+- batches, terrain retries and the overall run time are limited;
+- a batch that reads no file stops the run (`NO_PROGRESS`);
+- memory admission, an expired sign-in, cancel and session end stop it with a reason.
+
+A failed follow-up never replaces the last good model. `crs_provider` lets a CRS confirmed during a step be
+applied before that step builds its model. Early precheck: after the collar tables,
+`terrain.build.early_footprints` reads only DEM headers (CRS + bounds). The page offers the EPSG of DEMs
+whose footprint contains the collars (`crs_candidates`), never applies it alone.
+
+## Terrain (project DEM + orthophoto; on by default again in v5.0)
+`NGM_RASTER_TERRAIN=0` gives the v4.9 raster-free mode (no raster listed or read, status `DISABLED`).
+Only real rasters found in the project or the central DEM repository are used; nothing is invented.
+v5.0 additions:
+- automatic DEM choice among name-matched projects by verified coverage (most valid collars; a tie stays a
+  user choice);
+- an optimised `_COG` copy is preferred to a striped original (`SUPERSEDED_BY_OPTIMISED`);
+- `selection_reasons` (codes + verified metadata) in the terrain report;
+- vertical status `NO_SURVEYED_COLLARS` when no collar elevation is measured (every collar `DEM_DERIVED`,
+  labelled an estimate);
+- `NGM_PROJECT_ALIASES` (env) as name hints;
+- the page loads an area's terrain when the area is selected.
 1. Inventory: rasters + sidecars (`.prj .tfw .aux.xml .ovr …`); ECW/MrSID are reported
    `DRIVER_UNAVAILABLE` (not in the open GDAL build) with a request for a GeoTIFF/COG export.
 2. Inspection (metadata + a small central sample): content class (rgb, multispectral, elevation,

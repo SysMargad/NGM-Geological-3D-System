@@ -54,9 +54,11 @@ exist only in Render, never in the repository):
 | `NGM_ALLOWED_DOMAINS` | company e-mail domain(s), comma separated | config |
 | `NGM_ALLOWED_EMAILS` | optional individual accounts, comma separated (may be left empty if domains are set) | config |
 | `NGM_PUBLIC_URL` | **not needed** — Render's `RENDER_EXTERNAL_URL` is used; set only for a custom domain | config |
-| `NGM_GOOGLE_MAPS_API_KEY` | v4.9: Google Maps **browser** key restricted to this site and to the Maps JavaScript (+ Elevation) API — see [google_maps_setup.md](google_maps_setup.md). Optional: without it the dashboard runs without satellite imagery | browser key (restricted) |
+| `NGM_DEM_REPOSITORY_URLS` | **v5.0: needed for terrain** — the central DEM repository folder link(s), comma separated (read-only). `/healthz → dem_repositories_configured` shows how many are set | config |
+| `NGM_PROJECT_ALIASES` | optional: other spellings of project names, `A = A2 \| A3; B = B2` (discovery hints only; coverage is still verified) | config |
+| `NGM_GOOGLE_MAPS_API_KEY` + `NGM_GOOGLE_MAPS_ENABLED=1` | optional (v4.9 map, **off by default since v5.0** — never required): Google Maps **browser** key restricted to this site — see [google_maps_setup.md](google_maps_setup.md). The key alone does not show the map | browser key (restricted) |
 | `NGM_GOOGLE_MAPS_MAP_ID`, `NGM_GOOGLE_MAPS_VERSION` | optional (Map ID; API channel, default `weekly`) | config |
-| `NGM_LEGACY_RASTER_TERRAIN`, `NGM_DEM_REPOSITORY_URLS` | **not needed** since v4.9 (legacy raster terrain, off by default) | config |
+| `NGM_RASTER_TERRAIN`, `NGM_AUTO_CONTINUE` | optional switches: `0` = the v4.9 raster-free mode / one batch per Generate. Not set = the v5.0 one-click workflow (`NGM_LEGACY_RASTER_TERRAIN` is still read as the old name) | config |
 
 Render sets `RENDER=true` (the approved-cloud marker) and `RENDER_EXTERNAL_URL` itself.
 

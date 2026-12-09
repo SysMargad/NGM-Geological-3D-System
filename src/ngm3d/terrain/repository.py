@@ -110,6 +110,23 @@ def leading_key(name: str) -> str:
     return k if len(k) >= 5 else ""
 
 
+def project_aliases() -> list[list[str]]:
+    """v5.0: equivalent project names from the deployment (env NGM_PROJECT_ALIASES, e.g.
+    "Name A = Name A2 | Нэр А; Name B = B2") - never in this repository. A hint for discovery only: a DEM found
+    through an alias is still used only after its CRS, footprint and content are verified."""
+    raw = os.environ.get("NGM_PROJECT_ALIASES", "").strip()
+    out = []
+    for grp in re.split(r"[;\n]+", raw):
+        names = [x.strip() for x in re.split(r"[=|]", grp) if x.strip()]
+        if len(names) >= 2:
+            out.append(names[:20])
+    return out[:200]
+
+
+def _key(text: str) -> str:
+    return project_key(text) or (compact(text) if len(compact(text)) >= 5 else "")
+
+
 def project_names(root_name: str, ancestors: list[str], table_files: list[SourceFile],
                   typed: str | None = None) -> list[dict[str, str]]:
     """Candidate project names with where they came from (the project name entered on the start
@@ -134,6 +151,11 @@ def project_names(root_name: str, ancestors: list[str], table_files: list[Source
     for k, n in sorted(counts.items(), key=lambda kv: -kv[1])[:5]:
         if n >= 2:
             add(k, f"table file names ({n})", k)
+    for grp in project_aliases():  # v5.0: the deployment's equivalent names of a recognised project
+        keys = [_key(x) for x in grp]
+        if any(k and k in seen for k in keys):
+            for name, k in zip(grp, keys):
+                add(name, "project alias (deployment setting)", k)
     return out
 
 

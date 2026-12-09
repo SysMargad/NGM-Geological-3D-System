@@ -53,7 +53,7 @@ jobs:
       - name: Collar CRS -> WGS84 inside the image (pyproj / PROJ database present)
         run: |
           docker run --rm --memory=512m ngm3d:ci python -c "from ngm3d.geo import to_wgs84, check_crs; lon, lat = to_wgs84(32649, [500000.0], [0.0]); assert abs(lon[0] - 111.0) < 1e-7 and abs(lat[0]) < 1e-7, (lon, lat); assert check_crs(32646)['ok'] and not check_crs(5705)['ok']; print('pyproj ok', lon, lat)"
-      - name: Server in the image as on Render (raster-free default, no Maps key) and with the legacy raster switch
+      - name: Server in the image as on Render (v5.0 defaults - DEM terrain on, auto-continue on, Maps off) and the optional switches
         shell: bash
         run: |
           # started exactly as on Render (image CMD, OAuth mode). The image holds no test fixtures, so demo
@@ -73,45 +73,60 @@ jobs:
             done
             cat health.json; echo; docker logs ngm 2>&1 | tail -n 20; return 1
           }
-          # 1. the production default: raster-free, Google Maps not configured until the key is set
+          # 1. the v5.0 production default: project DEM / orthophoto terrain ON with raster support in the image,
+          #    automatic continuation ON, Google Maps OFF (never required) - engine 5.0.x
           start
-          wait_health "import json,sys; d=json.load(open('health.json')); sys.exit(0 if d.get('ok') and d['legacy_raster_terrain'] is False and d['maps'] == {'configured': False, 'map_id': False} else 1)"
+          wait_health "import json,sys; d=json.load(open('health.json')); t=d.get('terrain') or {}; sys.exit(0 if d.get('ok') and str(d.get('engine_version','')).startswith('5.') and d['raster_terrain'] is True and d['auto_continue'] is True and d['maps'] == {'configured': False, 'enabled': False, 'map_id': False} and t.get('terrain_enabled') and t.get('GTiff_driver') and t.get('COG_read_support') else 1)"
           cat health.json; echo
-          docker stats --no-stream --format "container memory (raster-free): {{.MemUsage}}" ngm
+          docker stats --no-stream --format "container memory (v5.0 default): {{.MemUsage}}" ngm
           docker rm -f ngm
-          # 2. the legacy raster terrain workflow (off by default) still has raster support in the image
-          start -e NGM_LEGACY_RASTER_TERRAIN=1
-          wait_health "import json,sys; d=json.load(open('health.json')).get('terrain'); sys.exit(0 if d and d['terrain_enabled'] and d['GTiff_driver'] and d['COG_read_support'] else 1)"
-          python3 -c "import json; print(json.load(open('health.json'))['terrain'])"
-          docker stats --no-stream --format "container memory (legacy raster): {{.MemUsage}}" ngm
+          # 2. the optional Google map stays off with a key until it is enabled explicitly
+          start -e NGM_GOOGLE_MAPS_API_KEY=ci-placeholder-not-a-real-key
+          wait_health "import json,sys; d=json.load(open('health.json')); sys.exit(0 if d.get('ok') and d['maps']['configured'] is False and d['maps']['enabled'] is False else 1)"
+          docker rm -f ngm
+          start -e NGM_GOOGLE_MAPS_API_KEY=ci-placeholder-not-a-real-key -e NGM_GOOGLE_MAPS_ENABLED=1
+          wait_health "import json,sys; d=json.load(open('health.json')); sys.exit(0 if d.get('ok') and d['maps']['configured'] is True and d['maps']['enabled'] is True else 1)"
+          docker rm -f ngm
+          # 3. the v4.9 raster-free mode is still a switch
+          start -e NGM_RASTER_TERRAIN=0
+          wait_health "import json,sys; d=json.load(open('health.json')); sys.exit(0 if d.get('ok') and d['raster_terrain'] is False else 1)"
+          docker stats --no-stream --format "container memory (raster-free): {{.MemUsage}}" ngm
           docker rm -f ngm
 
   memory:
-    # v4.8/v4.9: the deployment image under the Render free instance's 512 MB limit (no swap), driven through
-    # the full workflow in a real browser (Chrome): import of a SYNTHETIC production-scale workload
-    # (75 holes, ~160 table files, 15,300 pXRF readings x 56 elements) that ends partial -> collar EPSG
-    # confirmed during the import (the v4.8 production case) -> Continue processing -> satellite map in split
-    # view (consent, collars from the confirmed EPSG; the Maps JavaScript API is a local stub, nothing reaches
-    # Google, the key is a placeholder) -> map type / element changes -> model fetch. Raster-free (v4.9
-    # default): no DEM is created or read. Fails on an out-of-memory kill, a restart (boot ID), a lost
-    # reading, a model without the confirmed CRS, a map not drawn, a rebuild on a map change or a working-set
-    # peak >= 480 MB. Then the Google Maps browser cases (tests/bench/maps_browser.py) in Chrome.
+    # v5.0: the deployment image under the Render free instance's 512 MB limit (no swap), driven through the
+    # ONE-CLICK workflow in a real browser (Chrome): one Generate on a SYNTHETIC production-scale workload
+    # (75 holes, ~160 table files, 15,300 pXRF readings x 56 elements, collars without RL, no stated collar
+    # CRS) + a 1.3 GB striped DEM without overviews in the central DEM repository (written to the runner's
+    # temp dir, never committed) + an RGB orthophoto GeoTIFF and an ECW in the project folder. The collar EPSG
+    # is confirmed in the early prompt (pre-filled from the DEM header footprint), the run continues by
+    # itself in bounded batches (no Continue / terrain click), the terrain is read through range requests,
+    # the orthophoto drapes it, the ECW is reported as needing a GeoTIFF/COG, and selecting the other areas
+    # loads their terrain automatically. Fails on an out-of-memory kill, a restart (boot ID), a lost reading,
+    # files left waiting, a model without the confirmed CRS, no DEM-derived elevation, terrain not drawn or a
+    # working-set peak >= 480 MB. Then the optional Google Maps cases (tests/bench/maps_browser.py, stub API).
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
       - name: Build the deployment image
         run: docker build -t ngm3d:ci .
-      - name: Start the image with --memory=512m (production server, demo mode, synthetic workload, raster-free)
+      - name: Benchmark DEM (synthetic, 1.3 GB, striped, no overviews) in the runner's temp dir
+        run: |
+          mkdir -p "$RUNNER_TEMP/ngm-bench" && chmod 777 "$RUNNER_TEMP/ngm-bench"
+          docker run --rm -v "$PWD/tests:/app/tests:ro" -v "$RUNNER_TEMP/ngm-bench:/bench" \
+            -e PYTHONPATH=/app/src:/app ngm3d:ci python -m tests.bench.make_dem /bench/dem.tif
+          ls -la "$RUNNER_TEMP/ngm-bench"
+      - name: Start the image with --memory=512m (production server, demo mode, synthetic workload, v5.0 defaults)
         run: |
           docker run -d --name ngm --memory=512m --memory-swap=512m -p 8080:8080 \
-            -v "$PWD/tests:/app/tests:ro" -e PYTHONPATH=/app/src:/app \
-            ngm3d:ci python -m tests.bench.serve_workload --port 8080 --read-budget 8 \
-            --maps-key placeholder-ci-not-a-real-key
-          for i in $(seq 1 90); do curl -fsS http://127.0.0.1:8080/healthz > /dev/null 2>&1 && break; sleep 2; done
-          curl -fsS http://127.0.0.1:8080/healthz | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['memory'], d['maps'], d['legacy_raster_terrain'])"
+            -v "$PWD/tests:/app/tests:ro" -v "$RUNNER_TEMP/ngm-bench:/bench:ro" -e PYTHONPATH=/app/src:/app \
+            ngm3d:ci python -m tests.bench.serve_workload --port 8080 --dem /bench/dem.tif --read-budget 20 \
+            --cluster-m 1000
+          for i in $(seq 1 120); do curl -fsS http://127.0.0.1:8080/healthz > /dev/null 2>&1 && break; sleep 2; done
+          curl -fsS http://127.0.0.1:8080/healthz | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['engine_version'], d['memory'], d['maps'], d['raster_terrain'], d['auto_continue'])"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -120,10 +135,10 @@ jobs:
         run: |
           pip install -r requirements.txt playwright
           pip install --no-deps -e .
-      - name: Full workflow in Chrome, container memory sampled throughout
+      - name: One-click workflow in Chrome, container memory sampled throughout
         run: |
           python -m tests.bench.browser_workflow http://127.0.0.1:8080 --channel chrome --container ngm \
-            --report "$RUNNER_TEMP/memory-report.json" --max-peak-mb 480
+            --report "$RUNNER_TEMP/memory-report.json" --max-peak-mb 480 --areas 3 --expect-area-load
       - name: Server log (memory state lines, stage and run diagnostics; synthetic data)
         if: always()
         run: |
@@ -131,5 +146,5 @@ jobs:
           docker inspect ngm --format "running={{.State.Running}} oom_killed={{.State.OOMKilled}} restarts={{.RestartCount}}"
           docker stats --no-stream --format "container memory now: {{.MemUsage}}" ngm || true
           docker rm -f ngm || true
-      - name: Google Maps cases in Chrome (stub API, synthetic fixture, in-process servers)
+      - name: Optional Google Maps cases in Chrome (off by default; stub API, synthetic fixture, in-process servers)
         run: python -m tests.bench.maps_browser --channel chrome

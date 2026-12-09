@@ -57,8 +57,9 @@ from .normalization.overrides import TABLE_KINDS
 from .normalization.pxrf import concat_compact
 from .parsers.sample_id import _GENERIC_HOLE_RE, SampleIdParser, canon_hole_id
 from .terrain import TerrainResult, build_terrain
-from .terrain.build import category_outcome, dem_diagnosis, raster_outcome, raster_role
-from .terrain.classify import OVERRIDE_ROLES, descend_folder, is_raster, keep_file
+from .terrain.build import (category_outcome, dem_diagnosis, early_crs_candidates, early_footprints, raster_outcome,
+                            raster_role)
+from .terrain.classify import OVERRIDE_ROLES, descend_folder, is_derived, is_raster, keep_file, name_role
 from .terrain.drive_io import ReadLimit
 from .terrain.repository import project_names, repository_urls, scan_repositories
 from .trajectory import build_trajectories, detect_dip_convention, locate, trace_polylines
@@ -305,9 +306,9 @@ def _with_crs(req: "ProcessRequest", crs: dict[str, Any]) -> "ProcessRequest":
 
 
 def raster_terrain_disabled() -> TerrainResult:
-    """v4.9 default: project rasters are not used - the geographical view is Google Maps in the browser."""
-    return TerrainResult(status="DISABLED", message="Project DEM / orthophoto files are not read (v4.9): the "
-                                                    "geographical view is Google Maps satellite imagery in the browser.")
+    """Project rasters switched off by the deployment (env NGM_RASTER_TERRAIN=0; v5.0 default: on)."""
+    return TerrainResult(status="DISABLED", message="Project DEM / orthophoto files are not read: raster terrain is "
+                                                    "switched off in this deployment (NGM_RASTER_TERRAIN=0).")
 
 
 def _apply_late_crs(tables: dict[str, Any], ctx: dict[str, Any]) -> bool:
@@ -354,22 +355,59 @@ def _crs_evidence(disc: DiscoveryResult) -> list[str]:
     return texts
 
 
-def _early_info(disc: DiscoveryResult, ov: Overrides, ctx: dict[str, Any]) -> dict[str, Any]:
-    """v4.7 precheck shown while pXRF is still read: collar CRS evidence and repository DEM candidates."""
+def _early_info(disc: DiscoveryResult, ov: Overrides, ctx: dict[str, Any], connector=None) -> dict[str, Any]:
+    """v4.7 precheck shown while pXRF is still read: collar CRS evidence and repository DEM candidates.
+    v5.0: when the collar CRS is not stated, the DEM headers (CRS + bounds only) say inside which DEM the
+    collars fall - offered with the one CRS question at the start, never applied without the user."""
     crs = detect_crs(_crs_evidence(disc), ov.crs)
     rep = ctx.get("repository_report") or {}
     info = ctx.get("repository") or {}
     names = {f.file_id: f.name for f in ctx.get("terrain_files") or []}
     cands = [{"name": names.get(fid, ""), "match": v.get("match"), "group": v.get("group")}
              for fid, v in info.items() if fid in names]
+    footprints: list[dict[str, Any]] = []
+    if connector is not None and not crs.get("epsg") and config.raster_terrain():
+        try:
+            footprints = _early_footprints(connector, disc, ov, ctx)
+        except Exception as exc:  # noqa: BLE001 - evidence only: the terrain stage checks again
+            log.info("early footprints skipped exception=%s", type(exc).__name__)
     return {"collar_tables": len(disc.by_kind("collar")), "crs": {k: crs.get(k) for k in ("status", "epsg", "text")},
             "crs_evidence": [str(x)[:120] for x in (crs.get("evidence") or [])[:4]],
             "needs_crs_confirmation": not crs.get("epsg"),
-            "repository": {"configured": len(repository_urls()) if config.legacy_raster_terrain() else 0,
+            "dem_footprints": footprints,
+            "crs_candidates": early_crs_candidates(footprints, crs.get("text")),
+            "repository": {"configured": len(repository_urls()) if config.raster_terrain() else 0,
                            "searched": bool(ctx.get("repository_scanned")),
                            "statuses": [r.get("status") for r in rep.get("repositories") or []],
                            "projects": [p.get("name") for p in rep.get("projects") or []]},
             "dem_candidates": cands[:12]}
+
+
+def _early_footprints(connector, disc: DiscoveryResult, ov: Overrides, ctx: dict[str, Any]) -> list[dict[str, Any]]:
+    """Header checks of up to three DEM candidates: repository name matches first, then DEM / DSM rasters of
+    the project folder, then an orthophoto (its georeferencing is evidence too)."""
+    collars, _ = normalize_collars(disc.by_kind("collar"), ov)
+    if not len(collars):
+        return []
+    pts = [(float(x), float(y)) for x, y in zip(collars["Easting"], collars["Northing"]) if pd.notna(x) and pd.notna(y)]
+    if not pts:
+        return []
+    files = list(ctx.get("terrain_files") or [])
+    info = ctx.get("repository") or {}
+
+    def rank(f: SourceFile) -> int | None:
+        if not is_raster(f) or is_derived(f):
+            return None
+        if (info.get(f.file_id) or {}).get("match"):
+            return 0
+        role = name_role(f)[0]
+        return {"dem": 1, "dsm": 1, "ortho": 2}.get(role or "")
+    ranked = sorted((r, i, f) for i, f in enumerate(files) if (r := rank(f)) is not None)
+    tc = config.system().get("terrain", {})
+    return early_footprints(connector, files, [f for _, _, f in ranked], pts,
+                            max_rasters=int(tc.get("early_header_rasters", 3)),
+                            max_mb=float(tc.get("early_header_mb", 16)),
+                            max_seconds=float(tc.get("early_header_seconds", 20)))
 
 
 def _collars_first(files: list[SourceFile]) -> list[SourceFile]:
@@ -724,16 +762,17 @@ def process(connector: SourceConnector, req: ProcessRequest, progress: ProgressF
 def terrain_update(connector: SourceConnector, retained: dict[str, Any], area: str | None = None,
                    progress: ProgressFn | None = None, cancelled: Callable[[], bool] | None = None,
                    deadline: float | None = None, crs: dict[str, Any] | None = None,
-                   dem: str | None = None) -> ModelResult:
+                   dem: str | None = None,
+                   crs_provider: Callable[[], dict[str, Any] | None] | None = None) -> ModelResult:
     """Retry the terrain stages, or load the terrain of another exploration area, for the model
     of a previous run - without re-reading the drillhole files: the normalised tables come from
     `retained` (process(..., retain=True)). Terrain already loaded for other areas is kept.
     v4.6: `crs` = the collar CRS the user confirmed ({"epsg", "confirmed_by"}) - applied to this
     session's model only; `dem` = the repository DEM the user chose when the project match was
-    ambiguous (file ID)."""
+    ambiguous (file ID). v5.0: `crs_provider` - a collar CRS confirmed while this step runs (one-click run)."""
     return _run("terrain", connector, progress, cancelled, deadline,
                 lambda step, st, clock, diag_id, t0: _terrain_retry(connector, retained, area, step, st, diag_id,
-                                                                    t0, clock, crs, dem))
+                                                                    t0, clock, crs, dem, crs_provider))
 
 
 def _run(kind: str, connector: SourceConnector, progress, cancelled, deadline, body) -> ModelResult:
@@ -876,7 +915,7 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
     # tables before the long pXRF reading - the collar CRS can then be confirmed while pXRF is read
     early_ctx: dict[str, Any] = {"root": root, "req": req, "files": files, "file_classes": dict(sel.classes),
                                  "terrain_files": [f for f in files if is_terrain_file(f)] + list(plan.loose_files)}
-    if repository_urls() and config.legacy_raster_terrain():  # v4.9: legacy raster workflow only
+    if repository_urls() and config.raster_terrain():  # v4.9: legacy raster workflow only
         clock.start("dem_precheck")
         try:
             _scan_dem_repositories(connector, early_ctx, step, clock)
@@ -900,7 +939,7 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
     first = [f for f in to_read if _first_named(f)]
     disc_first = read(first) if first else DiscoveryResult()
     done_before[0] = len(first)
-    early = _early_info(disc_first, ov, early_ctx)
+    early = _early_info(disc_first, ov, early_ctx, connector)
     st.early = early
     if on_early is not None:
         try:
@@ -947,7 +986,7 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
         ctx["terrain_files"] += [f for f in early_ctx["terrain_files"] if f.file_id not in seen]
 
     # C: the drillhole + pXRF model, published before any terrain work
-    legacy = config.legacy_raster_terrain()
+    legacy = config.raster_terrain()
     candidates = legacy and (bool(terrain_roots) or any(is_raster(f) for f in ctx["terrain_files"])
                              or bool(repository_urls()))
     if not legacy:  # v4.9: project rasters are never read - Google Maps in the browser is the geographical view
@@ -1010,7 +1049,7 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
         frames = _pack_frames(tables) or False
         release_memory()
     try:
-        if not config.legacy_raster_terrain():
+        if not config.raster_terrain():
             # v4.9: no raster is listed, inspected or read (Google Maps in the browser); a Continue / CRS rebuild
             # only rebuilds the drillhole model
             terrain = raster_terrain_disabled()
@@ -1361,12 +1400,15 @@ def files_waiting(retained: dict[str, Any] | None) -> int:
 
 
 def continue_update(connector: SourceConnector, retained: dict[str, Any], progress: ProgressFn | None = None,
-                    cancelled: Callable[[], bool] | None = None, deadline: float | None = None) -> ModelResult:
+                    cancelled: Callable[[], bool] | None = None, deadline: float | None = None,
+                    crs_provider: Callable[[], dict[str, Any] | None] | None = None) -> ModelResult:
     """Continue processing (v4.5): read the selected files a previous run did not reach (time or
     memory budget) and merge them into the session's model. Files already read are never read
-    again; the normalised tables come from `retained` (session memory only)."""
+    again; the normalised tables come from `retained` (session memory only). v5.0: the next batch of
+    a one-click run; `crs_provider` = a collar CRS confirmed meanwhile (applied to this batch's model)."""
     return _run("continue", connector, progress, cancelled, deadline,
-                lambda step, st, clock, diag_id, t0: _continue(connector, retained, step, st, diag_id, t0, clock))
+                lambda step, st, clock, diag_id, t0: _continue(connector, retained, step, st, diag_id, t0, clock,
+                                                               crs_provider))
 
 
 def _merge_tables(old: dict[str, Any], new: dict[str, Any], filt) -> dict[str, Any]:
@@ -1415,9 +1457,10 @@ def _merge_tables(old: dict[str, Any], new: dict[str, Any], filt) -> dict[str, A
 
 
 def _continue(connector, retained: dict[str, Any], step: _Progress, st: _RunState, diag_id: str, t0: float,
-              clock: StageClock) -> ModelResult:
+              clock: StageClock, crs_provider: Callable[[], dict[str, Any] | None] | None = None) -> ModelResult:
     step("verify_access")
     tables, ctx = _restore(retained)
+    ctx["crs_provider"] = crs_provider
     req: ProcessRequest = ctx["req"]
     ov, filt = Overrides.from_dict(req.mapping), _hole_filter(req.holes)
     ctx["ov"], ctx["filt"] = ov, filt
@@ -1472,7 +1515,11 @@ def _continue(connector, retained: dict[str, Any], step: _Progress, st: _RunStat
     ctx["incomplete"] = [x for x in was if x == "A"] + (["B"] if disc.not_read else [])
     step("qaqc_xyz")
     new_collars = (set(merged["collars_all"]["Hole_ID"]) if len(merged["collars_all"]) else set()) - known
-    if previous is not None and previous.status not in ("PENDING", "NOT_STARTED") and not new_collars:
+    # v5.0: a collar CRS confirmed during this batch: applied now, and the terrain is placed again with it
+    crs_changed = _apply_late_crs(merged, ctx)
+    if crs_changed:
+        ctx["crs_late"] = True
+    if previous is not None and previous.status not in ("PENDING", "NOT_STARTED") and not new_collars             and not crs_changed:
         # no new collar: the terrain already read for this model stays valid - not read again
         ctx["incomplete"] += [x for x in was if x in "DEFG"]
         frames = _pack_frames(merged) or False  # v4.8: before the model is built, not on top of it
@@ -1488,9 +1535,11 @@ def _continue(connector, retained: dict[str, Any], step: _Progress, st: _RunStat
 
 def _terrain_retry(connector, retained: dict[str, Any], area: str | None, step: _Progress, st: _RunState, diag_id: str,
                    t0: float, clock: StageClock, crs: dict[str, Any] | None = None,
-                   dem: str | None = None) -> ModelResult:
+                   dem: str | None = None,
+                   crs_provider: Callable[[], dict[str, Any] | None] | None = None) -> ModelResult:
     step("verify_access")
     tables, ctx = _restore(retained)
+    ctx["crs_provider"] = crs_provider
     # v4.8: the frames are restored and never changed by a terrain retry: the session's packed copy is
     # kept as it is (repacking would hold a second copy while the model is built)
     pf = {k: v for k, v in retained["tables"].items() if v[0] == "frame"}
@@ -2231,8 +2280,12 @@ def _apply_dem_elevation(collars: pd.DataFrame, terrain: TerrainResult, issues: 
             out.at[i, "Elevation_Source"] = "DEM_DERIVED"
             n += 1
     if n:
+        estimated = sum(1 for f in terrain.filled.values() if f.get("vertical_status") == "NO_SURVEYED_COLLARS")
         issues.append(Issue("INFO", "ELEVATION_DEM_DERIVED", "Collar elevation taken from the project DEM (no measured "
-                            "elevation; DEM verified against measured collars)", count=n))
+                            "elevation; DEM verified against measured collars)" if not estimated else
+                            "Collar elevation taken from the project DEM for every hole: the collar table has no "
+                            "measured elevation, so the DEM's vertical reference is used throughout (an estimate - "
+                            "not survey-grade; no datum is mixed)", count=n))
     return out
 
 

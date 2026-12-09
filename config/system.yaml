@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 4.9.0
+engine_version: 5.0.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -229,9 +229,23 @@ discovery:
 # as incomplete (terrain can be retried without re-reading the drillhole files). The overall job
 # limit (server.max_job_minutes) is never raised by these; `reserve_s` is the time a stage leaves
 # for the stages after it.
+# v5.0 one-click coordinator: ONE Generate runs every step. When a batch of table files reaches its time
+# (stages.read_tables) or memory budget, its results are published, temporary memory is released and the
+# next batch reads exactly the files still waiting (never a file twice); a collar CRS confirmed meanwhile and
+# an unfinished terrain stage are applied by follow-up steps of the same run. Bounded: at most max_batches
+# batches, terrain_retries terrain repeats and run_minutes for the whole run; a batch that reads nothing
+# new ends the run (no loop). Continue / Retry stay in Advanced options for exceptional recovery.
+# Env NGM_AUTO_CONTINUE=0 turns it off (v4.x behaviour: one step per click).
+auto:
+  enabled: true
+  max_batches: 12
+  run_minutes: 60
+  terrain_retries: 1
+  min_step_s: 60          # a follow-up step is not started with less time than this left in the run
+
 stages:
   discover_drillholes: {budget_s: 420, reserve_s: 300}
-  read_tables: {budget_s: 480, reserve_s: 120}
+  read_tables: {budget_s: 240, reserve_s: 120}   # v5.0: one batch (the next batch follows automatically)
   dem_precheck: {budget_s: 90, reserve_s: 600}   # v4.7: central DEM repository listing before stage B
   terrain_search: {budget_s: 150, reserve_s: 20}
   terrain_inspect: {budget_s: 90, reserve_s: 20}
@@ -243,10 +257,10 @@ terrain:
   # Real terrain only: DEM/DTM/DSM geometry and RGB orthophoto texture read from the source.
   # Nothing is generated when a layer is missing; nothing is written to disk.
   enabled: true
-  # v4.9: project rasters (DEM / DSM / DTM / ECW / orthophoto from Drive or the central repository) are NOT
-  # used by the normal workflow - the geographical view is Google Maps in the browser. The legacy raster
-  # code below stays isolated and runs only when this is true (env NGM_LEGACY_RASTER_TERRAIN=1 overrides).
-  legacy_raster_enabled: false
+  # v5.0: the actual project DEM and RGB orthophoto (project folder + central DEM repositories) are the
+  # terrain of the 3D view again (v4.9 had switched them off for Google Maps). Env NGM_RASTER_TERRAIN (1/0)
+  # overrides; the v4.9 name NGM_LEGACY_RASTER_TERRAIN is still honoured.
+  raster_enabled: true
   raster_extensions: [".tif", ".tiff", ".img", ".ecw", ".jp2", ".sid", ".asc", ".vrt"]
   sidecar_suffixes: [".ovr", ".aux.xml", ".tfw", ".tifw", ".tiffw", ".prj", ".ige", ".rrd", ".rde", ".msk",
                      ".wld", ".eww", ".ers", ".xml"]
@@ -324,9 +338,11 @@ terrain:
   min_reference_collars: 2
 
 maps:
-  # v4.9 Google Maps Platform in the BROWSER (Maps JavaScript API). The browser key comes from the env
-  # NGM_GOOGLE_MAPS_API_KEY (never from a file in this repository); without it the map is "not configured"
-  # and the geological viewer works as before. The server never calls Google Maps services.
+  # v4.9 Google Maps Platform in the BROWSER (Maps JavaScript API). v5.0: OPTIONAL and off - the project
+  # decided not to use Google Maps; no key, billing or external map service is needed. It is offered only
+  # when NGM_GOOGLE_MAPS_ENABLED=1 AND a browser key (env NGM_GOOGLE_MAPS_API_KEY, never in this repository)
+  # are set. The server never calls Google Maps services.
+  enabled: false
   version: weekly            # Maps JavaScript API channel (env NGM_GOOGLE_MAPS_VERSION)
   elevation: true            # Google elevation estimates for collars WITHOUT a measured elevation, on request
   maps3d: true               # offer the Google 3D map (Map3DElement) - shown as unverified until it loads

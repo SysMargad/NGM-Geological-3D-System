@@ -127,12 +127,51 @@
   function renderProgress(p) {
     if (p && p.early) { S.lastEarly = p.early; renderEarly(p.early, p.pending_crs); }
     if (!p || !p.running) return;
+    renderSteps(p);
     const stages = p.stages || [];
     const k = Math.max(0, stages.indexOf(p.stage));
     $("progressBar").style.width = `${Math.round(((k + 0.5) / Math.max(1, stages.length)) * 100)}%`;
-    const label = `${t("st_" + p.stage)}${p.detail ? ` (${p.detail})` : ""}`;
+    const a = p.auto || {};
+    const batch = a.enabled && a.batches ? ` · ${t("auto_batch")} ${a.batches}${a.files_waiting ? `, ${t("auto_waiting")} ${a.files_waiting}` : ""}` : "";
+    const label = `${t("st_" + p.stage)}${p.detail ? ` (${p.detail})` : ""}${batch}`;
     $("vpLoadingText").textContent = label;
-    setStatus("busy", p.phase === "drillholes" ? `${t("drillholes_ready")} ${label}` : `${t("processing")}: ${label}`);
+    setStatus("busy", p.phase === "drillholes" || p.phase === "partial" ? `${t("drillholes_ready")} ${label}` : `${t("processing")}: ${label}`);
+  }
+  // v5.0: the seven steps of one Generate, in Mongolian / English - each one's state from the server's progress
+  // and the model published so far (nothing is decided here; never a bare "Failed")
+  const RUN_STEPS = ["find", "coords", "terrain", "holes", "pxrf", "model", "done"];
+  const STAGE_STEP = { validate_url: "find", verify_access: "find", discover_drillholes: "find", read_tables: "pxrf",
+    normalise: "holes", qaqc_xyz: "holes", build_model: "model", terrain_search: "terrain", terrain_inspect: "terrain",
+    terrain_elevations: "terrain", terrain_dem: "terrain", terrain_ortho: "terrain", terrain_model: "model" };
+  function renderSteps(p, final) {
+    const box = $("runSteps");
+    const m = (S.session && S.session.model) || {};
+    const sm = m.summary || {};
+    const st = {};
+    RUN_STEPS.forEach((k) => { st[k] = "pending"; });
+    const order = (k) => RUN_STEPS.indexOf(k);
+    let cur = p && p.running ? (STAGE_STEP[p.stage] || "find") : null;
+    if (cur === "pxrf" && p && !p.early && !(p.auto && p.auto.batches)) cur = "coords"; // collar / survey tables come first
+    const crs = (p && p.early && p.early.crs) || m.crs || {};
+    const pend = (p && p.pending_crs) || (S.session && S.session.pending_crs);
+    if (cur && cur !== "find") st.find = "done";
+    if (cur && order(cur) > order("coords")) st.coords = "done";
+    if (crs.epsg || pend) st.coords = "done";
+    else if ((p && p.early && p.early.needs_crs_confirmation) || (m.crs && m.crs.status === "UNKNOWN")) st.coords = "warn";
+    const ts = String(sm.terrain_status || (S.TR && S.TR.status) || "");
+    if (["READY", "PARTIAL"].includes(ts)) st.terrain = "done";
+    else if (ts && !["PENDING", "NOT_STARTED"].includes(ts)) st.terrain = "warn";
+    if (m.model_version || (p && p.model_version)) { st.find = "done"; if (st.coords === "pending") st.coords = "done"; st.holes = "done"; }
+    if (m.files_waiting === 0 && (final || (p && p.phase === "complete"))) st.pxrf = "done";
+    else if (m.files_waiting > 0 && final) st.pxrf = "warn";
+    if (cur) st[cur] = "active";
+    if (final) {
+      st.model = final === "failed" && !m.model_version ? "warn" : "done";
+      st.done = final === "ok" ? "done" : "warn";
+    }
+    const label = (k) => k === "done" && final ? t(final === "ok" ? "rs_done_ok" : final === "partial" ? "rs_done_partial" : "rs_done_failed") : t("rs_" + k);
+    setHtml(box, RUN_STEPS.map((k, i) => `<li class="rs ${st[k]}"><span class="rs-n">${i + 1}</span>${esc(label(k))}</li>`).join(""));
+    box.hidden = false;
   }
   async function pollProgress() {
     try { renderProgress(await getJSON("api/progress")); } catch (e) { /* transient */ }
@@ -342,7 +381,7 @@
         catch (e) { return lost; }
       }
       renderProgress(p);
-      if (p.phase === "drillholes" && p.model_version && p.model_version !== shown) {
+      if ((p.phase === "drillholes" || p.phase === "partial") && p.model_version && p.model_version !== shown) {
         shown = p.model_version;
         try {
           await loadSession();
@@ -375,9 +414,17 @@
       if (!loaded) return;
       const note = isRefresh === "terrain" ? t("terrain_done") : isRefresh === "continue" ? t("continue_done") : isRefresh === "crs" ? t("crs_done")
         : isRefresh ? (d.source_unchanged ? t("refreshed_unchanged") : t("refreshed")) : t("generated");
-      const partial = d.model && d.model.summary && d.model.summary.run_status === "PARTIAL_SUCCESS";
-      const dg = d.diagnostic && d.diagnostic.terrain ? linkButton(t("diag_btn"), () => showHtml(t("diag_title"), diagHtml(d.diagnostic.terrain))) : null;
-      setStatus(partial ? "warn" : "ok", `${note} ${d.message || ""}`, dg);
+      const au = d.auto || null;
+      const partial = (d.model && d.model.summary && d.model.summary.run_status === "PARTIAL_SUCCESS") || !!(au && au.stopped);
+      let dg = d.diagnostic && d.diagnostic.terrain ? linkButton(t("diag_btn"), () => showHtml(t("diag_title"), diagHtml(d.diagnostic.terrain))) : null;
+      let extra = "";
+      if (au) { // v5.0: what the one Generate did, and why it ended where it did
+        extra = ` ${t("auto_summary")}: ${au.steps.length} ${t("auto_steps")}, ${au.batches} ${t("auto_batches")}${au.terrain_retries ? `, ${t("auto_terrain_retry")}` : ""}${au.crs_steps ? `, ${t("auto_crs_applied")}` : ""}.`;
+        if (au.stopped) extra += ` ${tr("auto_stop_" + String(au.stopped.reason || "").toLowerCase(), au.stopped.reason)}${au.stopped.message ? ` (${au.stopped.message})` : ""}`;
+        if (au.stopped && au.files_waiting > 0) dg = linkButton(`${t("btn_continue")} (${au.files_waiting})`, continueRun);
+      }
+      setStatus(partial ? "warn" : "ok", `${note} ${d.message || ""}${extra}`, dg);
+      renderSteps(null, partial ? "partial" : "ok");
       S.candidate = null;
       if ((S.schema && S.schema.needs_confirmation)) renderMappingButton();
       const pc = S.session && S.session.pending_crs, mm = S.session && S.session.model;
@@ -387,6 +434,7 @@
       return;
     }
     await loadSession();
+    renderSteps(null, "failed");
     handleFailure(res.status, d);
   }
   function handleFailure(status, d) {
@@ -1280,15 +1328,15 @@
     let html = groups.length ? `<div class="muted">${esc(t("terrain_groups"))}: ${groups.map((g) =>
       `${esc(g.label || g.id)} (${esc((g.holes || []).length)}) ${g.loaded ? "✓ " + esc(t("terrain_loaded")) : esc(t("terrain_not_loaded"))}`).join(" · ")}</div>` : "";
     if ((sm.incomplete_stages || []).length) html += `<div class="muted">${esc(t("incomplete_stages"))}: ${esc(sm.incomplete_stages.map((k) => tr("stg_" + k.toLowerCase(), k)).join(", "))}</div>`;
-    if (m.terrain_retry && !S.busy) {
-      const area = selectedArea();
-      html += `<button type="button" id="btnTerrain">${esc(t(incomplete ? "terrain_retry" : "terrain_load"))}</button>
-        <span class="muted">${esc(t("terrain_area"))}: ${esc(area || t("terrain_area_default"))}</span>`;
+    const adv = $("advTerrain"); // v5.0: retry / load terrain are exceptional - Advanced options only
+    if (adv) {
+      adv.innerHTML = m.terrain_retry && !S.busy ? `<button type="button" id="btnTerrain">${esc(t(incomplete ? "terrain_retry" : "terrain_load"))}</button>
+        <span class="muted">${esc(t("terrain_area"))}: ${esc(selectedArea() || t("terrain_area_default"))}</span>` : "";
+      const b = $("btnTerrain");
+      if (b) b.onclick = () => loadTerrain(selectedArea());
     }
     if (m.terrain_retry && !S.busy) html += demChoiceHtml(r) + crsConfirmHtml(r);
     box.innerHTML = html;
-    const b = $("btnTerrain");
-    if (b) b.onclick = () => loadTerrain(selectedArea());
     box.querySelectorAll("[data-dem]").forEach((n) => { n.onclick = () => loadTerrain(selectedArea(), { dem: n.dataset.dem }); });
     box.querySelectorAll("[data-epsg]").forEach((n) => { n.onclick = () => confirmCrs(n.dataset.epsg); });
     const ce = $("btnCrsConfirm");
@@ -1331,13 +1379,27 @@
     }
     if (pending && pending.epsg) html += `<div class="ok">${esc(t("early_crs_pending"))} EPSG:${esc(pending.epsg)}</div>`;
     else if (e.needs_crs_confirmation) {
+      // v5.0: the DEM headers say inside which DEM the collars fall in its CRS - evidence offered with the one
+      // question at the start (pre-filled, never applied without the user's confirmation)
+      const cands = e.crs_candidates || [];
+      if (cands.length || (e.dem_footprints || []).length) {
+        html += `<div class="early-cands"><b>${esc(t("early_cand_title"))}</b>`;
+        html += cands.length ? cands.slice(0, 3).map((c) => `<div>EPSG:${esc(c.epsg)} · ${esc(c.collars_inside)}/${esc(c.collars_total)} ${esc(t("early_cand_inside"))} · ${esc((c.rasters || []).slice(0, 2).join(", "))}${c.consistent_with_source_text ? ` · ${esc(t("early_cand_agrees"))}` : ""}
+          <button type="button" class="early-use" data-epsg="${esc(c.epsg)}">${esc(t("early_cand_use"))}</button></div>`).join("")
+          : `<div class="muted">${esc(t("early_cand_none"))}</div>`;
+        html += `<div class="muted small">${esc(t("early_cand_basis"))}</div></div>`;
+      }
       html += `<div class="muted small">${esc(legacy ? t("early_crs_help") : t("early_crs_help_map"))}</div><div><label for="earlyEpsg">EPSG</label> <input id="earlyEpsg" inputmode="numeric" pattern="[0-9]{4,5}" size="7">
         <button type="button" id="btnEarlyCrs">${esc(t("crs_confirm_manual"))}</button></div>`;
     }
-    box.innerHTML = html;
+    const fresh = box.__html !== html;
+    setHtml(box, html); // a typed EPSG code is never reset by a progress refresh
     box.hidden = false;
     const b = $("btnEarlyCrs");
     if (b) b.onclick = () => confirmCrs($("earlyEpsg").value);
+    box.querySelectorAll(".early-use").forEach((u) => { u.onclick = () => confirmCrs(u.dataset.epsg); });
+    const top = (e.crs_candidates || [])[0];
+    if (fresh && top && $("earlyEpsg") && !$("earlyEpsg").value) $("earlyEpsg").value = String(top.epsg);
   }
   async function confirmCrs(epsg) {
     const code = String(epsg || "").trim();
@@ -1356,6 +1418,17 @@
       return;
     }
     await run("api/crs", { crs_epsg: Number(code), area: selectedArea() }, "crs"); // rebuild from session memory
+  }
+  // v5.0: choosing an area loads its finer terrain automatically when it is not loaded yet (no Load terrain click)
+  function autoAreaTerrain() {
+    const area = selectedArea();
+    const m = (S.session && S.session.model) || {};
+    if (!area || S.busy || !m.terrain_retry || !S.P) return;
+    const holes = new Set(S.P.holes.filter((h) => S.P.areas[h.area] === area).map((h) => h.id));
+    const groups = (S.TR && S.TR.groups) || [];
+    const loaded = groups.some((g) => g.loaded && (g.holes || []).some((h) => holes.has(h)));
+    const covered = groups.some((g) => (g.holes || []).some((h) => holes.has(h)));
+    if (covered && !loaded) loadTerrain(area);
   }
   async function loadTerrain(area, extra) {
     if (S.busy) return;
@@ -1547,6 +1620,19 @@
     if (L && L.cog_hint) h += `<div class="notice">${esc(t("cog_required"))}<pre class="small">${esc(L.cog_hint)}</pre></div>`;
     return h;
   }
+  // v5.0: why each DEM / orthophoto of the 3D scene was selected - from its verified metadata
+  function selectionHtml(sel) {
+    if (!sel || !sel.length) return "";
+    const why = (w) => {
+      const lbl = tr("sel_" + String(w.code).toLowerCase(), w.code);
+      const bits = [w.text, w.n != null ? (w.code === "RESOLUTION" ? `${fmt(w.n)} m` : w.n) : null,
+        w.valid != null ? `${t("sel_valid")} ${w.valid}` : null, w.alignment, w.status, w.range_reads,
+        w.cog_required ? t("sel_cog_required") : null].filter((x) => x != null && x !== "");
+      return `${esc(lbl)}${bits.length ? `: ${esc(bits.join(" · "))}` : ""}`;
+    };
+    return `<h2>${esc(t("sel_title"))}</h2><table class="grid"><tr><th>${esc(t("file"))}</th><th>${esc(t("tr_used"))}</th><th>${esc(t("sel_reasons"))}</th></tr>${sel
+      .map((x) => `<tr><td>${esc(x.name)}<div class="muted small">${esc(x.source || "")}</div></td><td>${esc((x.used_for || []).join(", "))}</td><td class="small"><ul>${(x.reasons || []).map((w) => `<li>${why(w)}</li>`).join("")}</ul></td></tr>`).join("")}</table>`;
+  }
   function renderTerrainSource() {
     const r = S.TR;
     if (!r) return "";
@@ -1556,6 +1642,7 @@
       <dt>${esc(t("ts_crs"))}</dt><dd>${esc(cc.status || "—")}${cc.epsg ? ` · EPSG:${esc(cc.epsg)}` : ""}</dd>
       <dt>${esc(t("ts_read"))}</dt><dd>${esc(r.bytes_read_mb ?? 0)} MB · ${esc(r.requests ?? 0)} · ${esc(r.seconds ?? 0)} s</dd></dl>`;
     (r.hints || []).forEach((h) => { html += `<div class="notice">${esc(h)}</div>`; });
+    html += selectionHtml(r.selection);
     html += demDiagnosisHtml(r.dem_diagnosis);
     html += repositoryHtml(r.repository);
     const prev = ((S.session && S.session.mapping) || {}).terrain_roles || {};
@@ -2148,7 +2235,7 @@
   function renderGmGroup() {
     const st = $("gmState");
     if (!st) return;
-    const has = !!S.P;
+    const has = !!S.P && !!(G.cfg && G.cfg.configured); // v5.0: optional, off unless enabled with a key
     $("gmGrp").hidden = !has;
     if (!has) return;
     const label = tr("gms_" + String(G.state).toLowerCase(), G.state);
@@ -2344,7 +2431,7 @@
     $("btnMapping").onclick = () => openMapping(S.schema, S.session && Object.assign({}, S.session.request, { mapping: S.session.mapping }), S.manifest && S.manifest.discovery);
     $("mapApply").onclick = applyMapping;
     $("mapCancel").onclick = () => { $("mapModal").classList.remove("open"); MAP = null; };
-    $("cArea").onchange = (e) => { S.area = e.target.value; renderHoleList(); update(); renderTerrainStatus(); };
+    $("cArea").onchange = (e) => { S.area = e.target.value; renderHoleList(); update(); renderTerrainStatus(); autoAreaTerrain(); };
     $("hAll").onclick = () => { if (!S.P) return; S.P.holes.forEach((h, i) => { if (S.area === "" || String(h.area) === S.area) S.holes.add(i); }); renderHoleList(); update(); };
     $("hNone").onclick = () => { if (!S.P) return; S.P.holes.forEach((h, i) => { if (S.area === "" || String(h.area) === S.area) S.holes.delete(i); }); renderHoleList(); update(); };
     $("cElement").onchange = (e) => { S.element = e.target.value; setThresholdDefault(); update(); };
@@ -2427,7 +2514,11 @@
     if (S.session && S.session.authenticated) { // v4.9: the default view is split (map + model) when Google Maps is set up
       try { G.cfg = await getJSON("api/maps-config"); } catch (e) { G.cfg = null; }
     }
-    if (!S.vm) S.vm = G.cfg && G.cfg.configured ? "split" : "model";
+    // v5.0: the geological 3D view (project DEM + orthophoto + drillholes) is the view; the Google map exists only
+    // when the deployment enabled it with a key - never a preference left from v4.9
+    const mapsOn = !!(G.cfg && G.cfg.configured);
+    $("cViewMode").hidden = !mapsOn;
+    if (!mapsOn || !S.vm) S.vm = "model";
     applyVm();
     if (hp.auth_error) {
       const key = "auth_" + String(hp.auth_error).toLowerCase().replace(/[^a-z_]/g, "");

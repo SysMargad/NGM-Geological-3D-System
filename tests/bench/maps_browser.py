@@ -1,15 +1,18 @@
-"""v4.9 Google Maps integration in a real browser (Chrome / Edge via Playwright), SYNTHETIC data only.
+"""The OPTIONAL Google Maps view (v4.9; off by default since v5.0) in a real browser (Chrome / Edge via
+Playwright), SYNTHETIC data only.
 
     python -m tests.bench.maps_browser --channel msedge            # local (Windows: Edge)
     python -m tests.bench.maps_browser --channel chrome            # CI
 
 The script starts two dashboard servers in this process (demo mode: synthetic fixture folders, no sign-in,
-no Google Drive): one without a Google Maps key and one with a PLACEHOLDER key. The Maps JavaScript API is
+no Google Drive), both with a PLACEHOLDER key: one without NGM_GOOGLE_MAPS_ENABLED (the v5.0 default - the map
+is off even with a key) and one with NGM_GOOGLE_MAPS_ENABLED=1. The Maps JavaScript API is
 replaced by tests/bench/google_maps_stub.js through request interception, so nothing is sent to Google, no key
 is needed and nothing is billed. Every other request leaving 127.0.0.1 is blocked and reported.
 
 What is checked (each case prints one JSON line; the exit status is 1 when one fails):
-  not_configured        no key -> notice, model and 3D viewer unaffected, no request to Google
+  map_off_by_default    key but not enabled -> no map controls, model and 3D viewer unaffected, no request
+                        to Google (v5.0: Google Maps is never required)
   consent               nothing is loaded from Google before the user agrees; then collars + traces drawn
   privacy               no drillhole name or geological value is handed to the Maps API objects; the API
                         URL carries only key / version / loading / callback / referrer policy / language
@@ -44,12 +47,14 @@ EXPECTED_QUERY = ["auth_referrer_policy", "callback", "key", "language", "loadin
 
 
 def start_servers() -> tuple[str, str, list]:
-    os.environ["NGM_LEGACY_RASTER_TERRAIN"] = "0"  # the production default (raster-free)
+    os.environ["NGM_RASTER_TERRAIN"] = "0"  # the v4.9 raster-free map workflow
+    os.environ.pop("NGM_LEGACY_RASTER_TERRAIN", None)
     os.environ.pop("NGM_DEM_REPOSITORY_URLS", None)
     from ngm3d.dashboard.server import make_server
 
     out = []
-    for env in ({"NGM_AUTH_MODE": "demo"}, {"NGM_AUTH_MODE": "demo", "NGM_GOOGLE_MAPS_API_KEY": KEY}):
+    for env in ({"NGM_AUTH_MODE": "demo", "NGM_GOOGLE_MAPS_API_KEY": KEY},
+                {"NGM_AUTH_MODE": "demo", "NGM_GOOGLE_MAPS_API_KEY": KEY, "NGM_GOOGLE_MAPS_ENABLED": "1"}):
         srv = make_server("127.0.0.1", 0, env)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         out.append(srv)
@@ -83,7 +88,8 @@ def main() -> int:
 
     def context(browser, stub_cfg: dict | None = None, maps: str = "stub"):
         ctx = browser.new_context()
-        ctx.add_init_script("localStorage.setItem('ngm3d.prefs', JSON.stringify({lang: 'en'}));"
+        # seeded on the first load only: a reload keeps the user's choices (v5.0: the map view is one of them)
+        ctx.add_init_script("if (!localStorage.getItem('ngm3d.prefs')) localStorage.setItem('ngm3d.prefs', JSON.stringify({lang: 'en'}));"
                             f"window.__stubCfg = {json.dumps(stub_cfg or {})};")
 
         def route(r):
@@ -130,7 +136,12 @@ def main() -> int:
     def gm(page) -> dict:
         return page.evaluate("() => window.__gm || null") or {}
 
+    def open_map(page) -> None:  # v5.0: the geological 3D view is the default; the map is chosen by the user
+        if page.is_hidden("#gmPane"):
+            page.click("#cViewMode button[data-vm=split]")
+
     def consent(page) -> None:
+        open_map(page)
         page.wait_for_selector("#gmConsentChk", timeout=30_000)
         page.check("#gmConsentChk")
         page.click("#gmConsentBtn")
@@ -169,19 +180,21 @@ def main() -> int:
     with sync_playwright() as p:
         browser = p.chromium.launch(channel=a.channel, headless=not a.headed)
 
-        def not_configured(c: Case) -> None:
+        def map_off_by_default(c: Case) -> None:
             ctx = context(browser)
             page = open_page(ctx, base_nokey)
             generate(page)
-            page.click("#cViewMode button[data-vm=split]")
             time.sleep(0.5)
-            c.check(model_ok(page), "model drawn without a key")
-            c.check("NGM_GOOGLE_MAPS_API_KEY" in notice(page), "not-configured notice names the setting")
-            c.check(not any("googleapis" in u for u in page.gets), "no request to Google without a key")
+            cfg = page.evaluate("async () => (await fetch('api/maps-config', {cache: 'no-store'})).json()")
+            c.check(not cfg.get("configured") and not cfg.get("key"), f"maps-config: off, no key served {sorted(cfg)}")
+            c.check(model_ok(page), "model drawn without the map")
+            c.check(page.is_hidden("#cViewMode"), "no map / split view switch")
+            c.check(page.is_hidden("#gmGrp"), "no map controls")
+            c.check(not any("googleapis" in u for u in page.gets), "no request to Google")
             c.check(gm(page) == {}, "Maps API never loaded")
             c.check(not page.errors, f"no page error {page.errors}")
             ctx.close()
-        run("not_configured", not_configured)
+        run("map_off_by_default", map_off_by_default)
 
         # one session for the main flow (consent -> map -> selection -> elevation -> 3D -> reload)
         ctx = context(browser)
@@ -190,8 +203,11 @@ def main() -> int:
 
         def consent_case(c: Case) -> None:
             c.check(model_ok(page), "model drawn")
-            c.check(page.is_visible("#gmPane"), "split view by default when a key is configured")
-            c.check(page.is_visible("#gmConsentChk"), "consent asked")
+            c.check(page.is_hidden("#gmPane") and page.is_visible("#cViewMode"),
+                    "geological 3D view by default; the enabled map is offered, not opened")
+            c.check(not any("googleapis" in u for u in page.gets) and gm(page) == {}, "nothing loaded before the map is chosen")
+            open_map(page)
+            c.check(wait_for(lambda: page.is_visible("#gmConsentChk")), "consent asked")
             c.check(not any("googleapis" in u for u in page.gets) and gm(page) == {}, "nothing loaded from Google before consent")
             c.check(page.is_disabled("#gmConsentBtn"), "agree button disabled until the box is ticked")
             consent(page)

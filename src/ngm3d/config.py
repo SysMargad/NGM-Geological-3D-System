@@ -66,21 +66,42 @@ def template_id() -> str:
 _TRUE = ("1", "true", "yes", "on")
 
 
-def legacy_raster_terrain() -> bool:
-    """v4.9: are project rasters (DEM / orthophoto) read at all? Off by default - the geographical view is
-    Google Maps in the browser. Env NGM_LEGACY_RASTER_TERRAIN (1/0) overrides config terrain.legacy_raster_enabled."""
-    env = (os.environ.get("NGM_LEGACY_RASTER_TERRAIN") or "").strip().lower()
+def raster_terrain() -> bool:
+    """Are project rasters (DEM / orthophoto from the project folder and the central DEM repositories) read?
+    v5.0: ON by default - the actual project DEM and orthophoto are the terrain of the 3D view (v4.9 had them
+    off for Google Maps). Env NGM_RASTER_TERRAIN (1/0) - or the v4.9 name NGM_LEGACY_RASTER_TERRAIN - overrides
+    config terrain.raster_enabled."""
+    for name in ("NGM_RASTER_TERRAIN", "NGM_LEGACY_RASTER_TERRAIN"):
+        env = (os.environ.get(name) or "").strip().lower()
+        if env:
+            return env in _TRUE
+    t = system().get("terrain") or {}
+    return bool(t.get("raster_enabled", t.get("legacy_raster_enabled", True)))
+
+
+legacy_raster_terrain = raster_terrain  # v4.9 name
+
+
+def auto_settings() -> dict[str, Any]:
+    """v5.0 one-click coordinator (config `auto`): follow-up steps of one Generate run, each bounded."""
+    a = dict(system().get("auto") or {})
+    env = (os.environ.get("NGM_AUTO_CONTINUE") or "").strip().lower()
     if env:
-        return env in _TRUE
-    return bool((system().get("terrain") or {}).get("legacy_raster_enabled", False))
+        a["enabled"] = env in _TRUE
+    return {"enabled": bool(a.get("enabled", True)), "max_batches": int(a.get("max_batches", 12)),
+            "run_minutes": float(a.get("run_minutes", 60)), "terrain_retries": int(a.get("terrain_retries", 1)),
+            "min_step_s": float(a.get("min_step_s", 60))}
 
 
 def maps_settings(env: dict[str, str] | None = None) -> dict[str, Any]:
-    """v4.9 Google Maps (browser) settings: the browser API key and map ID come from the environment only."""
+    """v4.9 Google Maps (browser) settings: the browser API key and map ID come from the environment only.
+    v5.0: optional and OFF unless NGM_GOOGLE_MAPS_ENABLED=1 is set together with a key - never required."""
     env = os.environ if env is None else env
     m = system().get("maps") or {}
-    key = (env.get("NGM_GOOGLE_MAPS_API_KEY") or "").strip()
-    return {"key": key, "map_id": (env.get("NGM_GOOGLE_MAPS_MAP_ID") or "").strip(),
+    on = (env.get("NGM_GOOGLE_MAPS_ENABLED") or "").strip().lower()
+    enabled = on in _TRUE if on else bool(m.get("enabled", False))
+    key = (env.get("NGM_GOOGLE_MAPS_API_KEY") or "").strip() if enabled else ""
+    return {"key": key, "enabled": enabled, "map_id": (env.get("NGM_GOOGLE_MAPS_MAP_ID") or "").strip(),
             "version": (env.get("NGM_GOOGLE_MAPS_VERSION") or str(m.get("version") or "weekly")).strip(),
             "elevation": bool(m.get("elevation", True)), "maps3d": bool(m.get("maps3d", True)),
             "trace_points_per_hole": int(m.get("trace_points_per_hole", 60))}

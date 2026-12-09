@@ -76,13 +76,16 @@ def raster_free(monkeypatch):
     monkeypatch.setenv("NGM_DEM_REPOSITORY_URLS", REPO_URL)  # configured but ignored by the default workflow
 
 
-def test_default_is_raster_free(monkeypatch):
+def test_raster_terrain_switch(monkeypatch):
+    """v5.0: project DEM / orthophoto are read by default again; the v4.9 raster-free mode stays available."""
     monkeypatch.delenv("NGM_LEGACY_RASTER_TERRAIN", raising=False)
-    assert config.legacy_raster_terrain() is False  # config/system.yaml terrain.legacy_raster_enabled: false
-    monkeypatch.setenv("NGM_LEGACY_RASTER_TERRAIN", "1")
-    assert config.legacy_raster_terrain() is True  # the old workflow stays available, isolated, on request
-    monkeypatch.setenv("NGM_LEGACY_RASTER_TERRAIN", "off")
-    assert config.legacy_raster_terrain() is False
+    monkeypatch.delenv("NGM_RASTER_TERRAIN", raising=False)
+    assert config.raster_terrain() is True  # config/system.yaml terrain.raster_enabled: true
+    monkeypatch.setenv("NGM_RASTER_TERRAIN", "0")
+    assert config.raster_terrain() is False
+    monkeypatch.delenv("NGM_RASTER_TERRAIN")
+    monkeypatch.setenv("NGM_LEGACY_RASTER_TERRAIN", "off")  # the v4.9 variable name is still honoured
+    assert config.raster_terrain() is False and config.legacy_raster_terrain() is False
 
 
 def test_import_reads_no_dem_or_orthophoto_and_scans_no_repository(raster_free):

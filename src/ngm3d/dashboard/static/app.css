@@ -265,3 +265,23 @@ table.stages td.n { white-space: nowrap; }
 #gmState .st { font-weight: 600; }
 #gmCrs .notice, #gmElev .notice { font-size: 12px; }
 table.gm-elev td, table.gm-elev th { font-size: 11px; padding: 2px 6px; }
+
+/* v5.0 one-click workflow: the seven steps of one Generate, and Advanced options for exceptional recovery */
+.runsteps { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 0; padding: 6px 12px;
+  background: var(--navy); border-bottom: 1px solid var(--hair); }
+.runsteps .rs { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 4px; border-radius: 12px;
+  font-size: 12px; background: var(--navy-2); color: var(--ink-2); border: 1px solid transparent; }
+.runsteps .rs-n { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%;
+  background: var(--graphite); color: var(--ink); font-size: 11px; font-variant-numeric: tabular-nums; }
+.runsteps .rs.active { color: var(--ink); border-color: var(--accent); }
+.runsteps .rs.active .rs-n { background: var(--accent); color: var(--accent-ink); }
+.runsteps .rs.done { color: var(--ink); }
+.runsteps .rs.done .rs-n { background: var(--good); }
+.runsteps .rs.warn { color: var(--ink); border-color: var(--warning); }
+.runsteps .rs.warn .rs-n { background: var(--warning); color: var(--accent-ink); }
+.adv-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.adv-terrain:not(:empty) { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--hair); }
+#advOpts .opts-pop { width: 380px; }
+/* v5.0 early DEM footprint evidence for the one CRS question */
+.early-cands { margin: 6px 0; padding: 6px 8px; border-left: 3px solid var(--line, #ccd); }
+.early-cands .early-use { margin-left: 6px; }

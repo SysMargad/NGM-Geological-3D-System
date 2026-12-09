@@ -2,18 +2,19 @@
 
 Run inside the deployment image (CI job `memory`: `docker run --memory=512m`, tests mounted read-only):
 
-    python -m tests.bench.serve_workload --port 8080 --read-budget 8 --maps-key placeholder   # v4.9 default
-    python -m tests.bench.serve_workload --port 8080 --legacy-terrain --dem /bench/dem.tif       # v4.8 rasters
+    python -m tests.bench.serve_workload --port 8080 --read-budget 8 --dem /bench/dem.tif   # v5.0 default
+    python -m tests.bench.serve_workload --port 8080 --raster-free --maps-key placeholder     # v4.9 mode
 
 The server is the production server (same code, threads, memory watch and budgets) in demo mode: no
 sign-in, no Google request (the server never calls Google Maps; the browser test replaces the Maps
 JavaScript API with a stub). Its connector serves the workload project (75 holes, ~160 table files,
-15,300 pXRF readings x 56 elements, collar table without a stated CRS). Raster-free by default (v4.9):
-no DEM is created or read. With --legacy-terrain a central DEM repository holds one large DEM file, read
-in byte ranges like Google Drive serves it - never whole.
+15,300 pXRF readings x 56 elements, collar table without a stated CRS, every 6th collar without an elevation).
+v5.0 default: a central DEM repository holds one large DEM file, read in byte ranges like Google Drive serves
+it - never whole - and the project's drone folder holds an RGB orthophoto GeoTIFF plus an ECW this GDAL build
+cannot decode. --raster-free runs the v4.9 mode (no raster read).
 
-`--read-budget` shortens the table-reading stage so the import ends PARTIAL and the rest is read with
-Continue processing, as in the production run. Nothing is written; all values are synthetic.
+`--read-budget` shortens each table-reading batch, so ONE Generate runs several batches automatically (v5.0
+coordinator) - as a large production import does. Nothing is written; all values are synthetic.
 """
 
 from __future__ import annotations
@@ -33,7 +34,12 @@ def main() -> None:
     ap.add_argument("--dem-side", type=int, default=1500, help="side of the in-memory DEM without --dem")
     ap.add_argument("--read-budget", type=float, default=None, help="stage B budget in seconds")
     ap.add_argument("--holes", type=int, default=75)
-    ap.add_argument("--legacy-terrain", action="store_true", help="the v4.8 raster terrain workflow (DEM read)")
+    ap.add_argument("--legacy-terrain", action="store_true", help="(v4.9 name) raster terrain - the v5.0 default")
+    ap.add_argument("--raster-free", action="store_true", help="the v4.9 mode: no DEM / orthophoto read")
+    ap.add_argument("--no-ortho", action="store_true", help="no orthophoto / ECW in the project folder")
+    ap.add_argument("--cluster-m", type=float, default=None,
+                    help="terrain collar-group distance (the workload's three areas become separate terrain "
+                         "groups below ~1300 m, so selecting an area loads its terrain automatically)")
     ap.add_argument("--maps-key", default="", help="a PLACEHOLDER Google Maps key: the page runs in map mode "
                                                    "(the browser test serves a stub API; nothing reaches Google)")
     a = ap.parse_args()
@@ -42,19 +48,24 @@ def main() -> None:
     from ngm3d import config
     from tests.fixtures import workload as wl
 
-    os.environ["NGM_LEGACY_RASTER_TERRAIN"] = "1" if a.legacy_terrain else "0"
-    if a.legacy_terrain:
+    rasters_on = not a.raster_free
+    os.environ["NGM_RASTER_TERRAIN"] = "1" if rasters_on else "0"
+    os.environ.pop("NGM_LEGACY_RASTER_TERRAIN", None)
+    if rasters_on:
         os.environ["NGM_DEM_REPOSITORY_URLS"] = wl.REPO_URL
     else:
         os.environ.pop("NGM_DEM_REPOSITORY_URLS", None)
-    if a.maps_key:
+    if a.maps_key:  # the optional map (v5.0: off unless enabled) - a placeholder key, the browser test stubs the API
         os.environ["NGM_GOOGLE_MAPS_API_KEY"] = a.maps_key
-    if a.read_budget:  # the cached configuration is what every StageClock reads
-        cfg = config._load("system", str(config.config_dir()))
+        os.environ["NGM_GOOGLE_MAPS_ENABLED"] = "1"
+    cfg = config._load("system", str(config.config_dir()))  # cached: what every StageClock / builder reads
+    if a.read_budget:
         cfg["stages"]["read_tables"]["budget_s"] = a.read_budget
+    if a.cluster_m:
+        cfg["terrain"]["cluster_distance_m"] = a.cluster_m
     t0 = time.time()
-    dem = (Path(a.dem) if a.dem else wl.dem_bytes(a.dem_side)) if a.legacy_terrain else None
-    con = wl.connector(dem, n_holes=a.holes)
+    dem = (Path(a.dem) if a.dem else wl.dem_bytes(a.dem_side)) if rasters_on else None
+    con = wl.connector(dem, n_holes=a.holes, rasters=wl.raster_files() if rasters_on and not a.no_ortho else None)
     logging.getLogger("bench").info("workload ready seconds=%.1f dem=%s", time.time() - t0,
                                     "none" if dem is None else "file" if a.dem else "memory")
 

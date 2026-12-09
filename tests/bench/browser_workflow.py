@@ -3,15 +3,14 @@ memory sampled throughout (v4.8). SYNTHETIC workload only (tests.bench.serve_wor
 
     python -m tests.bench.browser_workflow http://127.0.0.1:8080 --container ngm --report /tmp/report.json
 
-Steps, as a user does them: open the page -> paste the folder link -> Generate -> confirm the collar
-EPSG while the import runs (the collar table states none) -> Continue processing until every file is
-read -> then
-  v4.9 default (raster-free): the satellite map in split view - consent, collars placed from the confirmed
-      EPSG (the Maps JavaScript API is replaced by tests/bench/google_maps_stub.js: nothing reaches Google)
-      -> map type / element changes; the model must carry the confirmed CRS (the v4.8 production defect
-      was a confirmed CRS with a model showing CRS UNKNOWN), terrain DISABLED, no DEM read;
-  --legacy-terrain (v4.8): terrain (retry if needed) -> load the terrain of two more areas;
--> read the model.
+v5.0 default - ONE click, as a user does it: open the page -> paste the folder link -> Generate 3D Model
+ONCE -> answer the compact CRS prompt once while the run goes on (the collar table states no CRS) -> wait.
+Nothing else is clicked: no Continue processing, no Load / Retry terrain, no DEM choice. The run must end with
+every table file read (several automatic batches: --read-budget on the server), the confirmed CRS in the model,
+the project DEM (1.3 GB in CI, read in byte ranges) as terrain with the RGB orthophoto as texture, the ECW
+reported as unsupported, DEM-derived collar elevations, the model redrawn while the run went on, and the
+terrain drawn in the 3D view. Then choosing another area in the Area filter loads its terrain by itself.
+--raster-free: the v4.9 mode (satellite map in split view with the Maps API stub; terrain DISABLED).
 
 Memory comes from the server's /healthz (container cgroup: working set, memory.peak) every second and,
 with --container, from `docker inspect` at the end (OOMKilled, restarts). The run fails when the
@@ -73,6 +72,25 @@ def session(page) -> dict:
     return page.evaluate("async () => (await fetch('api/session', {cache: 'no-store'})).json()")
 
 
+# area index (the #cArea option value) -> hole IDs from the model payload (gzip JSON, decoded as the page does)
+AREA_HOLES_JS = """async () => {
+  const r = await fetch('api/model', {cache: 'no-store'});
+  const buf = await r.arrayBuffer(); const b = new Uint8Array(buf);
+  const txt = (b[0] === 0x1f && b[1] === 0x8b)
+    ? await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).text()
+    : new TextDecoder().decode(b);
+  const P = JSON.parse(txt); const out = {};
+  for (const h of P.holes || []) { if (h.area == null) continue; const k = String(h.area); (out[k] = out[k] || []).push(h.id); }
+  return out;
+}"""
+
+
+def groups_of(page, holes: set[str]) -> list[dict]:
+    """The terrain groups that contain any of `holes` (terrain report)."""
+    tr = page.evaluate("async () => { const r = await fetch('api/terrain_report'); return r.ok ? r.json() : {}; }")
+    return [g for g in tr.get("groups") or [] if holes & set(g.get("holes") or [])]
+
+
 def busy(page) -> bool:
     return page.evaluate("() => document.getElementById('btnGenerate').disabled")
 
@@ -114,8 +132,11 @@ def main() -> int:
     ap.add_argument("--report", help="JSON report path (outside the repository)")
     ap.add_argument("--max-peak-mb", type=float, default=480.0)
     ap.add_argument("--step-timeout", type=float, default=1500.0)
-    ap.add_argument("--areas", type=int, default=2, help="additional area terrain requests")
-    ap.add_argument("--legacy-terrain", action="store_true", help="the v4.8 raster terrain workflow")
+    ap.add_argument("--areas", type=int, default=2, help="areas to select (each must show its terrain afterwards)")
+    ap.add_argument("--expect-area-load", action="store_true",
+                    help="at least one area selection must load terrain by itself (server --cluster-m 1000)")
+    ap.add_argument("--legacy-terrain", action="store_true", help="(v4.9 name) the v5.0 default")
+    ap.add_argument("--raster-free", action="store_true", help="the v4.9 raster-free map workflow")
     a = ap.parse_args()
 
     from playwright.sync_api import sync_playwright
@@ -127,13 +148,29 @@ def main() -> int:
     errors: list[str] = []
     events: list[dict[str, Any]] = []
     crs_done = {"v": False}
+    seen = {"versions": set(), "phases": set(), "auto_batches": 0, "steps_ui": False, "continue_visible": False}
 
     def confirm_crs_early() -> None:
         if not crs_done["v"] and visible(page, "#earlyEpsg"):
+            # v5.0: the DEM footprint evidence pre-fills the field and offers "Use this EPSG" (never applied alone)
+            prefilled = page.input_value("#earlyEpsg")
+            offered = page.evaluate("() => Array.from(document.querySelectorAll('#earlyBox .early-use')).map(b => b.dataset.epsg)")
             page.fill("#earlyEpsg", str(wl.EPSG))
             page.click("#btnEarlyCrs")
             crs_done["v"] = True
-            events.append({"event": "crs_confirmed_during_import", "at_s": round(time.time() - t_start, 1)})
+            events.append({"event": "crs_confirmed_during_import", "at_s": round(time.time() - t_start, 1),
+                           "prefilled": prefilled, "offered": offered})
+
+    def watch_run() -> None:  # the compact CRS prompt + what the page shows while the one run goes on
+        confirm_crs_early()
+        p = page.evaluate("async () => { try { return await (await fetch('api/progress', {cache: 'no-store'})).json(); }"
+                          " catch (e) { return {}; } }")
+        if p.get("running"):
+            seen["versions"].add(p.get("model_version"))
+            seen["phases"].add(p.get("phase"))
+            seen["auto_batches"] = max(seen["auto_batches"], int((p.get("auto") or {}).get("batches") or 0))
+        seen["steps_ui"] = seen["steps_ui"] or visible(page, "#runSteps")
+        seen["continue_visible"] = seen["continue_visible"] or visible(page, "#btnContinue")
 
     def step(name: str, action, tick=None) -> None:
         smp.step = name
@@ -177,17 +214,49 @@ def main() -> int:
         def generate():
             page.fill("#fUrl", wl.URL)
             page.click("#btnGenerate")
-        step("import", generate, confirm_crs_early)
-
-        for i in range(12):  # Continue processing until every selected file is read
-            if not visible(page, "#btnContinue"):
-                break
-            step(f"continue_{i + 1}", lambda: page.click("#btnContinue"))
+        step("generate_once", generate, watch_run)
+        clicks_after_generate = 0  # v5.0: nothing else is clicked for a normal valid-data import
 
         s = session(page)
         m = s.get("model") or {}
         map_info: dict[str, Any] = {}
-        if not a.legacy_terrain:
+        one_click: dict[str, Any] = {}
+        if not a.raster_free:
+            tr = page.evaluate("async () => { const r = await fetch('api/terrain_report'); return r.ok ? r.json() : {}; }")
+            ras = {x.get("name"): x for x in tr.get("rasters") or []}
+            drawn = page.evaluate("() => { const v = document.getElementById('viewport'); return (v && v.data ? v.data : [])"
+                                  ".filter(t => t.type === 'mesh3d' || t.type === 'surface').length; }")
+            one_click = {"clicks_after_generate": clicks_after_generate,
+                         "files_waiting": (m or {}).get("files_waiting"),
+                         "auto_batches_seen": seen["auto_batches"],
+                         "model_versions_while_running": sorted(v for v in seen["versions"] if v is not None),
+                         "phases_seen": sorted(x for x in seen["phases"] if x),
+                         "steps_ui_shown": seen["steps_ui"], "continue_button_needed": seen["continue_visible"],
+                         "ortho": (ras.get(wl.ORTHO_NAME) or {}).get("used_for"),
+                         "ecw": {k: (ras.get(wl.ECW_NAME) or {}).get(k) for k in ("status", "note")},
+                         "selection": [x.get("name") for x in tr.get("selection") or []],
+                         "terrain_traces_drawn": drawn, "groups": [(g.get("id"), g.get("loaded")) for g in tr.get("groups") or []]}
+            loaded0 = sum(1 for g in tr.get("groups") or [] if g.get("loaded"))
+            area_holes = page.evaluate(AREA_HOLES_JS)  # area name -> hole IDs, from the model payload
+            areas = page.evaluate("() => Array.from(document.querySelectorAll('#cArea option')).map(o => o.value)")
+            per_area = []
+            for idx, v in enumerate([x for x in areas if x != ""][: a.areas]):  # selection loads its terrain itself
+                holes_v = set(area_holes.get(v) or [])
+                before = {g.get("id"): bool(g.get("loaded")) for g in groups_of(page, holes_v)}
+
+                def choose(v=v):
+                    page.select_option("#cArea", v)
+                step(f"area_{idx}", choose)
+                after = {g.get("id"): bool(g.get("loaded")) for g in groups_of(page, holes_v)}
+                per_area.append({"area": idx, "groups": len(after), "loaded_before": sum(before.values()),
+                                 "loaded_after": sum(after.values()),
+                                 "loaded_by_selection": sum(1 for k, x in after.items() if x and not before.get(k))})
+            tr2 = page.evaluate("async () => { const r = await fetch('api/terrain_report'); return r.ok ? r.json() : {}; }")
+            one_click["areas_loaded_before"] = loaded0
+            one_click["areas_loaded_after"] = sum(1 for g in tr2.get("groups") or [] if g.get("loaded"))
+            one_click["area_selection"] = per_area
+            print(json.dumps({"one_click": one_click}), flush=True)
+        if a.raster_free:
             if not crs_done["v"] and visible(page, "#gmSEpsg"):  # confirmed after the import instead (map group)
                 def crs_after_map():
                     page.fill("#gmSEpsg", str(wl.EPSG))
@@ -220,22 +289,7 @@ def main() -> int:
                         "notice": page.evaluate("() => { const n = document.getElementById('gmNotice'); return n.hidden ? '' : n.textContent.slice(0, 160); }"),
                         "external_requests": sorted(set(external))}
             print(json.dumps({"map": map_info}), flush=True)
-        else:
-            if not crs_done["v"] and visible(page, "#crsEpsg"):  # confirmed after the import instead
-                def crs_after():
-                    page.fill("#crsEpsg", str(wl.EPSG))
-                    page.click("#btnCrsConfirm")
-                step("crs_confirm", crs_after)
-                crs_done["v"] = True
-            elif (m.get("summary") or {}).get("terrain_status") != "READY" and visible(page, "#btnTerrain"):
-                step("terrain_retry", lambda: page.click("#btnTerrain"))
 
-            areas = page.evaluate("() => Array.from(document.querySelectorAll('#cArea option')).map(o => o.value)")
-            for v in [x for x in areas if x != ""][: a.areas]:
-                page.select_option("#cArea", v)
-                time.sleep(0.5)
-                if visible(page, "#btnTerrain"):
-                    step(f"terrain_area_{v}", lambda: page.click("#btnTerrain"))
 
         smp.step = "model_fetch"
         size = page.evaluate("async () => { const r = await fetch('api/model'); return r.ok ? (await r.arrayBuffer()).byteLength : -r.status; }")
@@ -273,8 +327,8 @@ def main() -> int:
                                           "readings_total", "readings_valid", "collars_dem_derived",
                                           "terrain_dem_used")},
         "boot_unchanged": boot0 is not None and boot0 == boot1,
-        "mode": "legacy_raster_terrain" if a.legacy_terrain else "raster_free_google_maps",
-        "crs": (final.get("model") or {}).get("crs"), "map": map_info,
+        "mode": "raster_free_google_maps" if a.raster_free else "one_click_project_dem_orthophoto",
+        "crs": (final.get("model") or {}).get("crs"), "map": map_info, "one_click": one_click,
         # baseline: the idle server with the benchmark's own fixture files in memory (not in production)
         "baseline_used_mb": smp.peak("start"),
         "peak_used_mb": peak_used,  # sampled working set (what an out-of-memory kill is decided on)
@@ -295,14 +349,39 @@ def main() -> int:
         errors.append(f"container: {docker}")
     if summ.get("readings_total") != exp["readings"]:
         errors.append(f"readings {summ.get('readings_total')} != {exp['readings']} (a valid measurement was lost)")
-    if a.legacy_terrain and summ.get("terrain_status") != "READY":
-        errors.append(f"terrain {summ.get('terrain_status')}")
-    if not a.legacy_terrain:
-        crs = (final.get("model") or {}).get("crs") or {}
+    crs = (final.get("model") or {}).get("crs") or {}
+    if crs.get("epsg") != wl.EPSG or crs.get("status") != "CONFIRMED_BY_USER":
+        errors.append(f"the confirmed EPSG:{wl.EPSG} is not the model's CRS: {crs}")
+    if not a.raster_free:  # v5.0 one click
+        oc = one_click
+        if summ.get("terrain_status") != "READY":
+            errors.append(f"terrain {summ.get('terrain_status')}")
+        if oc.get("files_waiting") != 0:
+            errors.append(f"files still waiting after one Generate: {oc.get('files_waiting')}")
+        if not oc.get("ortho") or "terrain texture" not in oc["ortho"]:
+            errors.append(f"orthophoto not applied: {oc.get('ortho')}")
+        if (oc.get("ecw") or {}).get("status") != "DRIVER_UNAVAILABLE":
+            errors.append(f"ECW not reported as unsupported: {oc.get('ecw')}")
+        if not summ.get("collars_dem_derived"):
+            errors.append("no DEM-derived collar elevation")
+        if not oc.get("terrain_traces_drawn"):
+            errors.append("the terrain is not drawn in the 3D view")
+        ev = next((x for x in events if x.get("event") == "crs_confirmed_during_import"), {})
+        if ev and (ev.get("prefilled") != str(wl.EPSG) or str(wl.EPSG) not in (ev.get("offered") or [])):
+            errors.append(f"the DEM footprint evidence did not offer EPSG:{wl.EPSG} early: {ev}")
+        if not oc.get("steps_ui_shown"):
+            errors.append("the progress steps were not shown")
+        sel = oc.get("area_selection") or []
+        if a.areas and len(sel) < min(a.areas, 2):
+            errors.append(f"fewer areas than requested to select: {len(sel)}")
+        for x in sel:  # the selected area's terrain group(s) are loaded afterwards - automatically
+            if x["groups"] and x["loaded_after"] < x["groups"]:
+                errors.append(f"area {x['area']}: terrain not loaded after selection ({x})")
+        if a.expect_area_load and not any(x["loaded_by_selection"] for x in sel):
+            errors.append(f"no area selection loaded terrain by itself: {sel}")
+    if a.raster_free:
         if summ.get("terrain_status") != "DISABLED" or summ.get("terrain_dem_used"):
             errors.append(f"raster-free run read terrain: {summ.get('terrain_status')} {summ.get('terrain_dem_used')}")
-        if crs.get("epsg") != wl.EPSG or crs.get("status") != "CONFIRMED_BY_USER":
-            errors.append(f"the confirmed EPSG:{wl.EPSG} is not the model's CRS: {crs}")
         if map_info.get("status") != "OK" or not map_info.get("placed") or map_info.get("dots") != map_info.get("placed"):
             errors.append(f"map: {map_info}")
         if not map_info.get("model_version_unchanged"):

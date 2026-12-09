@@ -158,6 +158,41 @@ def dem_bytes(side: int = 3000, tiled: bool = True, overviews: bool = True) -> b
         return mf.read()
 
 
+ORTHO_DIR = "05. Drone/Orthophoto 2026"
+ORTHO_NAME = "Workload_Orthomosaic_RGB.tif"
+ECW_NAME = "Workload_Orthomosaic.ecw"
+
+
+def ortho_bytes(side: int = 1500) -> bytes:
+    """v5.0: a synthetic RGB orthophoto (tiled GeoTIFF with overviews) over the DEM extent - generated in memory."""
+    from rasterio.io import MemoryFile
+    from rasterio.transform import from_origin
+
+    res = EXTENT_M / side
+    yy, xx = np.mgrid[0:side, 0:side]
+    z = surface_z(X0 + (xx + 0.5) * res, Y1 - (yy + 0.5) * res)
+    shade = ((z - z.min()) / max(1e-6, float(z.max() - z.min())) * 120).astype("uint8")
+    rgb = np.stack([90 + shade, 80 + shade // 2, 60 + (xx % 40).astype("uint8")]).astype("uint8")
+    prof = dict(driver="GTiff", width=side, height=side, count=3, dtype="uint8", crs=f"EPSG:{EPSG}",
+                transform=from_origin(X0, Y1, res, res), tiled=True, blockxsize=256, blockysize=256,
+                compress="deflate", photometric="RGB")
+    with MemoryFile() as mf:
+        with mf.open(**prof) as ds:
+            ds.write(rgb)
+            ds.build_overviews([4, 16])
+        return mf.read()
+
+
+def raster_files(ortho: bool = True, ecw: bool = True) -> dict[str, bytes]:
+    """v5.0 project-folder rasters: an RGB orthophoto GeoTIFF and an ECW this GDAL build cannot decode."""
+    out: dict[str, bytes] = {}
+    if ortho:
+        out[f"{ORTHO_DIR}/{ORTHO_NAME}"] = ortho_bytes()
+    if ecw:
+        out[f"{ORTHO_DIR}/{ECW_NAME}"] = b"ECW\x00synthetic placeholder - a proprietary format this GDAL build cannot decode"
+    return out
+
+
 def write_dem(path: str | os.PathLike, side: int = 18000, tiled: bool = False, overviews: bool = False) -> Path:
     """The benchmark DEM written to a TEMPORARY file outside the repository: default 18000 x 18000
     float32 at 0.5 m = 1.3 GB, striped and without overviews (the hard case of a real LiDAR export)."""
@@ -213,11 +248,11 @@ class FileBackedConnector(InMemoryConnector):
         return super().fetch_range(source_file, start, end)
 
 
-def connector(dem: bytes | Path | None = None, n_holes: int = 75):
-    """Project folder + central DEM repository (MultiFolderConnector, like the demo)."""
+def connector(dem: bytes | Path | None = None, n_holes: int = 75, rasters: dict[str, bytes] | None = None):
+    """Project folder (+ v5.0 drone rasters) + central DEM repository (MultiFolderConnector, like the demo)."""
     from ngm3d.dashboard.demo import MultiFolderConnector
 
-    proj = InMemoryConnector(FOLDER_ID, NAME, project_files(n_holes))
+    proj = InMemoryConnector(FOLDER_ID, NAME, {**project_files(n_holes), **(rasters or {})})
     repo_files: dict = {}
     if dem is not None:
         repo_files[f"Fixture Workload/{DEM_NAME}"] = dem

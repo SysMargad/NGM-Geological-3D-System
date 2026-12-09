@@ -351,10 +351,10 @@ def test_security_and_cache_headers(start):
     code, health = b.json("/healthz")
     assert code == 200 and health["ok"] is True and health["template"] == "NGM-3D-v1"
     assert set(health) == {"ok", "template", "engine_version", "terrain", "terrain_in_process", "server", "sessions",
-                           "dem_repositories_configured", "memory", "maps",
-                           "legacy_raster_terrain"}  # nothing else (v4.7: process start, policy,
+                           "dem_repositories_configured", "memory", "maps", "raster_terrain",
+                           "legacy_raster_terrain", "auto_continue"}  # nothing else (v4.7: process start, policy,
     # link count; v4.8: memory budget and use - numbers and state codes only; v4.9: map configured - never the key)
-    assert health["maps"] == {"configured": False, "map_id": False}
+    assert health["maps"] == {"configured": False, "enabled": False, "map_id": False}
     assert all(v is None or isinstance(v, (int, float)) or k in ("state", "source", "budget_source")
                for k, v in health["memory"].items())
     assert set(health["server"]) == {"boot_id", "uptime_s", "started_at", "memory"} and health["sessions"]["persistent"] is False

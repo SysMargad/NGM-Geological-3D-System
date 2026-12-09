@@ -519,11 +519,15 @@ class Handler(BaseHTTPRequestHandler):
                                                      "max_hours": round(cfg.max_age_seconds / 3600, 2),
                                                      "persistent": False},
                                         "dem_repositories_configured": len(repository_urls()),
-                                        # v4.9: whether the map can work (never the key) and whether project
-                                        # rasters are read at all (legacy workflow, off by default)
+                                        # whether the optional Google map can work (never the key; v5.0: off
+                                        # unless enabled), whether project rasters are read (v5.0: on by
+                                        # default) and whether one Generate runs every step (v5.0)
                                         "maps": {"configured": bool(cfg.maps.get("key")),
+                                                 "enabled": bool(cfg.maps.get("enabled")),
                                                  "map_id": bool(cfg.maps.get("map_id"))},
-                                        "legacy_raster_terrain": config.legacy_raster_terrain(),
+                                        "raster_terrain": config.raster_terrain(),
+                                        "legacy_raster_terrain": config.raster_terrain(),
+                                        "auto_continue": config.auto_settings()["enabled"],
                                         "memory": self._memory_health()})
             if path == "/auth/login":
                 return self._login()
@@ -659,7 +663,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"configured": bool(mp.get("key")), "key": mp.get("key") or None, "map_id": mp.get("map_id") or None,
                 "version": mp.get("version") or "weekly", "elevation": bool(mp.get("elevation")),
                 "maps3d": bool(mp.get("maps3d")), "consent": _consent_ok(s),
-                "legacy_raster_terrain": config.legacy_raster_terrain()}
+                "raster_terrain": config.raster_terrain(), "legacy_raster_terrain": config.raster_terrain()}
 
     @staticmethod
     def _map(s: Session, m: ModelResult) -> dict[str, Any]:
@@ -802,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(409, {"ok": False, "error_code": "NOTHING_TO_RESUME",
                                             "message": "No interrupted step is waiting in this session."})
                 kind = r.get("kind")
-                if kind == "terrain" and not config.legacy_raster_terrain():
+                if kind == "terrain" and not config.raster_terrain():
                     kind = "crs" if r.get("crs") else None  # v4.9: nothing of a raster retry is resumed
                 if kind in ("terrain", "crs") and getattr(s, "terrain_ctx", None):
                     s.resume = None
@@ -856,7 +860,7 @@ class Handler(BaseHTTPRequestHandler):
                     extra["dem"] = dem
                 if extra.get("crs"):
                     s.pending_crs = None  # applied by this terrain run
-                if not config.legacy_raster_terrain():
+                if not config.raster_terrain():
                     if extra.get("crs"):  # v4.9: a CRS confirmation rebuilds the model; no raster is read
                         return self._run_job(s, dict(s.request or {}), refresh=False,
                                              background=body.get("async") is True, kind="crs", crs=extra["crs"])
@@ -943,7 +947,7 @@ class Handler(BaseHTTPRequestHandler):
             s.pending_crs = None
             # v4.9: the loaded model is rebuilt from session memory with the confirmed CRS (no Drive read; with the
             # legacy raster workflow on, terrain is retried as before)
-            kind = "terrain" if config.legacy_raster_terrain() else "crs"
+            kind = "terrain" if config.raster_terrain() else "crs"
             return self._run_job(s, dict(s.request or {}), refresh=False, background=body.get("async") is True,
                                  kind=kind, area=_clean(body.get("area"), 200) or None, crs=crs)
         s.pending_crs = crs
@@ -1026,7 +1030,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             try:
                 # v4.9: a CRS rebuild without raster terrain reads nothing from Google Drive (session memory only)
-                connector = (_Offline() if kind == "crs" and not config.legacy_raster_terrain()  # type: ignore[assignment]
+                connector = (_Offline() if kind == "crs" and not config.raster_terrain()  # type: ignore[assignment]
                              else app.connector_for(s))
             except AuthError as exc:
                 if exc.code == "AUTH_EXPIRED" and kind in ("terrain", "continue", "crs"):
@@ -1101,6 +1105,14 @@ class Job:
         self.gen = s.generation
         self.started = time.time()
         self.deadline = self.started + app.cfg.max_job_seconds
+        # v5.0 one-click coordinator: a background import (Generate / Refresh) runs its follow-up steps itself -
+        # the next batches of table files, a collar CRS confirmed meanwhile, an unfinished terrain stage
+        self.auto_cfg = config.auto_settings()
+        self.auto_on = bool(self.auto_cfg["enabled"] and background and kind == "import")
+        self.run_deadline = self.started + 60 * float(self.auto_cfg["run_minutes"])
+        self.auto: dict[str, Any] = {"enabled": self.auto_on, "steps": [], "batches": 0, "terrain_retries": 0,
+                                     "crs_steps": 0, "files_waiting": None, "stopped": None}
+        self._last_waiting: int | None = None
         self.timed_out = False
         self.phase: str | None = None
         self.from_pending = False  # a Continue of an import that had no model yet
@@ -1128,7 +1140,9 @@ class Job:
                                "model_version": self.s.model_version, "kind": self.kind,
                                "early": self.s.early if self.kind == "import" else None,
                                "pending_crs": ({"epsg": self.s.pending_crs.get("epsg")} if self.s.pending_crs
-                                               else None)}
+                                               else None),
+                               "auto": {k: self.auto[k] for k in ("enabled", "batches", "files_waiting")}
+                               | {"step": len(self.auto["steps"]) + 1, "running_kind": self.kind}}
 
     def cancelled(self) -> bool:
         # the stages end inside the deadline on their own (engine.StageClock); this is the hard stop
@@ -1174,26 +1188,177 @@ class Job:
         log.info("job phase=drillholes job=%s seconds=%.1f", self.id, time.time() - self.started)
 
     # ------------------------------------------------------------------ run
+    def _step(self) -> ModelResult:
+        """One engine step of this job (import, continue batch, terrain / CRS rebuild)."""
+        if self.kind in ("terrain", "crs"):
+            return terrain_update(self.connector, self.s.terrain_ctx, self.area, self.progress,
+                                  cancelled=self.cancelled, deadline=self.deadline, crs=self.crs, dem=self.dem,
+                                  crs_provider=self.crs_provider)
+        if self.kind == "continue":
+            pending = self.s.pending_ctx if self.s.pending_ctx and files_waiting(self.s.pending_ctx) else None
+            self.from_pending = pending is not None
+            return continue_update(self.connector, pending or self.s.terrain_ctx, self.progress,
+                                   cancelled=self.cancelled, deadline=self.deadline, crs_provider=self.crs_provider)
+        return process(self.connector, ProcessRequest(**self.req), self.progress, cancelled=self.cancelled,
+                       on_model=self.on_model if self.background else None, deadline=self.deadline,
+                       area=self.area, retain=self.app.cfg.max_terrain_contexts > 0,
+                       on_early=self.on_early, crs_provider=self.crs_provider)
+
     def run(self) -> tuple[int, dict[str, Any]]:
+        if not self.auto_on:
+            try:
+                result = self._step()
+            finally:
+                self.app.jobs.release()
+                self.memory_peak = self.app.memory.job_finished(self.id)
+                release_memory()  # freed run memory back to the OS before the next request
+            return self.finish(result)
+        # v5.0: one coordinated job - every step publishes its model at once (the page redraws it), releases
+        # its temporary memory, and the next step starts only within the run's bounds
+        last_ok: tuple[int, dict[str, Any]] | None = None
         try:
-            if self.kind in ("terrain", "crs"):
-                result = terrain_update(self.connector, self.s.terrain_ctx, self.area, self.progress,
-                                        cancelled=self.cancelled, deadline=self.deadline, crs=self.crs, dem=self.dem)
-            elif self.kind == "continue":
-                pending = self.s.pending_ctx if self.s.pending_ctx and files_waiting(self.s.pending_ctx) else None
-                self.from_pending = pending is not None
-                result = continue_update(self.connector, pending or self.s.terrain_ctx, self.progress,
-                                         cancelled=self.cancelled, deadline=self.deadline)
-            else:
-                result = process(self.connector, ProcessRequest(**self.req), self.progress, cancelled=self.cancelled,
-                                 on_model=self.on_model if self.background else None, deadline=self.deadline,
-                                 area=self.area, retain=self.app.cfg.max_terrain_contexts > 0,
-                                 on_early=self.on_early, crs_provider=self.crs_provider)
+            result = self._step()
+            code, body = self.finish(result, final=False)
+            self._record(result, code)
+            if result.ok:
+                last_ok = (code, body)
+            while True:
+                nxt = self._next_step(result)
+                if nxt is None:
+                    break
+                kind, extra = nxt
+                result = self._follow(kind, extra)
+                if result is None:  # not started (memory budget / sign-in): reason in self.auto["stopped"]
+                    break
+                code, body = self.finish(result, final=False)
+                self._record(result, code)
+                if result.ok:
+                    last_ok = (code, body)
+                elif not self._recoverable(result):
+                    self.auto["stopped"] = {"reason": result.error_code or "FAILED", "kind": self.kind,
+                                            "message": scrub_secrets(result.message)[:300],
+                                            "diagnostic": (body.get("diagnostic") or {}).get("id")}
+                    break
         finally:
             self.app.jobs.release()
             self.memory_peak = self.app.memory.job_finished(self.id)
-            release_memory()  # freed run memory back to the OS before the next request
-        return self.finish(result)
+            release_memory()
+        if last_ok is not None and not body.get("ok"):
+            code, body = last_ok  # a follow-up step that failed never hides the model the run produced
+        return self._complete(code, body)
+
+    @staticmethod
+    def _recoverable(result: ModelResult) -> bool:
+        """A step without a model that the next batch can still complete (read stage stopped first)."""
+        return result.error_code == "READ_INCOMPLETE"
+
+    def _record(self, result: ModelResult, code: int) -> None:
+        self.auto["steps"].append({"kind": self.kind, "ok": result.ok, "code": result.error_code, "http": code,
+                                   "seconds": round(time.time() - getattr(self, "_step_t0", self.started), 1)})
+
+    def _next_step(self, result: ModelResult) -> tuple[str, dict[str, Any]] | None:
+        """The next follow-up of this run, or None (the reason is recorded). Bounded: batches, terrain retries,
+        CRS rebuilds, the run's time limit; a batch that read nothing new ends the run."""
+        s, a, cfg = self.s, self.auto, self.auto_cfg
+
+        def stop(reason: str) -> None:
+            if a["stopped"] is None:
+                a["stopped"] = {"reason": reason}
+            return None
+        if not self.current():
+            return stop("SESSION_CLEARED")
+        if s.cancel_requested:
+            return stop("CANCELLED")
+        if self.timed_out or self.memory_stopped:
+            return stop("MEMORY_BUDGET" if self.memory_stopped else "TIME_LIMIT")
+        if result.error_code == "AUTH_EXPIRED":
+            return stop("AUTH_EXPIRED")
+        pending = s.pending_ctx if s.pending_ctx and files_waiting(s.pending_ctx) else None
+        loaded = s.terrain_ctx if (s.model is not None and s.model.ok and getattr(s, "terrain_ctx", None)) else None
+        waiting = files_waiting(pending) if pending else files_waiting(loaded) if loaded else 0
+        a["files_waiting"] = waiting
+        steps: list[tuple[str, dict[str, Any]]] = []
+        if waiting:
+            if a["batches"] >= cfg["max_batches"]:
+                return stop("MAX_BATCHES")
+            if self._last_waiting is not None and waiting >= self._last_waiting:
+                return stop("NO_PROGRESS")
+            steps.append(("continue", {}))
+        else:
+            pc = s.pending_crs
+            mcrs = (s.model.geo_context.get("crs") or {}) if s.model is not None and s.model.ok else {}
+            if pc and pc.get("epsg") and mcrs.get("epsg") == pc.get("epsg"):
+                s.pending_crs = pc = None  # the model already has exactly this CRS (stated or applied)
+            if pc and pc.get("epsg") and loaded and mcrs.get("epsg") != pc.get("epsg") and a["crs_steps"] < 2:
+                steps.append(("terrain" if config.raster_terrain() else "crs", {"crs": pc}))
+            elif loaded and config.raster_terrain() and a["terrain_retries"] < cfg["terrain_retries"]:
+                tr = s.model.terrain_report or {}
+                inc = [k for k in (s.model.summary or {}).get("incomplete_stages") or [] if k in "DEF"]
+                if tr.get("status") in ("NOT_STARTED", "PENDING", "FAILED") or inc:
+                    steps.append(("terrain", {}))
+        if not steps:
+            return None
+        if self.run_deadline - time.time() < cfg["min_step_s"]:
+            return stop("RUN_TIME_LIMIT")
+        kind, extra = steps[0]
+        if kind == "continue":
+            self._last_waiting = waiting
+        return kind, extra
+
+    def _follow(self, kind: str, extra: dict[str, Any]) -> ModelResult | None:
+        """Start one follow-up step inside this job (same job ID, job slot and memory watch)."""
+        s, a = self.s, self.auto
+        ctx = s.pending_ctx if kind == "continue" and s.pending_ctx else getattr(s, "terrain_ctx", None)
+        decision = memwatch.admit(memwatch.job_need_mb(kind, context_rows(ctx)), f"{kind}_job")
+        if not decision["ok"]:  # the model so far stays; the step can be resumed from Advanced options
+            s.resume = {"kind": kind, "area": None, "crs": extra.get("crs"), "dem": None}
+            a["stopped"] = {"reason": "MEMORY_BUDGET", "kind": kind, "message": memwatch.describe(decision)}
+            log.warning("auto step refused code=MEMORY_BUDGET kind=%s need_mb=%s used_mb=%s", kind,
+                        decision["need_mb"], decision["used_mb"])
+            return None
+        try:
+            self.connector = (_Offline() if kind == "crs" else self.app.connector_for(s))  # token renewed if due
+        except AuthError as exc:
+            s.resume = {"kind": kind, "area": None, "crs": extra.get("crs"), "dem": None}
+            a["stopped"] = {"reason": exc.code, "kind": kind, "message": exc.message}
+            return None
+        self.kind, self.area, self.crs, self.dem = kind, None, extra.get("crs"), None
+        self.from_pending, self.applied_crs, self.phase = False, None, None
+        a["batches"] += kind == "continue"
+        a["terrain_retries"] += kind == "terrain" and not extra.get("crs")
+        a["crs_steps"] += bool(extra.get("crs"))
+        if extra.get("crs"):
+            s.pending_crs = None  # applied by this step (kept in the request when it succeeds)
+        self._step_t0 = time.time()
+        self.deadline = min(self._step_t0 + self.app.cfg.max_job_seconds, self.run_deadline)
+        release_memory()
+        log.info("auto step job=%s kind=%s step=%d batches=%d files_waiting=%s", self.id, kind,
+                 len(a["steps"]) + 1, a["batches"], a["files_waiting"])
+        self.progress({"continue": "read_tables", "crs": "qaqc_xyz"}.get(kind, "terrain_search"), None)
+        return self._step()
+
+    def _complete(self, code: int, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """The end of a coordinated run: one answer for the page (the last model, every step, why it ended)."""
+        s, a = self.s, self.auto
+        body = dict(body)
+        body["auto"] = {k: a[k] for k in ("steps", "batches", "terrain_retries", "crs_steps", "stopped")}
+        body["auto"]["files_waiting"] = files_waiting(getattr(s, "terrain_ctx", None)) if s.model else (
+            files_waiting(s.pending_ctx) if s.pending_ctx else 0)
+        if isinstance(body.get("memory"), dict):
+            body["memory"] = {**body["memory"], "job_peak_mb": self.memory_peak}
+        if body.get("ok"):
+            body["model"] = Handler._model_info(s)
+        if self.current():
+            s.progress = {"running": False, "stage": "done" if body.get("ok") else "failed",
+                          "detail": body.get("error_code"), "stages": list(STAGES), "started": self.started,
+                          "finished": time.time(), "job_id": self.id, "phase": "complete",
+                          "model_version": s.model_version}
+        stopped = a["stopped"] or {}
+        log.info("auto run done job=%s steps=%d batches=%d terrain_retries=%d crs_steps=%d files_waiting=%s "
+                 "stopped=%s seconds=%.1f memory_peak_mb=%s", self.id, len(a["steps"]), a["batches"],
+                 a["terrain_retries"], a["crs_steps"], body["auto"]["files_waiting"], stopped.get("reason") or "-",
+                 time.time() - self.started, self.memory_peak)
+        return code, body
 
     def run_detached(self) -> None:
         s = self.s
@@ -1218,7 +1383,8 @@ class Job:
         finally:
             s.busy.release()  # only after the result is readable: a poll never sees "idle, no result"
 
-    def finish(self, result: ModelResult) -> tuple[int, dict[str, Any]]:
+    def finish(self, result: ModelResult, final: bool = True) -> tuple[int, dict[str, Any]]:
+        """Publish one step's outcome to the session; `final=False` (v5.0 coordinated run): the job goes on."""
         s, req = self.s, self.req
         diag = result.diagnostic or {}
         if self.timed_out:
@@ -1273,6 +1439,7 @@ class Job:
                 if s.pending_crs is applied:
                     s.pending_crs = None
             s.model, s.request, replaced = result, req, True  # previous model dropped only now
+            self.req = req  # v5.0: a later step of the same run keeps the confirmed CRS of this one
             s.model_version += 1
             if ctx is not None or self.kind == "import":
                 self.app.keep_context(s, ctx)  # a new import replaces (or drops) the terrain context
@@ -1303,9 +1470,12 @@ class Job:
                 failure_extra = {"discovery_steps": result.discovery}
             # v4.5: files Continue processing can still read for a run that has no model yet
             failure_extra["files_waiting"] = files_waiting(s.pending_ctx) if s.pending_ctx else 0
-        s.progress = {"running": False, "stage": "done" if result.ok else "failed", "detail": result.error_code,
-                      "stages": list(STAGES), "started": self.started, "finished": time.time(), "job_id": self.id,
-                      "phase": "complete", "model_version": s.model_version}
+        if final:
+            s.progress = {"running": False, "stage": "done" if result.ok else "failed", "detail": result.error_code,
+                          "stages": list(STAGES), "started": self.started, "finished": time.time(), "job_id": self.id,
+                          "phase": "complete", "model_version": s.model_version}
+        else:  # the page redraws the published model while the run continues
+            s.progress = {**(s.progress or {}), "phase": "partial", "model_version": s.model_version}
         body = {"ok": result.ok, "status": result.status, "error_code": result.error_code,
                 "message": scrub_secrets(result.message), "replaced": replaced,
                 "source_unchanged": (self.previous_fp == result.manifest.get("fingerprint"))
@@ -1385,7 +1555,7 @@ def serve(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str] | No
     srv = make_server(host, port, env)
     from ..terrain import capability
 
-    if config.legacy_raster_terrain():  # v4.9: project rasters are not read by default - no GDAL probe
+    if config.raster_terrain():  # v4.9: project rasters are not read by default - no GDAL probe
         capability.check_at_startup_async()  # child process: raster support known before the first job
     mode = srv.app.mode
     note = "SYNTHETIC DEMO DATA ONLY" if mode == "demo" else f"auth={mode}, cloud={srv.app.cloud_env}"

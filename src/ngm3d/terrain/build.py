@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import logging
 import math
+import re
 import os
 import time
 from dataclasses import dataclass, field
@@ -37,7 +38,9 @@ log = logging.getLogger(__name__)
 
 CONFIRMED_CRS = ("STATED_IN_SOURCE", "CONFIRMED_BY_USER")
 ALIGNED = ("SAME_CRS", "REPROJECTED")
-USABLE_VERTICAL = ("CONSISTENT_WITH_MEASURED_COLLARS", "STATED_COMPATIBLE")
+# v5.0 NO_SURVEYED_COLLARS: the collar table has no measured elevation at all - every hole then takes its
+# elevation from the same DEM (one vertical reference, nothing mixed); labelled as an estimate, never survey-grade
+USABLE_VERTICAL = ("CONSISTENT_WITH_MEASURED_COLLARS", "STATED_COMPATIBLE", "NO_SURVEYED_COLLARS")
 
 
 @dataclass
@@ -66,6 +69,8 @@ class TerrainResult:
     dem_choices: list[dict[str, Any]] = field(default_factory=list)
     crs_suggestions: list[dict[str, Any]] = field(default_factory=list)
     dem_diagnosis: dict[str, Any] = field(default_factory=dict)  # v4.7: why a DEM is (not) used, step by step
+    # v5.0: the DEM / orthophoto chosen automatically and the evidence behind each choice (shown in the audit)
+    selection: list[dict[str, Any]] = field(default_factory=list)
 
     def report(self) -> dict[str, Any]:
         """Everything except the grids (for the terrain source report)."""
@@ -77,7 +82,7 @@ class TerrainResult:
                 "seconds": round(self.seconds, 1), "groups": self.groups, "phases": self.phases,
                 "incomplete": self.incomplete, "memory": self.memory, "repository": self.repository,
                 "dem_choices": self.dem_choices, "crs_suggestions": self.crs_suggestions,
-                "dem_diagnosis": self.dem_diagnosis}
+                "dem_diagnosis": self.dem_diagnosis, "selection": self.selection}
 
     def payload(self) -> dict[str, Any]:
         return {"status": self.status, "patches": self.patches}
@@ -470,6 +475,25 @@ class _Builder:
             return
         if len(groups) <= 1:
             return
+        # v5.0: decided automatically when the actual rasters decide it - the project whose DEM holds valid
+        # elevations at the most collars in the confirmed CRS, then bare-earth DEM before DSM, then the finer
+        # cell. Only a true tie (same evidence) is left to the user (Advanced options -> Use this DEM).
+        if collar_crs is not None:
+            def score(r):
+                return (int(r.get("collars_valid") or 0), r.get("role") == "dem" or r.get("name_role") == "dem",
+                        -float(r.get("res") or 1e9))
+            best = {g: max((score(r) for r in rows if r["match_group"] == g)) for g in groups}
+            ranked = sorted(groups, key=lambda g: best[g], reverse=True)
+            if best[ranked[0]] > best[ranked[1]] and best[ranked[0]][0] > 0:
+                keep = ranked[0]
+                for r in res.rasters:
+                    if r.get("repository_match") and r.get("match_group") != keep and r.get("role") in ("dem", "dsm"):
+                        r.update(status="NOT_SELECTED_AUTO",
+                                 note=f"another project's DEM covers more collars ({best[keep][0]} with valid "
+                                      f"elevation vs {best[r['match_group']][0] if r['match_group'] in best else 0})")
+                res.hints.append(f"{len(groups)} repository projects match this project's name; the DEM with valid "
+                                 f"elevations at {best[keep][0]} collar(s) was selected automatically.")
+                return
         for r in rows:
             res.dem_choices.append({"file_id": r["file_id"], "name": r["name"], "group": r["match_group"],
                                     "res": r.get("res"), "crs": r.get("crs"), "size_mb": r.get("size_mb"),
@@ -709,6 +733,7 @@ class _Builder:
             res.rasters.append(self.inspect(f, collar_crs, pts))
 
         self._resolve_repository(collar_crs)
+        _prefer_optimised(res.rasters)
         usable = [r for r in res.rasters if r["status"] == "OK" and r["role"] and r["alignment"] in ALIGNED
                   and r["collars_in_bounds"] > 0
                   and not (r.get("repository_match") in ("spatial", "similar") and not r.get("collars_valid"))]
@@ -773,6 +798,9 @@ class _Builder:
                     if pd.notna(z) and s == "SURVEY_MEASURED"} if len(self.collars) else {}
         dems = sorted([r for r in usable if r["role"] in ("dem", "dsm")],
                       key=lambda r: (r["role"] != "dem", self.meta[r["file_id"]]["res"]))
+        # v5.0: no measured collar elevation anywhere in the model -> nothing to mix: DEM-derived for every hole
+        # covered by a bare-earth DEM (a DSM includes vegetation / buildings: never used for this)
+        none_measured = not measured and len(self.collars) > 0
         units_bad = ("ft", "foot", "feet", "us-ft", "us survey foot")
         for r in dems:
             valid = self.meta[r["file_id"]].get("valid", {})
@@ -787,6 +815,8 @@ class _Builder:
             elif r.get("vertical_datum") and res.collar_crs.get("vertical_datum") and \
                     str(r["vertical_datum"]).lower() == str(res.collar_crs["vertical_datum"]).lower():
                 status = "STATED_COMPATIBLE"
+            elif none_measured and r["role"] == "dem":
+                status = "NO_SURVEYED_COLLARS"
             else:
                 status = "UNVERIFIED"
             res.vertical.append({"file": r["name"], "role": r["role"], "reference_collars": len(dz),
@@ -801,7 +831,8 @@ class _Builder:
                                   "vertical_status": status,
                                   "dz_m": round(measured[h] - v, 2) if h in measured else None}
                 if h not in measured and status in USABLE_VERTICAL:
-                    res.filled[h] = {"z": round(v, 2), "file": r["name"], "role": r["role"]}
+                    res.filled[h] = {"z": round(v, 2), "file": r["name"], "role": r["role"],
+                                     "vertical_status": status}
                     if "collar elevation" not in r["used_for"]:
                         r["used_for"].append("collar elevation")
         if dems and not res.filled:
@@ -879,7 +910,8 @@ class _Builder:
                 return sorted(cands, key=lambda r: (roles.index(r["role"]),
                                                     -sum(1 for h in holes if h in self.meta[r["file_id"]]
                                                          .get("valid", {})),
-                                                    self.meta[r["file_id"]]["res"]))
+                                                    self.meta[r["file_id"]]["res"],
+                                                    (r.get("layout") or {}).get("range_reads") != "efficient"))
             notes: list[str] = []
             dem_used: list[str] = []
             dem_c = covering(["dem", "dsm"])
@@ -992,11 +1024,127 @@ class _Builder:
 
     def _done(self, t0: float) -> TerrainResult:
         self.phase(None)
+        self.res.selection = selection_reasons(self.res.rasters)
         self.res.bytes_read = self.budget.used
         self.res.requests = self.budget.requests
         self.res.seconds = time.monotonic() - t0
         self.rio.close()
         return self.res
+
+
+_OPT_SUFFIX = re.compile(r"[\s_\-.]*(cog|cloud[\s_\-]*optimi[sz]ed|optimi[sz]ed)$", re.I)
+
+
+def _stem_key(name: str) -> str:
+    stem = re.sub(r"\.(tif|tiff|img|vrt|ecw|jp2)$", "", (name or "").strip(), flags=re.I)
+    return _OPT_SUFFIX.sub("", stem).lower()
+
+
+def _prefer_optimised(rasters: list[dict[str, Any]]) -> None:
+    """v5.0: an optimised derivative (tiled + overviews, e.g. "<name>_COG.tif") prepared once in Drive is used
+    instead of the original it was made from - the original is listed, not read (no repeated conversion)."""
+    ok = [r for r in rasters if r.get("status") == "OK" and r.get("role")]
+    best: dict[tuple, dict] = {}
+    for r in ok:
+        if (r.get("layout") or {}).get("range_reads") == "efficient":
+            best.setdefault((_stem_key(r["name"]), r["role"]), r)
+    for r in ok:
+        alt = best.get((_stem_key(r["name"]), r["role"]))
+        if alt is not None and alt is not r and (r.get("layout") or {}).get("range_reads") != "efficient":
+            r.update(status="SUPERSEDED_BY_OPTIMISED", note=f"the optimised copy {alt['name']} (tiled, overviews) is "
+                                                            "read instead of this file")
+
+
+def early_footprints(connector, files: list[SourceFile], candidates: list[SourceFile],
+                     points: list[tuple[float, float]], max_rasters: int = 3, max_mb: float = 16.0,
+                     max_seconds: float = 20.0, cancelled: Callable[[], bool] | None = None) -> list[dict[str, Any]]:
+    """v5.0 precheck, before the long pXRF reading: the header only (CRS, bounds - range reads, a few KB to a
+    few MB) of up to `max_rasters` candidate DEMs, and how many collars fall inside each footprint when the
+    collar numbers are read in that DEM's CRS. This is the evidence offered with the ONE collar-CRS question
+    at the start - a numeric check, never applied by itself and never proof of the survey's CRS. A header
+    that cannot be read is reported as not checked, never as "no coverage"."""
+    if not points or not candidates:
+        return []
+    budget = ReadBudget(int(max_mb * 1048576), max_seconds, cancelled)
+    rio = DriveRasterIO(connector, budget, cache_mb=4, chunk_kb=256, readahead=1)
+    out: list[dict[str, Any]] = []
+    try:
+        with gdal_env():
+            for sf in candidates[:max_rasters]:
+                rec: dict[str, Any] = {"raster": sf.name, "epsg": None, "collars_inside": 0,
+                                       "collars_total": len(points), "status": "NOT_CHECKED"}
+                try:
+                    with rio.open(sf, siblings(files, sf)) as ds:
+                        crs, b = ds.crs, ds.bounds
+                    epsg = crs.to_epsg() if crs is not None else None
+                    inside = sum(1 for x, y in points if b.left <= x <= b.right and b.bottom <= y <= b.top)
+                    rec.update(epsg=int(epsg) if epsg else None, collars_inside=inside,
+                               status="CHECKED" if epsg else "NO_EPSG")
+                except ReadLimit as exc:
+                    rec["status"] = exc.code
+                    out.append(rec)
+                    break  # the precheck's own small budget is spent: the terrain stage checks the rest
+                except Exception as exc:  # noqa: BLE001 - one unreadable header never stops the import
+                    rec["status"] = "HEADER_UNREADABLE"
+                    log.info("early footprint header=unreadable exception=%s", type(exc).__name__)
+                out.append(rec)
+    finally:
+        rio.close()
+    return out
+
+
+def early_crs_candidates(footprints: list[dict[str, Any]], source_text: str | None = None) -> list[dict[str, Any]]:
+    """EPSG codes worth offering in the early question: the CRS of each checked DEM inside whose footprint
+    collars fall (most collars first). `consistent_with_source_text` says whether the collar table's own CRS
+    words (e.g. a UTM zone) agree."""
+    by: dict[int, dict[str, Any]] = {}
+    for f in footprints:
+        if f.get("status") != "CHECKED" or not f.get("collars_inside"):
+            continue
+        c = by.setdefault(f["epsg"], {"epsg": f["epsg"], "rasters": [], "collars_inside": 0,
+                                      "collars_total": f["collars_total"],
+                                      "consistent_with_source_text": _zone_consistent(source_text, f["epsg"]),
+                                      "basis": "collar coordinates fall inside the DEM footprint when read in its "
+                                               "CRS (a numeric check, not evidence of the collar survey's CRS)"})
+        c["rasters"].append(f["raster"])
+        c["collars_inside"] = max(c["collars_inside"], f["collars_inside"])
+    return sorted(by.values(), key=lambda c: -c["collars_inside"])
+
+
+def selection_reasons(rasters: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """v5.0: why each raster used by the 3D scene was chosen - from its verified metadata, never from its
+    name alone (codes + numbers; the page translates them)."""
+    out = []
+    for r in rasters:
+        used = list(r.get("used_for") or [])
+        if not used:
+            continue
+        why: list[dict[str, Any]] = []
+        m = r.get("repository_match")
+        if m == "name":
+            why.append({"code": "PROJECT_NAME_MATCH"})
+        elif m in ("similar", "spatial"):
+            why.append({"code": "FOOTPRINT_VERIFIED", "n": r.get("collars_valid")})
+        else:
+            why.append({"code": "PROJECT_FOLDER"})
+        if r.get("role"):
+            why.append({"code": "CONTENT_" + str(r["role"]).upper(), "text": r.get("content") or ""})
+        if r.get("crs"):
+            why.append({"code": "CRS", "text": r["crs"], "alignment": r.get("alignment") or ""})
+        if r.get("collars_in_bounds"):
+            why.append({"code": "COLLARS_INSIDE", "n": r.get("collars_in_bounds"), "valid": r.get("collars_valid")})
+        if r.get("res"):
+            why.append({"code": "RESOLUTION", "n": r.get("res")})
+        if r.get("vertical_datum") or r.get("vertical_status"):
+            why.append({"code": "VERTICAL", "text": r.get("vertical_datum") or "",
+                        "status": r.get("vertical_status") or ""})
+        lay = r.get("layout") or {}
+        if lay:
+            why.append({"code": "LAYOUT", "text": lay.get("kind") or "", "range_reads": lay.get("range_reads") or "",
+                        "cog_required": bool(lay.get("cog_required"))})
+        out.append({"name": r.get("name"), "role": r.get("role"), "used_for": used, "source": r.get("source"),
+                    "reasons": why})
+    return out
 
 
 def dem_diagnosis(res: TerrainResult, configured: int, searched: bool) -> dict[str, Any]:

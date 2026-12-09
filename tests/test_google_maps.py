@@ -16,7 +16,8 @@ from tests.fixtures import synthetic as syn
 from tests.test_server import DEMO, OAUTH_ENV, Browser, start  # noqa: F401
 
 KEY = "placeholder-browser-key-for-tests"
-MAPS = {**DEMO, "NGM_GOOGLE_MAPS_API_KEY": KEY}
+# v5.0: the map is optional and off by default - these tests switch it on explicitly with a placeholder key
+MAPS = {**DEMO, "NGM_GOOGLE_MAPS_API_KEY": KEY, "NGM_GOOGLE_MAPS_ENABLED": "1"}
 
 
 @pytest.fixture(autouse=True)
@@ -41,7 +42,18 @@ def test_missing_key_means_not_configured_and_strict_page(start):  # noqa: F811
     code, hdrs, html = b.req("/")
     assert code == 200 and hdrs["Referrer-Policy"] == "no-referrer"
     assert "maps.googleapis.com" not in hdrs["Content-Security-Policy"] and b"nonce=" not in html
-    assert Browser(base).json("/healthz")[1]["maps"] == {"configured": False, "map_id": False}
+    assert Browser(base).json("/healthz")[1]["maps"] == {"configured": False, "enabled": False, "map_id": False}
+
+
+def test_v5_map_is_off_by_default_even_with_a_key(start):  # noqa: F811
+    """v5.0: Google Maps is never required - a key alone does not switch the map on (NGM_GOOGLE_MAPS_ENABLED)."""
+    _, base = start({**DEMO, "NGM_GOOGLE_MAPS_API_KEY": KEY})
+    b = Browser(base)
+    code, cfg = b.json("/api/maps-config")
+    assert code == 200 and cfg["configured"] is False and cfg["key"] is None
+    code, hdrs, html = b.req("/")
+    assert "maps.googleapis.com" not in hdrs["Content-Security-Policy"] and hdrs["Referrer-Policy"] == "no-referrer"
+    assert KEY.encode() not in html and KEY.encode() not in b.req("/healthz")[2]
 
 
 def test_key_is_served_to_the_page_only_with_a_nonce_csp(start):  # noqa: F811
@@ -65,7 +77,7 @@ def test_key_is_served_to_the_page_only_with_a_nonce_csp(start):  # noqa: F811
 
 
 def test_key_never_reaches_an_unauthenticated_browser(start):  # noqa: F811
-    _, base = start({**OAUTH_ENV, "NGM_GOOGLE_MAPS_API_KEY": KEY})
+    _, base = start({**OAUTH_ENV, "NGM_GOOGLE_MAPS_API_KEY": KEY, "NGM_GOOGLE_MAPS_ENABLED": "1"})
     b = Browser(base)
     code, _, raw = b.req("/api/maps-config")
     assert code == 401 and KEY.encode() not in raw

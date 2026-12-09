@@ -24,13 +24,21 @@ services:
         sync: false              # who may sign in, e.g. the company e-mail domain
       - key: NGM_ALLOWED_EMAILS
         sync: false              # optional individual accounts, comma separated
+      - key: NGM_DEM_REPOSITORY_URLS
+        sync: false              # v5.0 (required for terrain): the central DEM repository folder link(s), comma
+                                 # separated - read-only. The project's DEM / orthophoto are found there and in the
+                                 # project folder itself. Without it, terrain comes from the project folder only.
+      - key: NGM_PROJECT_ALIASES
+        sync: false              # optional: other spellings of a project name, "A = A2 | A3; B = B2" - discovery
+                                 # hints only (coverage is still verified). Never written in the repository.
       - key: NGM_GOOGLE_MAPS_API_KEY
-        sync: false              # v4.9: Google Maps browser key (Maps JavaScript API), restricted to this site's
-                                 # https://<name>.onrender.com/* referrer - docs/google_maps_setup.md. Without it the
-                                 # dashboard works without satellite imagery.
+        sync: false              # optional (v4.9 map, OFF in v5.0): used only with NGM_GOOGLE_MAPS_ENABLED=1 -
+                                 # docs/google_maps_setup.md. Google Maps is never required.
       - key: NGM_GOOGLE_MAPS_MAP_ID
-        sync: false              # optional: a Map ID (vector map styling); not needed for satellite imagery
-      # Legacy only (v4.8 raster terrain, off by default since v4.9): NGM_LEGACY_RASTER_TERRAIN=1 and
-      # NGM_DEM_REPOSITORY_URLS (central DEM repository folder links). Not needed for the Google Maps workflow.
+        sync: false              # optional: a Map ID (vector map styling) for the optional map
+      # Switches (set in the Render dashboard only when needed; the defaults are the v5.0 workflow):
+      #   NGM_RASTER_TERRAIN=0         the v4.9 raster-free mode (no DEM / orthophoto read)
+      #   NGM_AUTO_CONTINUE=0          one batch per Generate (manual Continue under Advanced options)
+      #   NGM_GOOGLE_MAPS_ENABLED=1    show the optional Google map (needs NGM_GOOGLE_MAPS_API_KEY)
       # NGM_PUBLIC_URL is optional: Render's RENDER_EXTERNAL_URL (https://<name>.onrender.com) is used.
       # Set it only for a custom domain.

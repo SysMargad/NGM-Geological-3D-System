@@ -26,14 +26,18 @@
 </header>
 
 <div class="actionbar">
-  <button id="btnNew" type="button" data-i18n="load_new">Load New Link</button>
-  <button id="btnRefresh" type="button" data-i18n="refresh">Refresh Current Data</button>
-  <button id="btnClear" type="button" data-i18n="clear">Clear Session</button>
-  <button id="btnDriveTest" type="button" data-i18n="drive_test">Test Google Drive connection</button>
   <button id="btnCancel" type="button" class="warn" hidden data-i18n="cancel_run">Cancel</button>
-  <button id="btnContinue" type="button" hidden data-i18n="btn_continue">Continue processing</button>
-  <details class="opts"><summary data-i18n="options">Options</summary>
+  <!-- v5.0: the normal workflow is sign in -> one link -> Generate 3D Model; everything below is for exceptional recovery -->
+  <details class="opts" id="advOpts"><summary data-i18n="advanced">Advanced options</summary>
     <div class="opts-pop">
+      <div class="muted small" data-i18n="advanced_help"></div>
+      <div class="optrow adv-actions">
+        <button id="btnContinue" type="button" hidden data-i18n="btn_continue">Continue processing</button>
+        <button id="btnRefresh" type="button" data-i18n="refresh">Refresh Current Data</button>
+        <button id="btnNew" type="button" data-i18n="load_new">Load New Link</button>
+        <button id="btnClear" type="button" data-i18n="clear">Clear Session</button>
+        <button id="btnDriveTest" type="button" data-i18n="drive_test">Test Google Drive connection</button>
+      </div>
       <div class="optrow"><label for="fHoles" data-i18n="holes_filter">Hole filter</label><input id="fHoles" type="text" spellcheck="false" data-i18n-ph="holes_ph"></div>
       <div class="optrow"><label for="fProject" data-i18n="project_label">Project label</label><input id="fProject" type="text" data-i18n-ph="auto_detect"></div>
       <fieldset class="optrow datasets"><legend data-i18n="f_datasets">Also include datasets</legend>
@@ -44,12 +48,14 @@
       </fieldset>
       <div class="muted small" data-i18n="datasets_note"></div>
       <div class="muted small" data-i18n="advanced_note"></div>
+      <div id="advTerrain" class="adv-terrain small"></div>
     </div>
   </details>
   <button id="btnMapping" type="button" class="warn" hidden></button>
   <div id="statusLine" class="status" role="status" aria-live="polite"></div>
   <div id="demoBanner" class="demo-banner" hidden data-i18n="demo_banner">SYNTHETIC DEMO DATA</div>
 </div>
+<ol id="runSteps" class="runsteps" hidden aria-label="progress"></ol>
 <div id="sessionWarn" class="notice warn" role="alert" hidden></div>
 <div id="earlyBox" class="notice" hidden></div>
 
@@ -66,7 +72,7 @@
         <label><input id="cShowAll" type="checkbox"><span data-i18n="show_all">Show all discovered drillholes</span></label>
         <label><input id="cLabels" type="checkbox" checked><span data-i18n="labels">Drillhole labels</span></label>
       </div></div>
-    <div class="grp gm-grp" id="gmGrp"><label data-i18n="gm_grp">Map (Google Maps)</label>
+    <div class="grp gm-grp" id="gmGrp" hidden><label data-i18n="gm_grp">Map (Google Maps)</label>
       <div id="gmState" class="small" role="status"></div>
       <div class="seg" id="cMapType">
         <button type="button" data-mt="satellite" data-i18n="gm_satellite">Satellite</button>
@@ -147,7 +153,7 @@
 
   <section class="viewport-wrap" id="vpWrap">
     <div class="toolbar">
-      <div class="vmode" id="cViewMode" role="group">
+      <div class="vmode" id="cViewMode" role="group" hidden>
         <button type="button" data-vm="model" data-i18n="vm_model">3D model</button>
         <button type="button" data-vm="map" data-i18n="vm_map">Satellite map</button>
         <button type="button" data-vm="split" data-i18n="vm_split">Split view</button>

@@ -18,12 +18,14 @@ os.environ.setdefault("NGM_TERRAIN_MEMORY_LIMIT_MB", "0")  # same for the terrai
 # tested with a replaced probe and these variables removed (tests/test_memory_budget.py).
 for _k in ("TARGET", "SOFT", "HARD"):
     os.environ.setdefault(f"NGM_MEMORY_{_k}_MB", "100000")
-# v4.9: project rasters are not read by the default workflow (Google Maps in the browser). The legacy raster
-# terrain code is kept isolated and its existing tests keep running with it switched on here; the v4.9
-# default (switched off) is tested explicitly with this variable set to "0" (tests/test_raster_free.py).
-os.environ.setdefault("NGM_LEGACY_RASTER_TERRAIN", "1")
-# v4.9: no Google Maps browser key in tests unless a test sets one (never a real key)
-os.environ.pop("NGM_GOOGLE_MAPS_API_KEY", None)
+# v5.0: project rasters are read by default again (the v4.9 raster-free mode is tested explicitly with
+# NGM_RASTER_TERRAIN=0 in tests/test_raster_free.py). No inherited switch may change the default here.
+os.environ.pop("NGM_LEGACY_RASTER_TERRAIN", None)
+os.environ.pop("NGM_RASTER_TERRAIN", None)
+# no Google Maps browser key in tests unless a test sets one (never a real key); the map is optional and
+# off by default in v5.0 (tests/test_google_maps.py enables it explicitly)
+for _k in ("NGM_GOOGLE_MAPS_API_KEY", "NGM_GOOGLE_MAPS_ENABLED", "NGM_AUTO_CONTINUE"):
+    os.environ.pop(_k, None)
 
 from ngm3d.connectors import InMemoryConnector
 from ngm3d.engine import ModelResult, ProcessRequest, process

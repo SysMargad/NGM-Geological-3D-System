@@ -1,5 +1,131 @@
 # Implementation report
 
+## v5.0 — One click: the project's own DEM + orthophoto, automatic continuation, Google Maps optional (2026-12-09, engine 5.0.0)
+
+**Request.** Return to the project's DEM and orthophoto instead of Google Maps. One link and one *Generate*
+should produce the complete geological 3D model, shown progressively, with no Continue / EPSG / terrain
+clicks in a normal valid import. The v4.8/v4.9 protections stay: memory budget, compact tables, Drive
+stability, OAuth renewal, session recovery, early CRS, confirmed-CRS application, per-panel errors,
+completeness, QA/QC and diagnostics.
+
+**Defaults changed.**
+
+| Setting | v4.9 | v5.0 |
+|---|---|---|
+| Raster terrain (`config.raster_terrain()`, env `NGM_RASTER_TERRAIN`; old name `NGM_LEGACY_RASTER_TERRAIN` still read) | off | **on** |
+| Automatic continuation (config `auto`, env `NGM_AUTO_CONTINUE`) | — | **on** |
+| Google Maps (`NGM_GOOGLE_MAPS_ENABLED=1` + key) | on with a key | **off**, even with a key; never required |
+
+`/healthz` adds `raster_terrain`, `auto_continue` and `maps.enabled`. `render.yaml` declares
+`NGM_DEM_REPOSITORY_URLS` and `NGM_PROJECT_ALIASES` again (`sync: false`, values only in Render).
+
+**One coordinated job (`dashboard/server.Job`).**
+- After each engine step the job publishes the model (progress phase `partial`), frees memory and picks the
+  next step (`_next_step`):
+  - *continue* while table files are waiting. Only those files are read, never one twice (tested by
+    counting fetches per file).
+  - *terrain* (or *crs* when rasters are off) when a confirmed collar CRS differs from the model's. The same
+    run applies it.
+  - one *terrain* retry when terrain did not finish.
+- Each step gets memory admission, a renewed Google token and its own deadline within the overall run time.
+- Bounds:
+  - `max_batches` 12, `terrain_retries` 1, `run_minutes` 60;
+  - `NO_PROGRESS` when a batch reads no file;
+  - memory refusal, expired sign-in, cancel and session end each stop the run with a reason.
+- A failed follow-up never replaces the last good model.
+- `continue_update` / `terrain_update` take a `crs_provider`, so a CRS confirmed during a batch is applied
+  before that batch builds its model.
+- Manual *Continue* / *Retry terrain* moved to *Advanced options*. The page shows 7 progress steps (MN/EN)
+  and, when a run stops, the reason, the files still waiting and a Continue link.
+
+**Coordinates, early and with evidence.**
+- When the collar table states no CRS, the precheck runs after the collar tables are read and before pXRF.
+  It reads the header only (CRS + bounds, range requests, ≤ 16 MB / 20 s) of up to three candidate DEMs:
+  repository name matches first, then project DEM / DSM, then the orthophoto.
+- It counts the collars inside each footprint when read in that DEM's CRS. The page offers and pre-fills
+  that EPSG with the basis stated ("a numeric check, not evidence of the collar survey's CRS"). It is never
+  applied without the user, and never taken from a file name.
+- A stated or confirmed CRS skips the precheck. A raster-free deployment reads no header.
+
+**Terrain (`terrain/build.py`).**
+- *DEM choice.* When several projects match by name, the DEM with the most collars on valid cells in a known
+  collar CRS is chosen automatically (`NOT_SELECTED_AUTO` for the others). A true tie stays a user choice.
+- *Selection reasons.* The terrain report lists for each raster used: name / footprint / folder basis,
+  content role, CRS alignment, collars inside and valid, resolution, vertical check and layout (with
+  `cog_required`). The page shows them in *Selected rasters and why*.
+- *Optimised copy.* A tiled-with-overviews copy beside a striped original (same stem + `_COG` / `cog` /
+  `optimised`) is read instead (`SUPERSEDED_BY_OPTIMISED`). An approved COG prepared in the cloud is
+  therefore picked up with no setting.
+- *Collar elevations.* When the collar table has no measured elevation at all, the vertical status is
+  `NO_SURVEYED_COLLARS`: every collar takes the DEM's vertical reference (`DEM_DERIVED`, labelled an
+  estimate, not survey-grade), so no datum is mixed. With measured collars the v4.6 vertical check still
+  applies: an offset DEM fills nothing.
+- *Orthophoto.* It must be RGB/RGBA content. FeOx / index / thematic / geological rasters are derived
+  products. An ECW is `DRIVER_UNAVAILABLE` with the GeoTIFF/COG it needs; a GeoTIFF equivalent is used, and
+  otherwise the DEM is shown without an image. No image is invented and Google imagery is never used.
+- *Aliases.* Project aliases come only from env `NGM_PROJECT_ALIASES`: hints that still need verified
+  coverage, never written in the repository. Name matching handles Mongolian vowel variants (ө/ү → u) and
+  Cyrillic ↔ Latin.
+- *Area terrain.* Selecting an area in the filter loads its finer terrain when that area's collar group is
+  not loaded yet.
+
+**Tests (all synthetic).**
+- New `tests/test_one_click.py` (12):
+  - every batch read once, and the result equals the unbatched result;
+  - `NO_PROGRESS`, `MAX_BATCHES` (then manual Continue), `RUN_TIME_LIMIT`, and switched off;
+  - CRS confirmed between steps and during a batch; an equal CRS is not rebuilt;
+  - terrain retried once and bounded.
+- New `tests/test_v5_terrain.py` (16):
+  - automatic DEM choice, true tie, optimised copy;
+  - no surveyed collars, offset DEM;
+  - ECW + GeoTIFF, ECW only, FeOx;
+  - name variants, Mongolian vowels, env aliases;
+  - early footprint evidence: offered, not applied, skipped with a stated CRS, off without rasters.
+- Updated for the new defaults: `test_google_maps`, `test_raster_free`, `test_server`, `test_security`
+  (Blueprint keys).
+- Local regression, Windows, Python 3.12, two test files per run: **529 passed, 4 skipped** (533 collected) (real-Drive /
+  platform-only tests).
+- Real browser (Edge, local, synthetic workload: 75 holes, ~160 table files, 15,300 readings × 56 elements,
+  every 6th collar without RL, no stated CRS, in-memory DEM, RGB orthophoto GeoTIFF + ECW). Read budget
+  forced to 6 s so the import must continue in batches:
+  - **One Generate, no further click.**
+    - The early prompt appeared at 5.6 s, pre-filled with EPSG:32649 from the DEM footprint. Once
+      confirmed, the model carries `CONFIRMED_BY_USER`.
+    - The import continued by itself: 1–6 batches depending on read speed, 0 files waiting.
+    - 15,300 / 15,300 readings, 75 / 75 holes.
+    - Terrain `READY` and drawn, orthophoto applied as texture, ECW reported as needing a GeoTIFF/COG,
+      DEM-derived elevations for the collars without RL.
+  - **Area selection.** With the three areas as separate terrain groups (`--cluster-m 1000`), selecting
+    the two areas not loaded yet loaded their terrain automatically; the third was already loaded by the
+    Generate.
+  - **Optional map.** `tests/bench/maps_browser.py` passed 15 / 15. A new case checks that with a key but
+    without `NGM_GOOGLE_MAPS_ENABLED` the page has no map control and makes no Google request.
+- Timing (local laptop). Each batch costs its read budget plus 20–35 s to rebuild and publish the model:
+  6 batches took 218 s, 1 batch 43 s. The 6 s read budget exists only to force batching; production keeps
+  `read_tables.budget_s` 240 s, so a normal project needs one or two batches.
+- Memory is measured only in the container: the CI `memory` job runs the same one-click workflow under
+  `--memory=512m` with the 1.3 GB striped DEM.
+
+**Source requirements for the real project.**
+- **DEM repository link.** `/healthz` on Render showed `dem_repositories_configured: 0`. The repository
+  link must be entered again in Render → Environment → `NGM_DEM_REPOSITORY_URLS` (v4.9 removed it from the
+  Blueprint). The project folder's own DEM / orthophoto are found without it.
+- **Large striped DEM (e.g. 1.3 GB LiDAR export).** It is read row-sampled within memory. A Cloud-Optimised
+  GeoTIFF copy (`gdal_translate -of COG … <DEM>_COG.tif`, `docs/operations.md`) gives windowed,
+  overview-based reads. The conversion must run in an authorised cloud environment, and adding the file to
+  Drive needs the data owner's approval. The dashboard never writes to Drive.
+- **Orthophoto.** An RGB GeoTIFF/COG. ECW needs an ECW-enabled GDAL for the conversion, under the same
+  approval.
+
+**Not verified (real data).**
+- The signed-in production run on the real project: DEM metadata (layout, overviews, vertical datum), the
+  orthophoto format, the early CRS evidence and the one-click run. Production success is not claimed until
+  it is done.
+- The discrepancy between the 76 and 19 hole IDs. The completeness audit lists every discovered ID with its
+  category (verified / planned / historical / duplicate / unverified / no pXRF / no elevation). The
+  explanation needs that run, and no count is hardcoded.
+- The CI secret `NGM_CONFIDENTIAL_TERMS` is still missing.
+
 ## v4.9 — Google Maps in the browser, no Drive DEM / orthophoto, confirmed CRS fix (2026-12-09, engine 4.9.0)
 
 **Reported in production (v4.8).** The collar CRS EPSG:32649 was confirmed early and accepted, but the

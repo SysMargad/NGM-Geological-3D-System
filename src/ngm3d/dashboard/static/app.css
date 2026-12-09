@@ -99,7 +99,7 @@ details summary { cursor: pointer; color: var(--ink-2); }
 /* ---------- main layout (fixed for every dataset) ---------- */
 .layout {
   flex: 1; min-height: 0; display: grid;
-  grid-template-columns: 290px 1fr; grid-template-rows: 1fr 300px;
+  grid-template-columns: 290px 1fr; grid-template-rows: minmax(220px, 1fr) minmax(140px, 300px); /* the 3D view keeps its room */
 }
 .sidebar { grid-row: 1 / span 2; background: var(--navy-2); border-right: 1px solid var(--hair); overflow-y: auto; padding: 12px; }
 .sidebar .grp { margin-bottom: 12px; }
@@ -284,6 +284,27 @@ table.gm-elev td, table.gm-elev th { font-size: 11px; padding: 2px 6px; }
 .runsteps .rs.fail .rs-n { background: var(--critical); color: #fff; }
 .runsteps .rs.skip { color: var(--ink-2); border: 1px dashed var(--hair); }
 .runsteps .rs.skip .rs-n { background: transparent; border: 1px dashed var(--ink-2); }
+/* v5.2: eight stages from the backend's stage tracker, one compact row (full text in each stage's tooltip; the
+   reasons of stages that did not complete open below on request) */
+.runsteps { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 4px; padding: 4px 12px; align-items: stretch; }
+.runsteps .rs { display: grid; grid-template-columns: 18px minmax(0, 1fr); column-gap: 6px; align-items: center; border-radius: 8px;
+  padding: 3px 6px 3px 4px; }
+.runsteps .rs-n { grid-row: span 2; }
+.runsteps .rs-l, .runsteps .rs-m { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.runsteps .rs-l { font-weight: 600; font-size: 11.5px; }
+.runsteps .rs-m { font-size: 10.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.runsteps .rs-s { text-transform: uppercase; letter-spacing: .03em; }
+.runsteps .rs-r { display: none; grid-column: 2; font-size: 11px; color: var(--ink); overflow-wrap: anywhere; }
+.runsteps.open .rs-r { display: block; }
+.runsteps .rs.fail .rs-r { color: var(--critical); }
+.runsteps .rs.active .rs-n { animation: rsPulse 1.2s ease-in-out infinite; }
+.runsteps .rs.conc { border-style: dashed; }
+.runsteps .rs-foot { grid-column: 1 / -1; font-size: 11px; color: var(--ink-2); padding: 0 2px; font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.runsteps .rs-more { font-size: 11px; padding: 0 4px; }
+@media (max-width: 1100px) { .runsteps { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@keyframes rsPulse { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .runsteps .rs.active .rs-n { animation: none; } }
 .pdem { margin: 6px 0; padding: 6px 8px; border-left: 3px solid var(--hair); background: var(--navy-2); }
 .pdem.ok { border-left-color: var(--good); }
 .pdem.bad { border-left-color: var(--critical); }
@@ -296,3 +317,15 @@ table.gm-elev td, table.gm-elev th { font-size: 11px; padding: 2px 6px; }
 /* v5.0 early DEM footprint evidence for the one CRS question */
 .early-cands { margin: 6px 0; padding: 6px 8px; border-left: 3px solid var(--line, #ccd); }
 .early-cands .early-use { margin-left: 6px; }
+
+/* v5.2 downhole assay bar graph: bar settings (sidebar), numeric bar legend, 2D section tab */
+.bar-legend { margin-top: 6px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.bar-legend b { color: var(--ink); }
+.assay-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 4px; }
+.assay-bar input { width: 80px; }
+.assay-bar select { width: auto; max-width: 280px; }
+.assay-note { margin-bottom: 4px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.assay-note b { color: var(--ink); }
+#p-assay.active { display: flex; flex-direction: column; }
+#chAssay { flex: 1; min-height: 320px; }
+.layout.assay-open { grid-template-rows: minmax(200px, 1fr) minmax(140px, 58vh); }

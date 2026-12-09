@@ -111,6 +111,7 @@
       </div></div>
     <div class="grp"><label data-i18n="display">Display mode</label>
       <div class="modes" id="cModes">
+        <button type="button" data-mode="bars" data-i18n="m_bars">Assay bars</button>
         <button type="button" data-mode="points" data-i18n="m_points">Points</button>
         <button type="button" data-mode="traces" data-i18n="m_traces">Traces</button>
         <button type="button" data-mode="spheres" data-i18n="m_spheres">Spheres</button>
@@ -121,6 +122,25 @@
     <div class="grp" id="secCtl"><div class="pair">
       <div><label for="cSecAz" data-i18n="sec_az">Section azimuth</label><input id="cSecAz" type="number" min="0" max="360" value="0"></div>
       <div><label for="cSecHalf" data-i18n="sec_half">Half-width</label><input id="cSecHalf" type="number" min="1" value="50"></div></div></div>
+    <div class="grp" id="barCtl"><label data-i18n="bar_title">Assay bar graph</label>
+      <div class="pair">
+        <div><label for="bSide" data-i18n="bar_side">Side</label><select id="bSide"><option value="1" data-i18n="bar_right">Right</option><option value="-1" data-i18n="bar_left">Left</option></select></div>
+        <div><label for="bAz" data-i18n="bar_az">3D direction (azimuth °)</label><input id="bAz" type="number" min="0" max="360" value="90"></div></div>
+      <div class="pair">
+        <div><label for="bAxis" data-i18n="bar_axis">Bar scale</label><select id="bAxis"><option value="linear" data-i18n="linear">Linear</option><option value="log" data-i18n="log">Logarithmic</option></select></div>
+        <div><label for="bColour" data-i18n="bar_colour">Bar colour</label><select id="bColour"><option value="conc" data-i18n="bar_conc">By concentration</option><option value="fixed" data-i18n="bar_fixed">Fixed</option></select></div></div>
+      <div class="pair">
+        <div><label for="bVmax" data-i18n="bar_vmax">Full length = ppm</label><input id="bVmax" type="number" min="0" data-i18n-ph="bar_auto" placeholder="auto"></div>
+        <div><label for="bLen" data-i18n="bar_len">Full length (m)</label><input id="bLen" type="number" min="0" data-i18n-ph="bar_auto" placeholder="auto"></div></div>
+      <label for="bThick"><span data-i18n="bar_thick">Bar thickness</span> <span id="vThick" class="num"></span></label>
+      <input id="bThick" type="range" min="1" max="10" step="1" value="4">
+      <div class="checks">
+        <label><input id="bShared" type="checkbox" checked><span data-i18n="bar_shared">One scale for all drillholes</span></label>
+        <label><input id="bAnom" type="checkbox" checked><span data-i18n="bar_anom">Highlight anomalies (at or above the threshold)</span></label>
+        <label><input id="bBase" type="checkbox" checked><span data-i18n="bar_base">Baseline (zero line)</span></label>
+      </div>
+      <div id="barLegend" class="small bar-legend" aria-live="polite"></div>
+    </div>
     <div class="grp"><label for="cSize"><span data-i18n="point_size">Point size</span> <span id="vSize" class="num"></span></label><input id="cSize" type="range" min="2" max="14" step="1"></div>
     <div class="grp"><label for="cVe"><span data-i18n="vexag">Vertical exaggeration</span> <span id="vVe" class="num"></span></label>
       <select id="cVe"><option value="1">1×</option><option value="2">2×</option><option value="3">3×</option><option value="5">5×</option></select></div>
@@ -165,6 +185,7 @@
       <button type="button" data-cam="north" data-i18n="side_n">Side (N)</button>
       <button type="button" data-cam="east" data-i18n="side_e">Side (E)</button>
       <button type="button" data-cam="iso" data-i18n="iso">Iso</button>
+      <button type="button" data-cam="extent" data-i18n="cam_extent">Whole terrain</button>
       <button type="button" id="btnFull" data-i18n="fullscreen">Fullscreen</button>
     </div>
     <div class="vp-title" id="vpTitle"></div>
@@ -198,6 +219,7 @@
     <div class="btabs" id="btabs" role="tablist">
       <button type="button" data-tab="stats" data-i18n="t_stats">Statistics</button>
       <button type="button" data-tab="profile" data-i18n="t_profile">Depth Profile</button>
+      <button type="button" data-tab="assay" data-i18n="t_assay">Assay bar graph</button>
       <button type="button" data-tab="qaqc" data-i18n="t_qaqc">QA/QC Report</button>
       <button type="button" data-tab="source" data-i18n="t_source">Source Data Summary</button>
       <button type="button" data-tab="corr" data-i18n="t_corr">Correlation</button>
@@ -207,6 +229,11 @@
     </div>
     <div class="bpanel" id="p-stats"><div class="split"><div id="statTable"></div><div class="split"><div id="chHist" class="chart"></div><div id="chBox" class="chart"></div></div></div></div>
     <div class="bpanel" id="p-profile"><div id="chProfile" class="chart"></div></div>
+    <div class="bpanel" id="p-assay"><div class="assay-bar small">
+        <label><span data-i18n="bar_holes">Drillholes</span> <select id="aMode"><option value="single" data-i18n="bar_single">One drillhole</option><option value="multi" data-i18n="bar_multi">Selected (or all shown) drillholes</option></select></label>
+        <select id="aHole" aria-label="drillhole"></select>
+        <label id="aAzWrap"><span data-i18n="bar_plane_az">Section azimuth (°)</span> <input id="aAz" type="number" min="0" max="360" data-i18n-ph="bar_auto" placeholder="auto"></label>
+      </div><div id="assayNote" class="small assay-note"></div><div id="chAssay" class="chart"></div></div>
     <div class="bpanel" id="p-qaqc"><div id="qaqcBody"></div></div>
     <div class="bpanel" id="p-source"><div id="sourceBody"></div></div>
     <div class="bpanel" id="p-corr"><div id="chCorr" class="chart"></div></div>
@@ -224,6 +251,7 @@
 
 <script src="vendor/plotly.min.js"></script>
 <script src="static/i18n.js"></script>
+<script src="static/assay_bars.js"></script>
 <script src="static/app.js"></script>
 </body>
 </html>

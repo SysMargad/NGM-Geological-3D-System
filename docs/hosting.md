@@ -91,9 +91,11 @@ example a missing allowlist).
 ### Terrain (DEM / orthophoto) on Render
 - GDAL comes with the `rasterio` wheel in the image (no system packages). That GDAL build reads
   GeoTIFF/COG, IMG (HFA), ASCII grids and most open formats; it does **not** include the
-  proprietary ECW and MrSID decoders. ECW files are listed as `DRIVER_UNAVAILABLE` with a request
-  for a GeoTIFF/COG export, e.g. `gdal_translate -of COG -co COMPRESS=DEFLATE -co OVERVIEWS=AUTO
-  in.ecw out.tif` (run by the data owner with a licensed/ECW-enabled GDAL, result put in Drive).
+  proprietary ECW and MrSID decoders. v5.2: an ECW is listed as `ECW_DECODER_UNAVAILABLE` (or
+  `ECW_LICENCE_REQUIRED`) and never opened; `/healthz` → `terrain.ecw` shows the decoder state. The fix is a
+  one-time COG copy made in an authorised cloud environment and placed next to the ECW with the folder
+  owner's approval - it is then used automatically (`SUPERSEDED_BY_COG`). Native decoding needs the
+  licensed Hexagon SDK in a private image. Both paths: `docs/ecw_conversion.md`. Do not convert on Render.
 - Rasters are read with ranged Drive requests, only the window around the drillholes and at the
   overview level matching the grid cell. v5.1: the reads are charged to separate pools (`terrain.budgets`:
   DEM inspection 48 MB, collar sampling 40 MB, DEM terrain 160 MB, orthophoto inspection 24 MB, orthophoto

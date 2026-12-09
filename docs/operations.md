@@ -29,9 +29,13 @@
 3. **3D загвар үүсгэх** товчийг **нэг удаа** дарна (v5.0). Систем фолдерыг шууд уншиж, санах ойд
    боловсруулж, хүснэгт → загвар → газрын гадарга → ортофото гэсэн бүх шатыг өөрөө үргэлжлүүлнэ:
    шатны хугацаа дуусвал уншсан өгөгдлөө хадгалж, санах ойг чөлөөлөөд, үлдсэн файлуудаас л
-   үргэлжилнэ (нэг файлыг хоёр удаа уншихгүй). Явц 7 алхмаар харагдана: 1 Төслийн өгөгдөл хайх,
-   2 Координат шалгах, 3 Газрын гадарга ачаалах, 4 Цооног боловсруулах, 5 pXRF боловсруулах,
-   6 3D загвар бүрдүүлэх, 7 Дууссан / хэсэгчлэн амжилттай. Амсрын EPSG код эх файлд заагаагүй бол
+   үргэлжилнэ (нэг файлыг хоёр удаа уншихгүй). v5.2: явц серверийн бодит гүйцэтгэлээр 8 шатаар
+   харагдана: 1 Төслийн өгөгдөл илрүүлэх, 2 Координат ба амсар шалгах, 3 Газрын гадарга боловсруулах,
+   4 Ортофото боловсруулах, 5 Цооногийн 3D загвар үүсгэх, 6 pXRF өгөгдөл боловсруулах, 7 Нэгдсэн 3D
+   загвар үүсгэх, 8 Эцсийн баталгаажуулалт. Шат бүр Хүлээгдэж буй / Явагдаж байна / Дууссан /
+   Хэсэгчилсэн / Хаагдсан / Амжилтгүй / Алгассан төлөвтэй, хугацаа, файл, багцын хамт; DEM ба ортофото
+   зэрэг явагдана. «Шалтгаан» товч дуусаагүй шатны шалтгааныг дэлгэнэ. Эцсийн төлөв бүх алхам
+   дууссаны дараа л гарна. Амсрын EPSG код эх файлд заагаагүй бол
    эхэнд **нэг удаа** асууна: DEM-ийн хүрээнд амсар орж буй кодыг санал болгоно — энэ нь тоон
    шалгалт, нотолгоо биш тул судалгааны баримттай тулгаад батална; ажил өөрөө үргэлжилнэ.
    Үргэлжлүүлэлт хязгаартай (багцын тоо, нийт хугацаа, ахиц гараагүй бол зогсоно); зогсвол шалтгаан
@@ -41,8 +45,18 @@
    баталгаажуулах** цонх гарна. Таамаглахгүй — та баталгаажуулна. Баталгаажуулалт зөвхөн энэ
    сессэд хүчинтэй.
 5. Шүүлтүүр: талбай, цооног, элемент, багаж, аргачлал, гүн, агуулга, шугаман/лог шкал,
-   аномалийн босго, QA/QC төлөв. Доод табууд: Статистик, Гүний профиль, QA/QC тайлан,
-   Эх өгөгдлийн хураангуй, Илрүүлэлт ба боловсруулалт, **Өгөгдлийн бүрдэл**.
+   аномалийн босго, QA/QC төлөв. Доод табууд: Статистик, Гүний профиль, **Агуулгын баганан
+   график**, QA/QC тайлан, Эх өгөгдлийн хураангуй, Илрүүлэлт ба боловсруулалт, **Өгөгдлийн бүрдэл**.
+   - v5.2 **Агуулгын багана** (3D-ийн анхдагч горим): хэмжилт бүрийн байрлалаас хэвтээ багана,
+     урт нь агуулга. Хажуулын самбарт: тал (баруун/зүүн), 3D чиглэл (азимут), шугаман/лог шкал,
+     бүтэн урт = ppm (хоосон бол автомат), бүтэн урт (м), зузаан, өнгө (агуулгаар/тогтмол), бүх
+     цооногт нэг шкал, аномалийг тодруулах, суурь шугам; тоон шкал ба тоо (багана, LOD-оос доош,
+     утгагүй) доор нь. LOD-оос доош болон утгагүй хэмжилт хэзээ ч тэг багана болохгүй, интерполяц
+     хийхгүй.
+   - **Агуулгын баганан график** таб: нэг цооног (амсрын азимутын дагуух хавтгай) эсвэл сонгосон
+     цооногууд (азимут оруулаагүй бол сонгосон амсруудыг дайрсан шугам; хавтгайд төсөөлсөн, хамгийн их зайг бичнэ) — бодит DEM-ийн профиль, амсар, замнал, гүний
+     тэмдэг, баганууд. Баганыг дарахад 3D дээр мөн сонгогдоно. Элемент, тохиргоо солиход Drive-аас
+     дахин уншихгүй.
 6. **Өгөгдлийн бүрдэл** таб: илэрсэн цооног бүр, юу олдсон (координат, өндөр, азимут, налуу, EOH,
    survey, pXRF), 3D-д орсон эсэх, ороогүй бол шалтгаан. «Илэрсэн бүх цооногийг харуулах» нь
    шүүлтүүрийг үл харгалзан бүгдийг харуулна. Амсрын өндөргүй цооног үнэмлэхүй 3D-д тасархай
@@ -69,7 +83,9 @@ pXRF нь хээрийн скрининг хэмжилт — лаборатор�
 
 | Control | Effect |
 |---|---|
-| Master Project Google Drive URL + **Generate 3D Model** (click once) | Lists the project tree live, discovers collar / pXRF / survey files and the project's DEM / orthophoto (project folder + central DEM repository), and continues by itself — tables, model, terrain, orthophoto — in bounded batches until the model is complete (v5.0). Progress: 7 steps (finding project data · checking coordinates · loading terrain · drillholes · pXRF · completing the 3D model · complete / partial success) |
+| Master Project Google Drive URL + **Generate 3D Model** (click once) | Lists the project tree live, discovers collar / pXRF / survey files and the project's DEM / orthophoto (project folder + central DEM repository), and continues by itself — tables, model, terrain, orthophoto — in bounded batches until the model is complete (v5.0). v5.2 progress: the eight stages as the server runs them (project discovery · coordinate and collar validation · DEM · orthophoto · drillhole geometry · pXRF · unified 3D model · final validation), each with its state (pending / running / completed / partial / blocked / failed / skipped), current operation, files, batch and duration; DEM and orthophoto run together; the final state appears only when every scheduled step has ended |
+| **Assay bars** (v5.2, default display mode) | One horizontal bar per reading, starting at its measured position, length = concentration. Side, 3D direction (azimuth), linear / log, full length in ppm and metres (auto or manual), thickness, colour by concentration or fixed, one scale for all holes or per hole, anomaly markers, baseline; numeric scale and counts (bars, below LOD, no value). Below-LOD and missing values are never zero-length bars and nothing is interpolated |
+| **Assay bar graph** tab (v5.2) | 2D section: one hole along its collar azimuth, or the selected holes on a chosen azimuth - by default the line through their collars (projected; the largest distance from the plane is stated); actual DEM profile (cell size shown; none when no DEM covers the line), collar, projected trajectory, depth ticks and bars. A bar picked here is selected in 3D and back. Element or setting changes never re-read Google Drive |
 | Early collar CRS question (only when the source does not state it) | Asked once at the start. The DEM headers say inside which DEM the collars fall in its CRS: that EPSG is offered and pre-filled as evidence (a numeric check, not proof - confirm it against the survey documentation). The confirmed code is applied by the same run |
 | Area filter | Selecting an area loads its finer terrain automatically when it is not loaded yet |
 | View: **Geological 3D · Satellite · Split · Google 3D** (v4.9, optional) | Shown only when the deployment enables the map (`NGM_GOOGLE_MAPS_ENABLED=1` + key); off by default since v5.0. Google Maps imagery in the browser after the user confirms the project location may be shown; Google 3D = surface overlays only |
@@ -82,7 +98,7 @@ pXRF нь хээрийн скрининг хэмжилт — лаборатор�
 | **Clear Session** | Drops the model and confirmations from the server and the page |
 | Confirmation needed (n) | Opens the schema mapping for blocking items |
 | Viewport | Drag rotate · right-drag pan · scroll zoom · Reset / Top / Side N / Side E / Iso / Fullscreen |
-| Display modes | Points, coloured traces, scaled spheres, anomaly points, cross-section, collars |
+| Display modes | Assay bars, points, coloured traces, scaled spheres, anomaly points, cross-section, collars. The camera fits the drawn drillholes; **Whole terrain** shows the full loaded DEM extent |
 | Coordinate mode | **Absolute 3D** (E, N, elevation) or **Relative preview** (depth below collar) — never mixed |
 | Show all discovered drillholes | Ignores the filters and shows every hole that can be placed; holes without elevation appear as dashed "Z?" lines in absolute mode |
 | Terrain views | Realistic · Transparent · Drillholes only · Cutaway (N–S or E–W plane) · Top view (orthographic); terrain / orthophoto / hillshade on-off, opacity 0–100 %, resolution, vertical exaggeration 1/2/3/5×, labels, reset camera |
@@ -471,6 +487,23 @@ Each DEM / orthophoto step in *Discovery & Processing* also shows one outcome: `
   `kind=google_maps` and a code (e.g. `AUTH_FAILURE`, `IMPORT_FAILED`, `OVER_QUERY_LIMIT`).
 - **Browser checks**: `python -m tests.bench.maps_browser --channel msedge` (local, synthetic, Google Maps
   replaced by a stub — no key, nothing sent to Google).
+
+## Eight stages, ECW and assay bars (v5.2)
+
+- **Stages** come from `ngm3d.coordinator.RunStages` (`/api/progress` → `run_stages`; the job result and the
+  model summary carry the final snapshot). With a collar CRS stated in the source, the DEM and orthophoto are
+  read right after the collars and before pXRF, and the model is built once. When the CRS must be confirmed,
+  the drillhole model is shown first and the DEM follows; the stage list shows the real order (`order`).
+- **Run status:** `COMPLETE_SUCCESS` only with drillholes, pXRF, DEM terrain and the orthophoto texture;
+  otherwise `PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_UNAVAILABLE`, `PARTIAL_SUCCESS — TERRAIN_READY,
+  ORTHOPHOTO_UNAVAILABLE` (with the reason) or `FAILED`. A stage stopped by an earlier one is `BLOCKED`, never
+  `NOT_NEEDED`.
+- **ECW:** never opened without a verified decoder and a declared server licence (`/healthz` → `terrain.ecw`).
+  The orthophoto stage then says `ECW_DECODER_UNAVAILABLE` or `ECW_LICENCE_REQUIRED` with the COG command; a
+  COG copy with the same name stem is used automatically (`SUPERSEDED_BY_COG`). See `docs/ecw_conversion.md`.
+- **Orthophoto at Generate:** the overview terrain is draped with the RGB orthophoto when one is readable
+  (`ortho_texture` budget); `terrain_report.alignment` lists the CRS / extent / pixel size / bands / NoData /
+  overlap / orientation checks.
 
 ## Targeted DEM discovery (v5.1)
 

@@ -66,6 +66,8 @@ class Session:
     resume: dict[str, Any] | None = field(default=None, repr=False)
     # v4.7: what the DEM-first precheck of the last import found (collar CRS evidence, repository DEMs)
     early: dict[str, Any] | None = field(default=None, repr=False)
+    # v5.2: the eight stages of the current / last Generate (coordinator.RunStages; counts and codes only)
+    run_stages: Any = field(default=None, repr=False)
     # v4.9: the signed-in user confirmed that this project's location may be shown on Google Maps (a hash of
     # the model's source; a new project asks again) - memory only
     map_consent: str | None = field(default=None, repr=False)
@@ -85,6 +87,7 @@ class Session:
         self.pending_crs = None
         self.resume = None
         self.early = None
+        self.run_stages = None
         self.map_consent = None
         self.request = None
         self.progress = {}

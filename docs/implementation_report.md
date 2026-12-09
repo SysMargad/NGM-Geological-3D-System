@@ -1,5 +1,95 @@
 # Implementation report
 
+## v5.2 — Eight processing stages, ECW status, orthophoto at Generate, downhole assay bars (2026-12-09, engine 5.2.0)
+
+**Request.** One Drive URL and one *Generate* should give the complete model: DEM terrain with the RGB
+orthophoto, collars and trajectories, pXRF readings drawn as downhole bars, sections and statistics. The
+progress must follow what the server actually does. The ECW orthophoto must be reported for what it is (no
+decoder on the server), and a usable copy must be taken automatically. v5.1 behaviour is kept.
+
+**Root cause of the "Step 2 → Step 5" jump.** The page *guessed* its seven steps from the engine's internal
+step name (`STAGE_STEP` in `static/app.js`): `read_tables` meant "pXRF" as soon as the early collar
+information had arrived, and the terrain ran only after the drillhole model. So the list went from
+"coordinates" straight to "pXRF" while "terrain" and "drillholes" still showed pending. Nothing on the server
+reported stages, so the page could not do better.
+
+**Changes.**
+- *Coordinator (§4–§6).* `ngm3d/coordinator.py`: the eight stages (discovery, collars, DEM, orthophoto,
+  geometry, pXRF, unified, validation), each `PENDING` / `RUNNING` / `COMPLETED` / `PARTIAL` / `BLOCKED` /
+  `FAILED` / `SKIPPED` with:
+  - reason, current operation and durations;
+  - files processed / remaining, batch number and the order the stages started in;
+  - concurrent stages and memory.
+
+  The engine marks every outcome. The server's `Job` owns one tracker per Generate and closes stage 8
+  (`_validate`) only after the last scheduled step, so a final state never appears early. A stage that was
+  still waiting at the end becomes `BLOCKED`, with what it waited for. The tracker is served in
+  `/api/progress` → `run_stages`; the job result and the model summary carry the final snapshot.
+- *Engine order.* With the collar CRS stated in the source, the DEM and orthophoto are read right after the
+  collar tables (`_collar_tables`, `_early_terrain`), the trajectories follow and the model is built once.
+  When the CRS must be confirmed, or new collars from pXRF workbooks need a DEM elevation, the drillhole
+  model is published first and terrain follows (`_terrain_stages`), as before. `_refresh_collars_geometry`
+  brings the collar and geometry stages up to date from the final model.
+- *Run status (§18).* `COMPLETE_SUCCESS` only with drillholes, pXRF, DEM terrain and the orthophoto texture.
+  Otherwise the run is `PARTIAL_SUCCESS`, with `run_label` naming what is missing, or `FAILED`.
+- *ECW (§7–§8).* `terrain/capability.py` `ecw_capability()` (`/healthz` → `terrain.ecw`):
+  - A registered driver name is not enough. Decoding is verified by reading a small non-project sample
+    (`NGM_ECW_VERIFY_SAMPLE`).
+  - Server use also needs the operator's licence declaration (`NGM_ECW_SERVER_LICENCE=declared`).
+  - Statuses: `ECW_DECODER_UNAVAILABLE` / `ECW_LICENCE_REQUIRED` / `ECW_NATIVE_AVAILABLE`.
+
+  An ECW is never opened without the last of these. The orthophoto stage then reports the status, the reason
+  and the one-time COG command, and the other stages continue. A Cloud Optimized GeoTIFF with the same name
+  stem (`_prefer_cog_equivalent`, RGB content and layout checked) is used automatically
+  (`SUPERSEDED_BY_COG`), so the same ECW is never converted again. Conversion paths and approvals:
+  `docs/ecw_conversion.md`. No other imagery is substituted.
+- *Orthophoto at Generate (§11).* The overview terrain is draped with a readable RGB orthophoto under its
+  own budget (`ortho_texture`). `terrain_report.alignment` lists the CRS, extent, pixel size, dimensions,
+  bands, NoData, overlap and orientation checks. RGB is never read as elevation.
+- *Downhole assay bars (§12–§15).*
+  - `static/assay_bars.js` (bar scale and counts, tested with Node). Below-LOD and missing values are never
+    drawn as zero-length bars and nothing is interpolated.
+  - 3D: one batched trace, bars in a horizontal direction set by the user, anomaly tip markers, a numeric
+    scale and counts. This is the default display mode.
+  - The *Assay bar graph* tab draws a 2D section: one hole along its collar azimuth, or selected holes
+    projected onto a chosen azimuth (by default the line through their collars, `sectionAzimuth`; the
+    largest projection distance is stated). It shows the actual DEM profile, the collar, the projected trajectory,
+    depth ticks and bars; linked selection works in both directions.
+  - The payload carries every element and its units, so element and setting changes make no request.
+- *Camera (§16).* The 3D view fits the drawn drillholes (axis ranges, which also clip the terrain).
+  *Whole terrain* shows the full loaded DEM.
+- *Audit (§17).* The hole table adds first / last depth, candidate missing depths, invalid readings and the
+  render state.
+
+**Tests.**
+- `tests/test_v52.py` (33): coordinator, late-CRS refresh, the ECW capability and `/healthz` block,
+  COG-equivalent matching, payload units / LOD, no requests on element change, batched traces, bar scale
+  (Node).
+- The existing suites were updated to the new stage and status names.
+- The ECW "verified" and "licence" cases use a test double for the decoder. **Native ECW decoding has not
+  been verified anywhere**: Render's GDAL has no ECW driver.
+- Browser (`tests/bench/browser_workflow.py`, synthetic workload, Edge). It records the stages seen and
+  checks:
+  - the 3D bars (trace count) and that an element switch makes no data request;
+  - the assay tab in single and multi mode, and linked selection;
+  - the ECW / COG statuses and `COMPLETE_SUCCESS`.
+- Local results (2026-12-09):
+  - Suite: 595 passed, 4 skipped (v5.1: 557), run in small groups.
+  - Browser bench (Edge, synthetic workload; memory is not measurable on Windows):
+    - all eight stages `COMPLETED`, `COMPLETE_SUCCESS`, 75/75 holes in absolute 3D, 15,300 readings, 12
+      collar elevations `DEM_DERIVED`;
+    - the orthophoto was draped at Generate; the fixture ECW was `SUPERSEDED_BY_COG` with 0 bytes read;
+    - 13,581 3D bars in one trace and no data request while switching elements;
+    - the 2D section: one hole 186 bars, three neighbouring holes 550 bars on the fitted plane, DEM profile
+      present, 2D → 3D selection linked.
+  - The CI job `memory` repeats the bench in the deployment image under 512 MB.
+
+**Limitations.**
+- A server restart still loses every session (RAM only).
+- Native ECW needs the licensed SDK in a private image. A COG copy needs a conversion in an authorised cloud
+  environment and an upload approved by the folder owner. Neither is done.
+- No real-data success is claimed until a signed-in production run is checked.
+
 ## v5.1 — Targeted DEM discovery and terrain loading fix (2026-12-09, engine 5.1.0)
 
 **Request.** A signed-in production run on v5.0 (commit 5e0ae69) found no DEM. The terrain message was "No
@@ -184,6 +274,9 @@ Existing tests were adapted to the overview-first Generate (detail with `area_ho
     - explicit terrain stage statuses (`RESOURCE_LIMIT`, `UNSUPPORTED_RUNTIME`, `FAILED`) carry the terrain
       message as their reason;
     - a valid DEM whose terrain was not read names that reason.
+
+- CI run 48272895809 (commit 17206ab, the fix): `test`, `docker` and `memory` green; Render serves 17206ab
+  (engine 5.1.0).
 
 **Not verified.** The fix has not been checked against the real project: that needs a signed-in production
 run. Production terrain success is **not** claimed. On that run, check the *Primary DEM* panel (decision and

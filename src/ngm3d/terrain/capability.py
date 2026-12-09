@@ -13,6 +13,7 @@ overviews and elevation sampling at collars."""
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -58,11 +59,73 @@ def probe(refresh: bool = False) -> dict[str, Any]:
             st["ECW_read_support"] = "ECW" in drivers
             st["JP2_read_support"] = any(d in drivers for d in ("JP2OpenJPEG", "JP2ECW", "JP2KAK", "JPEG2000"))
             st["rasterio_available"] = True
+            st["ecw"] = _ecw(st["ECW_read_support"])
         except Exception as exc:  # ImportError, OSError from a shared library, numpy ABI errors...
             st["import_error"] = f"{type(exc).__name__}: {_clean(exc)}"
         st["terrain_enabled"] = bool(enabled and st["rasterio_available"] and st["GTiff_driver"])
+        st.setdefault("ecw", _ecw(False))
         _STATE = st
         return dict(st)
+
+
+# ---------------------------------------------------------------------------------- ECW (v5.2)
+ECW_STATUSES = ("ECW_NATIVE_AVAILABLE", "ECW_DECODER_UNAVAILABLE", "ECW_LICENCE_REQUIRED")
+
+
+def _licence_declared() -> bool:
+    """The operator states that this deployment holds the Hexagon ECW/JP2 SDK licence needed to decode ECW on a
+    server (env NGM_ECW_SERVER_LICENCE=declared). A statement, not a check: it is reported as such."""
+    return os.environ.get("NGM_ECW_SERVER_LICENCE", "").strip().lower() in ("declared", "1", "yes", "true")
+
+
+def _ecw(registered: bool) -> dict[str, Any]:
+    """Native ECW decoding in this process. Support is never claimed because a driver NAME is registered:
+    decoding is verified by reading a small NON-PROJECT ECW that the authorised SDK deployment provides
+    (env NGM_ECW_VERIFY_SAMPLE, a local path inside the image), and server use also needs the declared licence.
+    Without all three the status is ECW_DECODER_UNAVAILABLE or ECW_LICENCE_REQUIRED and no ECW is opened."""
+    out: dict[str, Any] = {"driver_registered": bool(registered), "decode_verified": False, "verify_detail": "",
+                           "licence": "DECLARED_BY_OPERATOR" if _licence_declared() else "NOT_DECLARED",
+                           "access_modes": [], "cache_max_mb": _ecw_cache_mb(), "status": "ECW_DECODER_UNAVAILABLE"}
+    if not registered:
+        out["verify_detail"] = "the ECW driver (ERDAS ECW/JP2 SDK) is not part of this GDAL build"
+        return out
+    sample = os.environ.get("NGM_ECW_VERIFY_SAMPLE", "").strip()
+    if not sample:
+        out["verify_detail"] = "driver registered, decoding not verified (no NGM_ECW_VERIFY_SAMPLE configured)"
+    else:
+        try:
+            import rasterio
+            from rasterio.windows import Window
+
+            with rasterio.Env(ECW_CACHE_MAXMEM=str(out["cache_max_mb"] * 1048576)), rasterio.open(sample) as ds:
+                a = ds.read(window=Window(0, 0, min(16, ds.width), min(16, ds.height)))
+                ok = ds.driver == "ECW" and ds.count >= 3 and a.size > 0 and bool(a.any())
+            out["decode_verified"] = bool(ok)
+            out["verify_detail"] = "sample decoded" if ok else "the sample did not decode to RGB values"
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            out["verify_detail"] = f"sample decoding failed: {type(exc).__name__}: {_clean(exc)}"
+    if not out["decode_verified"]:
+        return out
+    if out["licence"] != "DECLARED_BY_OPERATOR":
+        out["status"] = "ECW_LICENCE_REQUIRED"
+        return out
+    out["status"] = "ECW_NATIVE_AVAILABLE"
+    out["access_modes"] = ["drive_range_read", "windowed_decode", "overview_decode"]
+    return out
+
+
+def _ecw_cache_mb() -> int:
+    try:
+        from .. import config
+
+        return int(config.system().get("terrain", {}).get("ecw_cache_mb", 32))
+    except Exception:  # noqa: BLE001
+        return 32
+
+
+def ecw_capability() -> dict[str, Any]:
+    """The ECW decoding state of this process (cached with the raster probe)."""
+    return dict(probe().get("ecw") or _ecw(False))
 
 
 _STARTUP: dict[str, Any] | None = None
@@ -128,6 +191,7 @@ def log_line(st: dict[str, Any] | None = None) -> str:
     keys = ("rasterio_available", "rasterio_version", "gdal_version", "GTiff_driver", "COG_driver",
             "COG_read_support", "ECW_read_support", "terrain_enabled")
     s = " ".join(f"{k}={st.get(k)}" for k in keys)
+    s += f" ecw_status={(st.get('ecw') or {}).get('status')}"
     if st.get("import_error"):
         s += f" import_error={st['import_error']!r}"
     return s

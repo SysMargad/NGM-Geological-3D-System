@@ -305,8 +305,9 @@ def test_continue_with_nothing_waiting_is_refused():
     assert not res.ok and res.error_code == "NOTHING_TO_CONTINUE"
 
 
-def test_parser_objects_released_before_terrain(monkeypatch):
-    # raw table grids are dropped and memory released after normalisation - before any raster read
+def test_parser_objects_released_after_normalisation_and_terrain_read_before_pxrf(monkeypatch):
+    # v5.2: the terrain is read right after the collars - before any pXRF table is in memory; the raw table grids
+    # are dropped and memory released right after normalisation
     order: list[str] = []
     real_light, real_release = engine._light_disc, engine.release_memory
 
@@ -319,9 +320,11 @@ def test_parser_objects_released_before_terrain(monkeypatch):
     monkeypatch.setattr(engine, "build_terrain", lambda *a, **k: (order.append("terrain"),
                                                                  engine.TerrainResult(status="NOT_FOUND"))[1])
     run()
-    assert order[:2] == ["light", "release"] and "not-light" not in order
+    assert "not-light" not in order and "light" in order
+    i = order.index("light")
+    assert order[i + 1] == "release"
     if "terrain" in order:
-        assert order.index("terrain") > order.index("release")
+        assert order.index("terrain") < i  # before the pXRF tables were read and normalised
 
 
 # ----------------------------------------------------------------------------- server flow

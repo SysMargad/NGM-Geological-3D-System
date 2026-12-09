@@ -15,8 +15,8 @@
   const C = { navy: "#0B1A2E", panel: "#12263F", ink: "#F4F6F8", ink2: "#9AA6B2", grid: "#2B3B52",
     trace: "#5b6675", lod: "#7d8794", accent: "#F2B705", good: "#0aac23", warning: "#fbb315",
     serious: "#f18a59", critical: "#dc3c3d" };
-  const CHARTS = ["viewport", "chHist", "chBox", "chProfile", "chCorr", "chPlan"];
-  const TABS = ["stats", "profile", "qaqc", "source", "corr", "plan", "discovery", "audit"];
+  const CHARTS = ["viewport", "chHist", "chBox", "chProfile", "chCorr", "chPlan", "chAssay"];
+  const TABS = ["stats", "profile", "assay", "qaqc", "source", "corr", "plan", "discovery", "audit"];
 
   // ------------------------------------------------------------------ state (memory only)
   const prefs = Object.assign({ lang: "mn", scale: "log", size: 4 },
@@ -28,7 +28,11 @@
     vm: prefs.vm || null, mapType: prefs.mapType === "hybrid" ? "hybrid" : "satellite", // v4.9 view mode / map type
     point: null, tab: "stats", plotKind: null, busy: false, poll: null, candidate: null, lastFailure: null,
     showAll: false, labels: true, view: "real", T: null, TR: null, AU: null, DS: null, origin: { x: 0, y: 0 },
-    ter: { on: true, ov: true, ortho: true, hs: false, opacity: 100, res: 1, cutAxis: "n", cut: 50 } };
+    ter: { on: true, ov: true, ortho: true, hs: false, opacity: 100, res: 1, cutAxis: "n", cut: 50 },
+    // v5.2 downhole assay bars: side (+1 right / -1 left of the 3D direction), 3D direction azimuth, bar axis,
+    // full-length value (null = automatic) and length in metres (null = automatic), thickness, colour mode
+    bar: { side: 1, az: 90, axis: "linear", vmax: null, len: null, thick: 4, colour: "conc", shared: true, anom: true, base: true },
+    assay: { mode: "single", hole: null, az: null }, barInfo: null };
   let I18N = window.NGM_I18N[prefs.lang] || window.NGM_I18N.mn;
 
   // ------------------------------------------------------------------ utils
@@ -127,56 +131,64 @@
   function renderProgress(p) {
     if (p && p.early) { S.lastEarly = p.early; renderEarly(p.early, p.pending_crs); }
     if (!p || !p.running) return;
-    renderSteps(p);
-    const stages = p.stages || [];
-    const k = Math.max(0, stages.indexOf(p.stage));
-    $("progressBar").style.width = `${Math.round(((k + 0.5) / Math.max(1, stages.length)) * 100)}%`;
+    const rs = p.run_stages;
+    renderSteps(rs);
+    if (rs && rs.stages) { // v5.2: share of the eight stages that have ended (a running stage counts half)
+      const fin = rs.stages.filter((x) => RUN_FINAL.includes(x.state)).length, run = rs.stages.filter((x) => x.state === "RUNNING").length;
+      $("progressBar").style.width = `${Math.min(99, Math.round(((fin + 0.5 * run) / rs.stages.length) * 100))}%`;
+    }
     const a = p.auto || {};
     const batch = a.enabled && a.batches ? ` · ${t("auto_batch")} ${a.batches}${a.files_waiting ? `, ${t("auto_waiting")} ${a.files_waiting}` : ""}` : "";
-    const label = `${t("st_" + p.stage)}${p.detail ? ` (${p.detail})` : ""}${batch}`;
+    const cur = rs && rs.current ? `${t("rsg_" + rs.current)} — ` : "";
+    const label = `${cur}${tr("st_" + p.stage, p.stage)}${p.detail ? ` (${p.detail})` : ""}${batch}`;
     $("vpLoadingText").textContent = label;
     setStatus("busy", p.phase === "drillholes" || p.phase === "partial" ? `${t("drillholes_ready")} ${label}` : `${t("processing")}: ${label}`);
   }
-  // v5.0: the seven steps of one Generate, in Mongolian / English - each one's state from the server's progress
-  // and the model published so far (nothing is decided here; never a bare "Failed")
-  const RUN_STEPS = ["find", "coords", "terrain", "holes", "pxrf", "model", "done"];
-  const STAGE_STEP = { validate_url: "find", verify_access: "find", discover_drillholes: "find", read_tables: "pxrf",
-    normalise: "holes", qaqc_xyz: "holes", build_model: "model", terrain_search: "terrain", terrain_inspect: "terrain",
-    terrain_elevations: "terrain", terrain_dem: "terrain", terrain_ortho: "terrain", terrain_model: "model" };
-  function renderSteps(p, final) {
+  // v5.2: the eight stages of one Generate exactly as the backend's stage tracker reports them (p.run_stages
+  // while running, the job result's run_stages at the end). Nothing is mapped or decided here: the state, the
+  // current operation, files, batch, duration and the reason of every stage come from the server.
+  const RUN_STAGES = ["discovery", "collars", "dem", "ortho", "geometry", "pxrf", "unified", "validation"];
+  const RUN_FINAL = ["COMPLETED", "PARTIAL", "BLOCKED", "FAILED", "SKIPPED"];
+  const STAGE_CLASS = { PENDING: "pending", RUNNING: "active", COMPLETED: "done", PARTIAL: "warn", BLOCKED: "fail", FAILED: "fail", SKIPPED: "skip" };
+  function fmtSecs(v) {
+    const n = Math.max(0, Math.round(Number(v) || 0));
+    return n >= 60 ? `${Math.floor(n / 60)} min ${String(n % 60).padStart(2, "0")} s` : `${n} s`;
+  }
+  function renderSteps(rs) {
     const box = $("runSteps");
-    const m = (S.session && S.session.model) || {};
-    const sm = m.summary || {};
-    const st = {};
-    RUN_STEPS.forEach((k) => { st[k] = "pending"; });
-    const order = (k) => RUN_STEPS.indexOf(k);
-    let cur = p && p.running ? (STAGE_STEP[p.stage] || "find") : null;
-    if (cur === "pxrf" && p && !p.early && !(p.auto && p.auto.batches)) cur = "coords"; // collar / survey tables come first
-    const crs = (p && p.early && p.early.crs) || m.crs || {};
-    const pend = (p && p.pending_crs) || (S.session && S.session.pending_crs);
-    if (cur && cur !== "find") st.find = "done";
-    if (cur && order(cur) > order("coords")) st.coords = "done";
-    if (crs.epsg || pend) st.coords = "done";
-    else if ((p && p.early && p.early.needs_crs_confirmation) || (m.crs && m.crs.status === "UNKNOWN")) st.coords = "warn";
-    const ts = String(sm.terrain_status || (S.TR && S.TR.status) || "");
-    // v5.1: completed / failed (terrain looked for but unavailable) / skipped (switched off, none in the source)
-    const uni = ((sm.statuses || {}).unified) || {};
-    let why = "";
-    if (["READY", "PARTIAL", "FLAT_ONLY"].includes(ts)) st.terrain = "done";
-    else if (ts === "DISABLED") st.terrain = "skip";
-    else if (uni.status && uni.status.indexOf("TERRAIN_UNAVAILABLE") >= 0) { st.terrain = "fail"; why = uni.reason || ""; }
-    else if (ts === "NO_TERRAIN") st.terrain = "skip";
-    else if (ts && !["PENDING", "NOT_STARTED"].includes(ts)) st.terrain = "warn";
-    if (m.model_version || (p && p.model_version)) { st.find = "done"; if (st.coords === "pending") st.coords = "done"; st.holes = "done"; }
-    if (m.files_waiting === 0 && (final || (p && p.phase === "complete"))) st.pxrf = "done";
-    else if (m.files_waiting > 0 && final) st.pxrf = "warn";
-    if (cur) st[cur] = "active";
-    if (final) {
-      st.model = final === "failed" && !m.model_version ? "warn" : "done";
-      st.done = final === "ok" ? "done" : "warn";
-    }
-    const label = (k) => k === "done" && final ? t(final === "ok" ? "rs_done_ok" : final === "partial" ? "rs_done_partial" : "rs_done_failed") : t("rs_" + k);
-    setHtml(box, RUN_STEPS.map((k, i) => `<li class="rs ${st[k]}"${k === "terrain" && why ? ` title="${esc(why)}"` : ""}><span class="rs-n">${i + 1}</span>${esc(label(k))}</li>`).join(""));
+    if (!rs || !Array.isArray(rs.stages)) { if (rs === null) box.hidden = true; return; }
+    S.runStages = rs;
+    const conc = rs.concurrent || [];
+    const by = {};
+    rs.stages.forEach((x) => { by[x.key] = x; });
+    const items = RUN_STAGES.map((k, i) => {
+      const x = by[k] || { state: "PENDING" };
+      const bits = [];
+      if (x.state === "RUNNING" && x.step) bits.push(`${tr("st_" + x.step, x.step)}${x.detail ? ` (${x.detail})` : ""}`);
+      if (x.files_total) bits.push(`${t("prog_files")} ${x.files_done || 0}/${x.files_total}${x.files_total > (x.files_done || 0) ? ` (${t("prog_remaining")} ${x.files_total - (x.files_done || 0)})` : ""}`);
+      if (x.batch && rs.batch > 1) bits.push(`${t("auto_batch")} ${x.batch}`);
+      if (x.seconds) bits.push(fmtSecs(x.seconds));
+      const why = x.state !== "COMPLETED" && x.state !== "RUNNING" ? (x.reason || "") : "";
+      const state = tr("rss_" + String(x.state).toLowerCase(), x.state);
+      const full = [`${i + 1}. ${t("rsg_" + k)}`, state, ...bits, why].filter(Boolean).join(" · ");
+      return `<li class="rs ${STAGE_CLASS[x.state] || "pending"}${conc.includes(k) ? " conc" : ""}" data-stage="${esc(k)}" data-state="${esc(x.state)}" title="${esc(full)}">`
+        + `<span class="rs-n">${i + 1}</span><span class="rs-l">${esc(t("rsg_" + k))}</span>`
+        + `<span class="rs-m"><span class="rs-s">${esc(state)}</span>${bits.length ? ` · ${esc(bits.join(" · "))}` : ""}</span>`
+        + (why ? `<span class="rs-r">${esc(why)}</span>` : "") + "</li>";
+    });
+    const nWhy = rs.stages.filter((x) => x.state !== "COMPLETED" && x.state !== "RUNNING" && x.reason).length;
+    const foot = [`${t("prog_elapsed")} ${fmtSecs(rs.elapsed_s)}`];
+    if (conc.length > 1) foot.push(`${t("prog_concurrent")}: ${conc.map((k) => t("rsg_" + k)).join(" + ")}`);
+    if (rs.batch > 1) foot.push(`${t("auto_batch")} ${rs.batch}`);
+    const mem = rs.memory || {};
+    if (mem.used_mb != null) foot.push(`${t("prog_memory")} ${Math.round(mem.used_mb)} MB${mem.peak_mb != null ? ` (${t("prog_peak")} ${Math.round(mem.peak_mb)} MB)` : ""}`);
+    if ((rs.errors || []).length) foot.push(`${t("prog_errors")}: ${rs.errors.map((e) => `${t("rsg_" + e.stage)} — ${e.reason}`).join("; ")}`);
+    if (!rs.finished) foot.push(t("prog_not_final"));
+    const more = nWhy ? `<button type="button" class="link rs-more">${esc(t(S.stepsOpen ? "prog_less" : "prog_reasons"))} (${nWhy})</button> ` : "";
+    setHtml(box, items.join("") + `<li class="rs-foot">${more}${esc(foot.join(" · "))}</li>`);
+    box.classList.toggle("open", !!S.stepsOpen);
+    const mb = box.querySelector(".rs-more");
+    if (mb) mb.onclick = () => { S.stepsOpen = !S.stepsOpen; renderSteps(S.runStages); };
     box.hidden = false;
   }
   async function pollProgress() {
@@ -418,10 +430,12 @@
       if (cp && cp.epsg && cp.rebuild) { await run("api/crs", { crs_epsg: cp.epsg }, "crs"); return; }
       if (cp && cp.epsg && !cp.rebuild) { setStatus("warn", `${t("crs_pending_regenerate")} EPSG:${cp.epsg}`); return; }
       if (!loaded) return;
+      if (S.P && ((S.P.dataset || {}).crs || {}).epsg) $("earlyBox").hidden = true;
       const note = isRefresh === "terrain" ? t("terrain_done") : isRefresh === "continue" ? t("continue_done") : isRefresh === "crs" ? t("crs_done")
         : isRefresh ? (d.source_unchanged ? t("refreshed_unchanged") : t("refreshed")) : t("generated");
       const au = d.auto || null;
-      const partial = (d.model && d.model.summary && d.model.summary.run_status === "PARTIAL_SUCCESS") || !!(au && au.stopped);
+      const sm = (d.model && d.model.summary) || {};
+      const partial = String(sm.run_status || "").startsWith("PARTIAL") || !!(au && au.stopped);
       let dg = d.diagnostic && d.diagnostic.terrain ? linkButton(t("diag_btn"), () => showHtml(t("diag_title"), diagHtml(d.diagnostic.terrain))) : null;
       let extra = "";
       if (au) { // v5.0: what the one Generate did, and why it ended where it did
@@ -430,7 +444,7 @@
         if (au.stopped && au.files_waiting > 0) dg = linkButton(`${t("btn_continue")} (${au.files_waiting})`, continueRun);
       }
       setStatus(partial ? "warn" : "ok", `${note} ${d.message || ""}${extra}`, dg);
-      renderSteps(null, partial ? "partial" : "ok");
+      renderSteps(d.run_stages || sm.run_stages || null);
       S.candidate = null;
       if ((S.schema && S.schema.needs_confirmation)) renderMappingButton();
       const pc = S.session && S.session.pending_crs, mm = S.session && S.session.model;
@@ -440,7 +454,7 @@
       return;
     }
     await loadSession();
-    renderSteps(null, "failed");
+    renderSteps(d.run_stages || null);
     handleFailure(res.status, d);
   }
   function handleFailure(status, d) {
@@ -729,7 +743,8 @@
     S.view = S.T && (S.T.patches || []).some((p) => !p.flat) ? "real" : (S.T && (S.T.patches || []).length ? "top" : "holes");
     S.relative = false; S.showAll = false; $("cShowAll").checked = false;
     S.ter.opacity = 100; $("tOpacity").value = 100;
-    S.mode = d.display_mode || "points";
+    S.mode = d.display_mode || "bars";
+    S.assay.hole = null; S.point = null;
     ["cDmin", "cDmax", "cGmin", "cGmax"].forEach((id) => { $(id).value = ""; });
     S.dmin = S.dmax = S.gmin = S.gmax = null;
     setThresholdDefault();
@@ -1018,6 +1033,299 @@
   }
   const HOVER = "<b>%{customdata[1]}</b> @ %{customdata[2]} m<br>" + "%{customdata[3]} ppm<br>%{customdata[4]}<extra></extra>";
 
+  // ------------------------------------------------------------------ v5.2 downhole assay bars (3D + 2D section)
+  // A bar starts at the validated measurement position; its length is the concentration on the bar scale
+  // (linear or log; one scale for every hole or one per hole). Missing and below-LOD values are never bars of
+  // zero length: below-LOD readings keep their own open markers and missing values are counted, not drawn.
+  // Nothing is interpolated. All bars of a view are one batched trace (never one trace per bar). Changing the
+  // element or a bar setting redraws from the model already in this page - no request to the server or Drive.
+  function unitOf(el, i) {
+    const m = S.P.elements.find((e) => e.id === el) || {};
+    const us = m.units || [];
+    if (!us.length) return null;
+    const k = us.length === 1 ? 0 : ((S.P.units || {})[el] || [])[i];
+    if (k == null || k < 0) return null;
+    return { unit: us[k], factor: (m.unit_factors || [])[k] };
+  }
+  function barCustom(i) {
+    const P = S.P, R = P.readings, h = P.holes[R.hole[i]] || {};
+    const v = (P.values[S.element] || [])[i];
+    const u = v == null ? null : unitOf(S.element, i);
+    const orig = u && u.factor ? `${fmt(v / u.factor)} ${u.unit}` : u ? `${u.unit} (${t("bar_unit_unknown")})` : "—";
+    const z = S.relative ? R.rz[i] : R.z[i];
+    const src = `${P.sources[R.src[i]] || ""}${R.sheet[i] ? ` [${R.sheet[i]}]` : ""}${R.row[i] != null ? ` · ${t("bar_row")} ${R.row[i]}` : ""}`;
+    return [i, h.id, R.depth[i], v == null ? "<LOD / n.a." : fmt(v), `${P.instruments[R.inst[i]] || ""} · ${P.methods[R.method[i]] || ""}`,
+      R.from[i] != null && R.to[i] != null ? `${R.from[i]}–${R.to[i]} m` : "—", z == null ? "—" : `${fmt(z)} m`, S.element, orig,
+      P.statuses[R.status[i]] || "", src];
+  }
+  function barHover() {
+    return `<b>%{customdata[1]}</b> · %{customdata[7]}<br>${esc(t("bar_depth"))} %{customdata[2]} m (${esc(t("bar_from_to"))} %{customdata[5]})<br>`
+      + `${esc(S.relative ? t("bar_rel_z") : t("elevation"))} %{customdata[6]}<br><b>%{customdata[3]} ppm</b> · ${esc(t("bar_original"))} %{customdata[8]}<br>`
+      + `%{customdata[4]}<br>QA/QC: %{customdata[9]}<br>%{customdata[10]}<extra></extra>`;
+  }
+  const isReadingCd = (cd) => Array.isArray(cd) && typeof cd[0] === "number" && (cd.length === 5 || cd.length === 11);
+  // the bar scale of the readings drawn (static/assay_bars.js): fraction of the full bar length per reading
+  function barScale(idx, vals) {
+    const R = S.P.readings;
+    return window.NGM_BARS.barScale(idx, vals, (i) => R.hole[i], { axis: S.bar.axis, vmax: S.bar.vmax, shared: S.bar.shared });
+  }
+  function barLength(tmap) {
+    if (S.bar.len > 0) return S.bar.len;
+    const deps = [];
+    for (const [h, tr] of tmap) if (holeVisible(h) && tr.depth.length) deps.push(tr.depth[tr.depth.length - 1]);
+    deps.sort((a, b) => a - b);
+    const med = deps.length ? deps[Math.floor(deps.length / 2)] : 50;
+    return Math.max(2, niceStep(med * 1.25)); // about a quarter of the median hole length
+  }
+  // counts for the legend: drawn bars, below-LOD markers, readings without a value (never drawn as zero)
+  function barCounts(holes, F, bs) {
+    const R = S.P.readings, inSet = holes ? new Set(holes) : null;
+    const c = window.NGM_BARS.barCounts(F.all, S.P.values[S.element] || [], new Set(S.P.lod[S.element] || []),
+      inSet ? (i) => inSet.has(R.hole[i]) : null);
+    return { drawn: bs.frac.size, lod: c.lod, missing: c.missing, notDrawn: bs.notDrawn };
+  }
+  function barLegendHtml(bs, L, n) {
+    const g = bs.legend;
+    const scale = bs.perHole ? `${t("bar_per_hole")}: ${fmt(L)} m = ${t("bar_hole_max")}`
+      : g ? (g.log ? `log · ${fmt(L)} m = ${fmt(g.hi)} ppm · 0 m = ${fmt(g.lo)} ppm` : `${t("linear")} · ${fmt(L)} m = ${fmt(g.hi)} ppm · 0 m = 0 ppm`) : "—";
+    const ticks = !bs.perHole && g ? [0.25, 0.5, 0.75].map((f) => `${fmt(f * L)} m = ${fmt(g.log ? Math.pow(10, Math.log10(g.lo) + f * (Math.log10(g.hi) - Math.log10(g.lo))) : f * g.hi)}`).join(" · ") : "";
+    const parts = [`${n.drawn} ${t("bar_drawn")}`];
+    if (n.lod) parts.push(`${n.lod} <LOD — ${t(S.show.lod ? "bar_lod_markers" : "bar_lod_hidden")}`);
+    if (n.missing) parts.push(`${n.missing} ${t("bar_missing")}`);
+    if (n.notDrawn) parts.push(`${n.notDrawn} ${t("bar_not_log")}`);
+    return `<b>${esc(S.element)} · ${esc(t("bar_scale"))}</b>: ${esc(scale)}${ticks ? `<br><span class="muted">${esc(ticks)} ppm</span>` : ""}<br>${esc(parts.join(" · "))}`;
+  }
+  // 3D bars: one batched line trace in a consistent horizontal world direction (+ an anomaly halo trace)
+  function bars3D(idx, vals, tmap, zKey, range, F) {
+    const R = S.P.readings, out = [];
+    const bs = barScale(idx, vals), L = barLength(tmap);
+    const a = ((S.bar.az || 0) * Math.PI) / 180, dx = S.bar.side * Math.sin(a), dy = S.bar.side * Math.cos(a);
+    const x = [], y = [], z = [], col = [], cd = [], hx = [], hy = [], hz = [], hcd = [];
+    for (const i of idx) {
+      const f = bs.frac.get(i);
+      if (f == null || R.e[i] == null || R.n[i] == null || R[zKey][i] == null) continue;
+      const len = L * f, x0 = lx(R.e[i]), y0 = ly(R.n[i]), x1 = lx(R.e[i] + dx * len), y1 = ly(R.n[i] + dy * len), zz = R[zKey][i];
+      const c = cval(vals[i]), cu = barCustom(i);
+      x.push(x0, x1, null); y.push(y0, y1, null); z.push(zz, zz, null); col.push(c, c, c); cd.push(cu, cu, null);
+      if (S.bar.anom && S.thr != null && vals[i] >= S.thr) { hx.push(x1); hy.push(y1); hz.push(zz); hcd.push(cu); }
+    }
+    const w = 2 * S.bar.thick;
+
+    const line = S.bar.colour === "conc" && range
+      ? { width: w, color: col, colorscale: COLORSCALE, cmin: range[0], cmax: range[1], showscale: true, colorbar: colorbar(range) }
+      : { width: w, color: SLOTS[0] };
+    out.push({ type: "scatter3d", mode: "lines", x, y, z, customdata: cd, name: `${S.element} ${t("bar_bars")}`, line, hovertemplate: barHover() });
+    if (hx.length) out.push({ type: "scatter3d", mode: "markers", x: hx, y: hy, z: hz, customdata: hcd, hovertemplate: barHover(),
+      marker: { size: 4, color: C.ink, symbol: "diamond" }, name: `≥ ${fmt(S.thr)} ppm (${t("bar_anomaly")})`, showlegend: true });
+    S.barInfo = { bs, L, dx, dy };
+    $("barLegend").innerHTML = barLegendHtml(bs, L, barCounts(null, F, bs));
+    return out;
+  }
+  // a reference bar of full length in the bar direction, labelled with its value (numeric legend in the scene)
+  function barReference(g) {
+    const bi = S.barInfo;
+    if (!bi || !bi.bs || !bi.bs.legend || bi.bs.perHole) return [];
+    const sx = g.x[1] - g.x[0], sy = g.y[1] - g.y[0];
+    // south-east corner, inside the view box whatever the bar direction
+    const x0 = bi.dx >= 0 ? g.x[1] - sx * 0.05 - bi.dx * bi.L : g.x[1] - sx * 0.05;
+    const y0 = bi.dy >= 0 ? g.y[0] + sy * 0.05 : g.y[0] + sy * 0.05 - bi.dy * bi.L;
+    const z0 = g.z[1] - (g.z[1] - g.z[0]) * 0.02;
+    const x1 = x0 + bi.dx * bi.L, y1 = y0 + bi.dy * bi.L;
+    return [{ type: "scatter3d", mode: "lines+text", x: [x0, x1], y: [y0, y1], z: [z0, z0], text: ["0", `${fmt(bi.bs.legend.hi)} ppm (${fmt(bi.L)} m)`],
+      textposition: "top center", textfont: { color: C.ink, size: 11 }, line: { color: C.ink, width: 2 * S.bar.thick },
+      hoverinfo: "skip", showlegend: false, name: "bar scale" }];
+  }
+  function selectedTrace3D(zKey) {
+    const i = S.point, R = S.P.readings;
+    if (i == null || R.hole[i] == null || R.hole[i] < 0 || !holeVisible(R.hole[i]) || R[zKey][i] == null) return [];
+    return [{ type: "scatter3d", mode: "markers", x: [lx(R.e[i])], y: [ly(R.n[i])], z: [R[zKey][i]], customdata: [barCustom(i)],
+      marker: { size: S.size + 9, color: C.ink, symbol: "circle-open", line: { color: C.ink, width: 3 } },
+      name: t("selected_point"), hovertemplate: barHover(), showlegend: false }];
+  }
+
+  // the 3D legend sits a fixed ~34 px above the view's bottom edge, clear of the count line (.vp-info) at any height
+  function legendY3D() {
+    const h = ($("viewport") && $("viewport").clientHeight) || 500;
+    return Math.min(0.3, 34 / Math.max(h, 120));
+  }
+  // 2D assay section: actual DEM profile, collar, projected trajectory and horizontal bars
+  function assayHoles() {
+    const P = S.P, vis = P.holes.map((_, i) => i).filter(holeVisible);
+    if (S.assay.mode === "single") {
+      let h = S.assay.hole != null && vis.includes(S.assay.hole) ? S.assay.hole : null;
+      if (h == null) h = S.focus.slice().reverse().find((f) => vis.includes(f));
+      if (h == null) h = vis[0];
+      return h == null ? [] : [h];
+    }
+    const foc = S.focus.filter((f) => vis.includes(f));
+    return foc.length ? foc : vis;
+  }
+  // the loaded DEM's own value at a point: nearest cell of the finest patch covering it (null outside / NoData)
+  function demAt(e, n) {
+    let best = null;
+    for (const p of (S.T && S.T.patches) || []) {
+      if (p.flat || !p.z) continue;
+      const c = Math.round((e - p.x0) / p.cell), r = Math.round((p.y0 - n) / p.cell);
+      if (c < 0 || r < 0 || c >= p.nx || r >= p.ny) continue;
+      const z = p.z[r * p.nx + c];
+      if (z == null) continue;
+      if (!best || p.cell < best.cell) best = { z, cell: p.cell, label: p.label || p.id };
+    }
+    return best;
+  }
+  function renderAssayBar(hs) {
+    $("aMode").value = S.assay.mode;
+    const vis = S.P.holes.map((h, i) => [i, h]).filter(([i]) => holeVisible(i));
+    fillSelect($("aHole"), vis.map(([i, h]) => [String(i), h.id]), hs.length === 1 ? String(hs[0]) : "");
+    $("aHole").hidden = S.assay.mode !== "single";
+    $("aAzWrap").hidden = S.assay.mode === "single" && hs.length === 1 && S.P.holes[hs[0]].az != null;
+    $("aAz").value = S.assay.az == null ? "" : S.assay.az;
+  }
+  function renderAssay(F) {
+    const P = S.P, R = P.readings, box = $("chAssay");
+    const hs = assayHoles();
+    renderAssayBar(hs);
+    if (!hs.length) { Plotly.purge(box); $("assayNote").textContent = t("bar_no_holes"); return; }
+    const one = hs.length === 1, h0 = P.holes[hs[0]];
+    const vertical = h0.dip != null && Math.abs(Math.abs(h0.dip) - 90) < 0.5;
+    let az, azSrc;
+    if (one && h0.az != null && !vertical) { az = h0.az; azSrc = t("bar_plane_collar"); }
+    else if (S.assay.az != null) { az = S.assay.az; azSrc = t("bar_plane_chosen"); }
+    else {
+      // automatic: the line through the selected collars (least projection distance); else the section azimuth
+      const fit = one ? null : window.NGM_BARS.sectionAzimuth(hs.map((i) => [P.holes[i].e, P.holes[i].n]));
+      if (fit != null) { az = fit; azSrc = t("bar_plane_fit"); } else { az = S.secAz || 0; azSrc = t("bar_plane_chosen"); }
+    }
+    const ar = (az * Math.PI) / 180, ux = Math.sin(ar), uy = Math.cos(ar);
+    const ce = hs.reduce((s, i) => s + P.holes[i].e, 0) / hs.length, cn = hs.reduce((s, i) => s + P.holes[i].n, 0) / hs.length;
+    const U = (e, n) => (e - ce) * ux + (n - cn) * uy, W = (e, n) => (e - ce) * uy - (n - cn) * ux;
+    const zKey = S.relative ? "rz" : "z", tmap = holeTraces(), hset = new Set(hs);
+    const vals = P.values[S.element] || [], range = colorRange();
+    const traces = [];
+    // projected trajectories (and the largest distance of any point from the plane, stated as a projection)
+    const tx = [], ty = [], dl = { x: [], y: [], t: [] };
+    let wmax = 0, umin = Infinity, umax = -Infinity, dmax = 0;
+    for (const h of hs) {
+      const tr = tmap.get(h); if (!tr) continue;
+      for (let k = 0; k < tr.depth.length; k++) {
+        if (tr[zKey][k] == null) continue;
+        const u = U(tr.e[k], tr.n[k]);
+        tx.push(u); ty.push(tr[zKey][k]); umin = Math.min(umin, u); umax = Math.max(umax, u);
+        wmax = Math.max(wmax, Math.abs(W(tr.e[k], tr.n[k])));
+      }
+      tx.push(null); ty.push(null);
+      dmax = Math.max(dmax, tr.depth[tr.depth.length - 1] || 0);
+    }
+    const step = niceStep(dmax || 10);
+    for (const h of hs) {
+      const tr = tmap.get(h); if (!tr || !tr.depth.length) continue;
+      for (let d = step; d <= tr.depth[tr.depth.length - 1] + 1e-6; d += step) {
+        const p = posAt(tr, d); if (!p || p[2] == null) continue;
+        dl.x.push(U(p[0], p[1])); dl.y.push(p[2]); dl.t.push(`${fmt(d)} m`);
+      }
+    }
+    // bars of the readings shown (same filters as the 3D view)
+    const idx = F.valid.filter((i) => hset.has(R.hole[i]) && R[zKey][i] != null);
+    const bs = barScale(idx, vals), L = barLength(tmap), side = S.bar.side;
+    const spacing = new Map();
+    for (const h of hs) {
+      const zs = idx.filter((i) => R.hole[i] === h).map((i) => R[zKey][i]).sort((a, b) => b - a);
+      const gaps = [];
+      for (let k = 1; k < zs.length; k++) if (zs[k - 1] - zs[k] > 1e-6) gaps.push(zs[k - 1] - zs[k]);
+      gaps.sort((a, b) => a - b);
+      spacing.set(h, gaps.length ? gaps[Math.floor(gaps.length / 2)] : 1);
+    }
+    const bx = [], by = [], bb = [], bw = [], bc = [], bcd = [], ax = [], ay = [], acd = [];
+    for (const i of idx) {
+      const f = bs.frac.get(i); if (f == null) continue;
+      const u = U(R.e[i], R.n[i]);
+      bx.push(side * L * f); bb.push(u); by.push(R[zKey][i]);
+      bw.push(spacing.get(R.hole[i]) * (S.bar.thick / 5)); bc.push(cval(vals[i])); bcd.push(barCustom(i));
+      if (S.bar.anom && S.thr != null && vals[i] >= S.thr) { ax.push(u + side * L * f); ay.push(R[zKey][i]); acd.push(bcd[bcd.length - 1]); }
+      umin = Math.min(umin, u + Math.min(0, side * L * f)); umax = Math.max(umax, u + Math.max(0, side * L * f));
+    }
+    if (!Number.isFinite(umin)) { umin = -L; umax = L; }
+    // actual DEM profile along the section line (absolute frame only; never an artificial surface)
+    let demNote = "";
+    if (!S.relative) {
+      const cells = ((S.T && S.T.patches) || []).filter((p) => !p.flat && p.z).map((p) => p.cell);
+      if (cells.length) {
+        const pad = Math.max(L, (umax - umin) * 0.1), ds = Math.max(amin(cells), (umax - umin + 2 * pad) / 600);
+        const px = [], pz = [];
+        let cell = null, label = "";
+        for (let u = umin - pad; u <= umax + pad; u += ds) {
+          const hit = demAt(ce + u * ux, cn + u * uy);
+          if (hit) { px.push(u); pz.push(hit.z); cell = cell == null ? hit.cell : Math.min(cell, hit.cell); label = hit.label; }
+          else if (px.length && px[px.length - 1] != null) { px.push(null); pz.push(null); }
+        }
+        if (px.some((v) => v != null)) {
+          traces.push({ type: "scatter", mode: "lines", x: px, y: pz, line: { color: C.accent, width: 1.5 }, name: `${t("terrain_profile")} · ${label}`,
+            hovertemplate: `${esc(t("terrain_profile"))} %{y:.1f} m<extra></extra>`, showlegend: false });
+          demNote = `${t("terrain_profile")}: ${label} · ${t("bar_cell")} ${fmt(cell)} m`;
+        } else demNote = t("bar_no_profile_cover");
+      } else demNote = t("bar_no_profile");
+    }
+    traces.push({ type: "scatter", mode: "lines", x: tx, y: ty, line: { color: C.trace, width: 2 }, name: t("bar_trajectory"), hoverinfo: "skip", showlegend: false });
+    if (S.bar.base && bb.length) { // the bars' zero line: through the bar origins of each hole
+      const zx = [], zy = [];
+      for (const h of hs) {
+        const pts = idx.filter((i) => R.hole[i] === h && bs.frac.has(i)).map((i) => [U(R.e[i], R.n[i]), R[zKey][i]]).sort((a, b) => b[1] - a[1]);
+        pts.forEach((p) => { zx.push(p[0]); zy.push(p[1]); }); zx.push(null); zy.push(null);
+      }
+      traces.push({ type: "scatter", mode: "lines", x: zx, y: zy, line: { color: C.ink2, width: 1, dash: "dot" }, hoverinfo: "skip", showlegend: false, name: "baseline" });
+    }
+    traces.push({ type: "bar", orientation: "h", x: bx, y: by, base: bb, width: bw, customdata: bcd, hovertemplate: barHover(), name: `${S.element} ${t("bar_bars")}`,
+      marker: S.bar.colour === "conc" && range ? { color: bc, colorscale: COLORSCALE, cmin: range[0], cmax: range[1], showscale: true, colorbar: colorbar(range),
+        line: { width: 0 } } : { color: SLOTS[0], line: { width: 0 } } });
+    if (ax.length) traces.push({ type: "scatter", mode: "markers", x: ax, y: ay, customdata: acd, hovertemplate: barHover(), showlegend: false,
+      name: `≥ ${fmt(S.thr)} ppm (${t("bar_anomaly")})`, marker: { symbol: side > 0 ? "triangle-right" : "triangle-left", size: 7, color: C.ink } });
+    const lodIdx = F.lod.filter((i) => hset.has(R.hole[i]) && R[zKey][i] != null);
+    if (lodIdx.length) traces.push({ type: "scatter", mode: "markers", x: lodIdx.map((i) => U(R.e[i], R.n[i])), y: lodIdx.map((i) => R[zKey][i]),
+      customdata: lodIdx.map(barCustom), hovertemplate: barHover(), name: t("lod_legend"), marker: { size: 7, color: C.lod, symbol: "circle-open" }, showlegend: false });
+    traces.push({ type: "scatter", mode: "markers+text", x: dl.x, y: dl.y, text: dl.t, textposition: side > 0 ? "middle left" : "middle right",
+      textfont: { color: C.ink2, size: 10 }, marker: { symbol: "line-ew-open", size: 8, color: C.ink2 }, hoverinfo: "skip", showlegend: false, name: "depth" });
+    const ch = hs.map((h) => P.holes[h]).filter((h) => h.e != null && h.n != null);
+    traces.push({ type: "scatter", mode: "markers+text", x: ch.map((h) => U(h.e, h.n)), y: ch.map((h) => (S.relative ? 0 : h.z)), text: ch.map((h) => h.id),
+      textposition: "top center", textfont: { color: C.ink, size: 12 }, marker: { symbol: "triangle-down", size: 11, color: C.ink },
+      customdata: hs.filter((h) => P.holes[h].e != null && P.holes[h].n != null),
+      hovertemplate: `%{text}<br>${esc(t("collars"))} %{y:.1f} m<extra></extra>`, showlegend: false, name: t("collars") });
+    if (S.point != null && hset.has(R.hole[S.point]) && R[zKey][S.point] != null) {
+      const i = S.point;
+      traces.push({ type: "scatter", mode: "markers", x: [U(R.e[i], R.n[i])], y: [R[zKey][i]], customdata: [barCustom(i)], hovertemplate: barHover(),
+        marker: { size: 16, color: "rgba(0,0,0,0)", line: { color: C.ink, width: 2.5 } }, showlegend: false, name: t("selected_point") });
+    }
+    const n = barCounts(hs, F, bs);
+    const proj = wmax > 0.5 ? `${t("bar_projected")} ≤ ${fmt(wmax)} m` : t("bar_in_plane");
+    $("assayNote").innerHTML = `${barLegendHtml(bs, L, n)}<br>${esc(`${t("bar_plane")} az ${fmt(az)}° (${azSrc}) · ${proj}${demNote ? ` · ${demNote}` : ""}`)}`;
+    const title = `${one ? h0.id : `${hs.length} ${t("bar_holes_n")}`} · ${S.element} · ${S.bar.axis === "log" ? "log" : t("linear")} · ${fmt(L)} m = ${bs.legend && !bs.perHole ? `${fmt(bs.legend.hi)} ppm` : t("bar_hole_max")}`;
+    const layout = { paper_bgcolor: C.navy, plot_bgcolor: C.navy, font: { color: C.ink }, margin: { l: 70, r: 20, t: 36, b: 46 }, barmode: "overlay", bargap: 0,
+      title: { text: esc(title), font: { size: 13, color: C.ink2 } }, showlegend: false, uirevision: `${(P.dataset || {}).processed_at}/${hs.join(",")}/${az}`,
+      xaxis: { title: { text: `${t("sec_distance")} · az ${fmt(az)}°` }, gridcolor: C.grid, zerolinecolor: C.grid, color: C.ink2 },
+      yaxis: { title: { text: S.relative ? t("rel_axis") : `${t("elevation")} (m)` }, gridcolor: C.grid, zerolinecolor: C.grid, color: C.ink2,
+        scaleanchor: "x", scaleratio: S.ve } };
+    Plotly.react(box, traces, layout, { displaylogo: false, responsive: true, modeBarButtonsToRemove: ["toImage"] });
+    if (!box._ngmBound) {
+      box._ngmBound = true;
+      box.on("plotly_click", (ev) => {
+        const p = ev.points && ev.points[0]; if (!p || !S.P) return;
+        if (isReadingCd(p.customdata)) selectReading(p.customdata[0]);
+        else if (typeof p.customdata === "number") { S.assay.hole = p.customdata; toggleFocus(p.customdata); }
+      });
+    }
+  }
+  // linked selection: a reading picked in the 3D view or the 2D section is shown in both
+  function selectReading(i) {
+    S.point = i;
+    const h = S.P.readings.hole[i];
+    if (S.assay.mode === "single") S.assay.hole = h;
+    if (!S.focus.includes(h)) toggleFocus(h); else renderAll();
+  }
+  function syncBarCtl() {
+    const on = S.mode === "bars" || S.tab === "assay";
+    $("barCtl").style.display = on ? "" : "none";
+    $("vThick").textContent = S.bar.thick;
+  }
+
   function build3D() {
     const { P } = S;
     const F = filtered();
@@ -1026,6 +1334,7 @@
     const traces = [];
     const tmap = holeTraces();
     const zKey = S.relative ? "rz" : "z";
+    S.barInfo = null;
     const tx = [], ty = [], tz = [], tc = [];
     for (const [h, tr] of tmap) {
       if (!holeVisible(h)) continue;
@@ -1056,7 +1365,8 @@
         traces.push(Object.assign({ type: "scatter3d", mode: "markers", name: `< ${fmt(S.thr)} ppm`,
           marker: { size: Math.max(2, S.size - 2), color: C.lod, opacity: 0.25 }, hoverinfo: "skip" }, xyz(ctx)));
       }
-      if (S.mode === "traces") {
+      if (S.mode === "bars") traces.push(...bars3D(idx, vals, tmap, zKey, range, F));
+      else if (S.mode === "traces") {
         const half = (S.cfg.defaults || {}).point_reading_half_length_m || 0.25;
         const x = [], y = [], z = [], col = [], cd = [];
         for (const i of idx) {
@@ -1123,8 +1433,32 @@
         textposition: "top center", textfont: { color: C.ink2, size: 10 }, marker: { size: 5, color: C.ink2, symbol: "circle-open" },
         name: t("excluded_collars"), hovertemplate: `%{text}<br>${esc(t("excluded_hover"))}<extra></extra>`, showlegend: true });
     }
-    if (geo) traces.push(...northAndScale(geo));
-    return { traces, F, geo };
+    // v5.2 camera auto-fit: the drawn drillholes (never planned / historical / unplaced holes) with their bars and
+    // a margin; the DEM around them stays visible inside that box (plotly clips to the axis ranges). "Whole terrain"
+    // shows the full loaded extent.
+    let fit = null;
+    if (holesGeo) {
+      const L = S.barInfo ? S.barInfo.L : 0;
+      const span = Math.max(holesGeo.x[1] - holesGeo.x[0], holesGeo.y[1] - holesGeo.y[0], 50);
+      const m = Math.max(0.15 * span, 25) + L;
+      const fx = [holesGeo.x[0] - m, holesGeo.x[1] + m], fy = [holesGeo.y[0] - m, holesGeo.y[1] + m];
+      let z0 = holesGeo.z[0], z1 = holesGeo.z[1];
+      for (const tt of terr.traces) {
+        if (tt.type !== "mesh3d") continue;
+        for (let k = 0; k < tt.x.length; k++) {
+          const x = tt.x[k], y = tt.y[k], z = tt.z[k];
+          if (z == null || x < fx[0] || x > fx[1] || y < fy[0] || y > fy[1]) continue;
+          if (z < z0) z0 = z; if (z > z1) z1 = z;
+        }
+      }
+      const mz = Math.max(0.05 * (z1 - z0), 5);
+      fit = { x: fx, y: fy, z: [z0 - mz, z1 + mz] };
+    }
+    const view = !S.extentAll && fit ? fit : geo;
+    if (view) traces.push(...northAndScale(view));
+    if (view && S.mode === "bars") traces.push(...barReference(view));
+    traces.push(...selectedTrace3D(zKey));
+    return { traces, F, geo, view, fitted: view === fit && !!fit };
   }
   function extent(...arrs) {
     const [cx, cy, cz, tx, ty, tz] = arrs;
@@ -1136,7 +1470,7 @@
   function northAndScale(g) {
     const span = Math.max(g.x[1] - g.x[0], g.y[1] - g.y[0], 10);
     const L = niceStep(span);
-    const x0 = g.x[0] - span * 0.08, y0 = g.y[0] - span * 0.08, z0 = g.z[1];
+    const x0 = g.x[0] + span * 0.05, y0 = g.y[1] - span * 0.08 - L, z0 = g.z[1] - (g.z[1] - g.z[0]) * 0.02;
     return [
       { type: "scatter3d", mode: "lines", x: [x0, x0, null, x0, x0 + L], y: [y0, y0 + L, null, y0, y0], z: [z0, z0, null, z0, z0],
         line: { color: C.accent, width: 5 }, hoverinfo: "skip", showlegend: false, name: "north/scale" },
@@ -1164,7 +1498,7 @@
   }
   function render3D() {
     const vp = $("viewport");
-    const { traces, F, geo } = build3D();
+    const { traces, F, view: geo, fitted } = build3D();
     let aspect = { x: 1, y: 1, z: 0.6 };
     if (geo) {
       const dx = geo.x[1] - geo.x[0] || 1, dy = geo.y[1] - geo.y[0] || 1, dz = (geo.z[1] - geo.z[0] || 1) * S.ve;
@@ -1178,15 +1512,17 @@
     const d = S.P.dataset || {};
     const xa = axis(`${t("easting")} (m)`), ya = axis(`${t("northing")} (m)`);
     if (geo) { Object.assign(xa, trueTicks(geo.x[0], geo.x[1], S.origin.x)); Object.assign(ya, trueTicks(geo.y[0], geo.y[1], S.origin.y)); }
+    if (fitted) { xa.range = geo.x.slice(); ya.range = geo.y.slice(); xa.autorange = false; ya.autorange = false; }
     const top = S.view === "top" && !S.relative;
     const layout = {
       paper_bgcolor: C.navy, plot_bgcolor: C.navy, font: { color: C.ink, family: "system-ui, Segoe UI, sans-serif" },
-      margin: { l: 0, r: 0, t: 0, b: 0 }, uirevision: `${d.source_id}/${d.processed_at}/${S.relative}/${top}`,
-      legend: { x: 0.01, y: 0.06, bgcolor: "rgba(18,38,63,.8)", font: { color: C.ink, size: 11 }, orientation: "h" },
+      margin: { l: 0, r: 0, t: 0, b: 0 }, uirevision: `${d.source_id}/${d.processed_at}/${S.relative}/${top}/${!!S.extentAll}`,
+      legend: { x: 0.01, y: legendY3D(), yanchor: "bottom", bgcolor: "rgba(18,38,63,.8)", font: { color: C.ink, size: 11 }, orientation: "h" },
       scene: { xaxis: xa, yaxis: ya,
         // a short (true-scale) vertical axis gets fewer ticks so labels never overlap
         zaxis: Object.assign(axis(top ? "" : S.relative ? t("rel_axis") : `${t("elevation")} (m)`),
-          { nticks: Math.max(2, Math.min(6, Math.round(aspect.z * 12))), showticklabels: !top }),
+          { nticks: Math.max(2, Math.min(6, Math.round(aspect.z * 12))), showticklabels: !top },
+          fitted ? { range: geo.z.slice(), autorange: false } : {}),
         aspectmode: "manual", aspectratio: aspect, bgcolor: C.navy, camera: camera(top ? "top" : "iso") },
     };
     if (S.plotKind !== "3d") { Plotly.purge(vp); S.plotKind = "3d"; }
@@ -1251,11 +1587,8 @@
       if (!S.P) return;
       const p = ev.points && ev.points[0]; if (!p || p.customdata == null) return;
       const cd = p.customdata;
-      if (Array.isArray(cd) && typeof cd[0] === "number" && cd.length === 5) { // reading
-        S.point = cd[0];
-        const h = S.P.readings.hole[cd[0]];
-        if (!S.focus.includes(h)) toggleFocus(h); else renderBottom();
-      } else if (Array.isArray(cd) && cd.length === 4) toggleFocus(cd[0]); // collar
+      if (isReadingCd(cd)) selectReading(cd[0]); // a reading (point, trace segment or assay bar): shown in 3D and 2D
+      else if (Array.isArray(cd) && cd.length === 4) toggleFocus(cd[0]); // collar
       else if (typeof cd === "number") toggleFocus(cd);
     });
   }
@@ -1280,6 +1613,7 @@
     document.querySelectorAll("#cFrame button").forEach((b) => b.classList.toggle("active", b.dataset.frame === (S.relative ? "rel" : "abs")));
     document.querySelectorAll("#cView button[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === S.view));
     $("secCtl").style.display = S.mode === "section" ? "" : "none";
+    syncBarCtl();
     $("cutCtl").style.display = S.view === "cut" ? "" : "none";
     $("vSize").textContent = S.size; $("vVe").textContent = `${S.ve}×`; $("vOpacity").textContent = `${S.ter.opacity}%`;
     $("vpWrap").classList.toggle("relative-mode", S.relative);
@@ -1461,7 +1795,7 @@
   // Google Drive access diagnostics: every folder, shortcut or file the run could not read, with
   // the actual HTTP status, Google reason, operation, retries and what to do (never guessed).
   const tr = (k, fallback) => I18N[k] || fallback || k;
-  const RUN_CLASS = { SUCCESS: "good", PARTIAL_SUCCESS: "warning", FAILED: "critical" };
+  const RUN_CLASS = { COMPLETE_SUCCESS: "good", SUCCESS: "good", PARTIAL_SUCCESS: "warning", FAILED: "critical" };
   function runBadge(rs) {
     return rs ? `<span class="badge ${RUN_CLASS[rs] || ""}">${esc(t("run_" + String(rs).toLowerCase()))}</span>` : "";
   }
@@ -1578,27 +1912,33 @@
       .map(([f]) => `<td class="n">${holes.filter((h) => h[f]).length} / ${holes.length}</td>`).join("")}</tr></table>`;
     // inclusion report, with a live column for holes hidden by the current filters
     const idxOf = new Map((S.P ? S.P.holes : []).map((h, i) => [h.id, i]));
+    // v5.2: pXRF depth coverage per hole (first / last depth, candidate missing depths, invalid readings) and render status
+    const cov = new Map(((S.P && S.P.completeness) || []).map((r) => [r.Hole_ID, r]));
     const cols = [["Hole_ID", "c_hole"], ["Area", "area"], ["Hole_Class", "c_class"], ["Hole_Status", "c_status"], ["pXRF_File_Found", "c_pxrf"],
       ["Collar_Easting_Found", "c_e"], ["Collar_Northing_Found", "c_n"], ["Collar_Elevation_Found", "c_z"], ["Azimuth_Found", "c_az"],
-      ["Dip_Found", "c_dip"], ["EOH_Found", "c_eoh"], ["Downhole_Survey_Found", "c_survey"], ["Included_Absolute_3D", "c_abs"],
+      ["Dip_Found", "c_dip"], ["EOH_Found", "c_eoh"], ["Downhole_Survey_Found", "c_survey"], ["pXRF_Readings", "readings"],
+      ["First_Depth", "c_first"], ["Last_Depth", "c_last"], ["Candidate_Missing_Depths", "c_cand_missing"], ["Invalid_Readings", "c_invalid"],
+      ["Included_Absolute_3D", "c_abs"],
       ["Relative_Preview_Only", "c_rel"], ["Elevation_Source", "c_zsrc"], ["Measured_Elevation", "c_zmeas"], ["DEM_Elevation", "c_zdem"],
       ["DEM_Discrepancy_m", "c_dz"], ["Exclusion_Reason", "c_reason"], ["Notes", "c_notes"], ["Duplicate_ID", "c_dup"]];
     html += `<h2>${esc(t("inclusion_report"))} (${holes.length})</h2><div class="muted small">${esc(t("inclusion_help"))}</div>
-      <table class="grid audit"><tr>${cols.map(([, k]) => `<th>${esc(t(k))}</th>`).join("")}<th>${esc(t("c_hidden"))}</th></tr>`;
+      <table class="grid audit"><tr>${cols.map(([, k]) => `<th>${esc(t(k))}</th>`).join("")}<th>${esc(t("c_render"))}</th><th>${esc(t("c_hidden"))}</th></tr>`;
     for (const h of holes) {
       const i = idxOf.get(h.Hole_ID);
       const drawn = h.Included_Absolute_3D || h.Relative_Preview_Only;
       const hidden = !S.P || !drawn || i == null ? "" : !holeListed(i) ? t("yes_filter")
         : h.Relative_Preview_Only && !S.relative ? t("yes_rel_frame") : "";
       const cls = h.Included_Absolute_3D ? "row-ok" : h.Relative_Preview_Only ? "row-warn" : "row-bad";
+      const cv = cov.get(h.Hole_ID) || {};
+      const render = hidden ? t("render_hidden") : t(h.Included_Absolute_3D ? "render_abs" : h.Relative_Preview_Only ? "render_rel" : "render_none");
       html += `<tr class="${cls}">${cols.map(([f]) => {
-        let v = h[f];
+        let v = ["First_Depth", "Last_Depth", "Candidate_Missing_Depths", "Invalid_Readings"].includes(f) ? cv[f] : h[f];
         if (f === "Exclusion_Reason" || f === "Notes") v = reasonText(v) + (f === "Notes" && h.Possible_Typo_Of ? `${v ? "; " : ""}${t("typo_of")} ${h.Possible_Typo_Of}` : "");
         else if (f === "Hole_Status") v = v ? t("hs_" + String(v).toLowerCase()) : "";
         else if (f === "Hole_Class") v = v ? tr("hc_" + String(v).toLowerCase(), v) : "";
         else if (typeof v === "number") v = fmt(v);
         return `<td>${esc(yes(v))}</td>`;
-      }).join("")}<td>${esc(hidden)}</td></tr>`;
+      }).join("")}<td>${esc(render)}</td><td>${esc(hidden)}</td></tr>`;
     }
     html += "</table>";
     html += renderTerrainSource();
@@ -1945,8 +2285,18 @@
     if (S.tab === "audit") return renderAudit();
     if (!S.P) return;
     const F = filtered();
+    syncBarCtl();
+    const lay = document.querySelector(".layout");
+    if (lay && lay.classList.contains("assay-open") !== (S.tab === "assay")) {
+      lay.classList.toggle("assay-open", S.tab === "assay");
+      if (S.plotKind) setTimeout(() => { try {
+        Plotly.Plots.resize("viewport");
+        if (S.plotKind === "3d") Plotly.relayout("viewport", { "legend.y": legendY3D() });
+      } catch (e) { /* not plotted */ } }, 60);
+    }
     if (S.tab === "stats") renderStats(F);
     else if (S.tab === "profile") renderProfile(F);
+    else if (S.tab === "assay") renderAssay(F);
     else if (S.tab === "corr") renderCorr(F);
     else if (S.tab === "plan") renderPlan(F);
     else if (S.tab === "qaqc") renderQaqc();
@@ -2537,13 +2887,30 @@
     for (const [id, key] of [["sValid", "valid"], ["sLod", "lod"], ["sQc", "qc"], ["sExcl", "excl"]])
       $(id).onchange = (e) => { S.show[key] = e.target.checked; update(); };
     document.querySelectorAll("#cModes button").forEach((b) => { b.onclick = () => { S.mode = b.dataset.mode; renderAll(); }; });
+    // v5.2 assay bars: display settings only - redrawn from this page's model, never re-imported
+    $("bSide").onchange = (e) => { S.bar.side = +e.target.value; update(); };
+    $("bAz").addEventListener("input", () => { const v = num("bAz"); S.bar.az = v == null ? 90 : ((v % 360) + 360) % 360; update(); });
+    $("bAxis").onchange = (e) => { S.bar.axis = e.target.value; update(); };
+    $("bColour").onchange = (e) => { S.bar.colour = e.target.value; update(); };
+    $("bVmax").addEventListener("input", () => { S.bar.vmax = num("bVmax"); update(); });
+    $("bLen").addEventListener("input", () => { S.bar.len = num("bLen"); update(); });
+    $("bThick").oninput = (e) => { S.bar.thick = +e.target.value; syncBarCtl(); update(); };
+    $("bShared").onchange = (e) => { S.bar.shared = e.target.checked; update(); };
+    $("bAnom").onchange = (e) => { S.bar.anom = e.target.checked; update(); };
+    $("bBase").onchange = (e) => { S.bar.base = e.target.checked; update(); };
+    $("aMode").onchange = (e) => { S.assay.mode = e.target.value; renderBottom(); };
+    $("aHole").onchange = (e) => { S.assay.hole = e.target.value === "" ? null : +e.target.value; renderBottom(); };
+    $("aAz").addEventListener("input", () => { S.assay.az = num("aAz"); renderBottom(); });
     document.querySelectorAll("#btabs button").forEach((b) => { b.onclick = () => { S.tab = b.dataset.tab; renderBottom(); }; });
     document.querySelectorAll(".toolbar [data-cam]").forEach((b) => {
       b.onclick = () => {
         if (S.plotKind !== "3d") return;
+        if (b.dataset.cam === "extent") { S.extentAll = !S.extentAll; b.classList.toggle("active", S.extentAll); render3D(); return; }
         const cam = camera(b.dataset.cam === "reset" ? "iso" : b.dataset.cam);
-        if (b.dataset.cam === "reset") Plotly.relayout("viewport", { "scene.camera": cam, "scene.xaxis.autorange": true, "scene.yaxis.autorange": true, "scene.zaxis.autorange": true });
-        else Plotly.relayout("viewport", { "scene.camera": cam });
+        if (b.dataset.cam === "reset") {
+          if (S.extentAll) { S.extentAll = false; document.querySelectorAll('.toolbar [data-cam="extent"]').forEach((x) => x.classList.remove("active")); render3D(); }
+          Plotly.relayout("viewport", { "scene.camera": cam });
+        } else Plotly.relayout("viewport", { "scene.camera": cam });
       };
     });
     $("btnFull").onclick = () => { const w = $("vpWrap"); (document.fullscreenElement ? document.exitFullscreen() : w.requestFullscreen()).catch(() => {}); };

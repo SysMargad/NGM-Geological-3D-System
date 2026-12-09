@@ -54,6 +54,7 @@ from ..cloud_guard import require_cloud
 from ..connectors.base import SourceAccessError, SourceConnector
 from ..connectors.urls import InvalidSourceURL, parse_drive_url
 from ..discovery.provenance import DATASETS
+from ..coordinator import RunStages, outcome_state
 from ..engine import (RESOLUTIONS, STAGES, ModelResult, ProcessRequest, area_reuse, code_location, context_rows,
                       continue_update,
                       files_waiting, process, public_diagnostic, sanitize_mapping, terrain_update)
@@ -573,6 +574,8 @@ class Handler(BaseHTTPRequestHandler):
         if name == "progress":
             p = dict(s.progress or {"running": False})
             p["model_version"] = s.model_version
+            if s.run_stages is not None:  # v5.2: the eight stages as the backend runs them
+                p["run_stages"] = s.run_stages.snapshot()
             if s.job:
                 p["job"] = {k: s.job.get(k) for k in ("id", "state", "phase", "http_status")}
             return self._json(200, p)
@@ -1134,6 +1137,15 @@ class Job:
         self.applied_crs: dict[str, Any] | None = None  # v4.7: CRS confirmed during this run and applied
         self.memory_stopped = False  # v4.8: stopped at the memory budget's hard limit
         app.memory.job_started(self.id)
+        # v5.2: the eight user-visible stages of this run (one tracker for every step of a one-click job)
+        if kind == "import" or s.run_stages is None:
+            s.run_stages = RunStages(memory=app.memory.snapshot)
+        self.stages = s.run_stages
+        if kind != "import":  # a step started from Advanced options: its own elapsed time, the check waits for it
+            self.stages.t0 = self.started
+            self.stages.wait("validation", "waiting for this step")
+        if kind == "continue":
+            self.stages.next_batch()
         self.previous_fp = s.model.manifest.get("fingerprint") if s.model else None
         s.cancel_requested = False
         s.job = {"id": self.id, "state": "running", "phase": None, "http_status": None, "result": None,
@@ -1206,16 +1218,17 @@ class Job:
         if self.kind in ("terrain", "crs"):
             return terrain_update(self.connector, self.s.terrain_ctx, self.area, self.progress,
                                   cancelled=self.cancelled, deadline=self.deadline, crs=self.crs, dem=self.dem,
-                                  crs_provider=self.crs_provider, model=self.s.model)
+                                  crs_provider=self.crs_provider, model=self.s.model, stages=self.stages)
         if self.kind == "continue":
             pending = self.s.pending_ctx if self.s.pending_ctx and files_waiting(self.s.pending_ctx) else None
             self.from_pending = pending is not None
             return continue_update(self.connector, pending or self.s.terrain_ctx, self.progress,
-                                   cancelled=self.cancelled, deadline=self.deadline, crs_provider=self.crs_provider)
+                                   cancelled=self.cancelled, deadline=self.deadline, crs_provider=self.crs_provider,
+                                   stages=self.stages)
         return process(self.connector, ProcessRequest(**self.req), self.progress, cancelled=self.cancelled,
                        on_model=self.on_model if self.background else None, deadline=self.deadline,
                        area=self.area, retain=self.app.cfg.max_terrain_contexts > 0,
-                       on_early=self.on_early, crs_provider=self.crs_provider)
+                       on_early=self.on_early, crs_provider=self.crs_provider, stages=self.stages)
 
     def run(self) -> tuple[int, dict[str, Any]]:
         if not self.auto_on:
@@ -1225,7 +1238,9 @@ class Job:
                 self.app.jobs.release()
                 self.memory_peak = self.app.memory.job_finished(self.id)
                 release_memory()  # freed run memory back to the OS before the next request
-            return self.finish(result)
+            code, body = self.finish(result)
+            self._validate(body)
+            return code, body
         # v5.0: one coordinated job - every step publishes its model at once (the page redraws it), releases
         # its temporary memory, and the next step starts only within the run's bounds
         last_ok: tuple[int, dict[str, Any]] | None = None
@@ -1338,6 +1353,8 @@ class Job:
         self.kind, self.area, self.crs, self.dem = kind, None, extra.get("crs"), None
         self.from_pending, self.applied_crs, self.phase = False, None, None
         a["batches"] += kind == "continue"
+        if kind == "continue":
+            self.stages.next_batch()
         a["terrain_retries"] += kind == "terrain" and not extra.get("crs")
         a["crs_steps"] += bool(extra.get("crs"))
         if extra.get("crs"):
@@ -1361,6 +1378,7 @@ class Job:
             body["memory"] = {**body["memory"], "job_peak_mb": self.memory_peak}
         if body.get("ok"):
             body["model"] = Handler._model_info(s)
+        self._validate(body)
         if self.current():
             s.progress = {"running": False, "stage": "done" if body.get("ok") else "failed",
                           "detail": body.get("error_code"), "stages": list(STAGES), "started": self.started,
@@ -1372,6 +1390,31 @@ class Job:
                  a["terrain_retries"], a["crs_steps"], body["auto"]["files_waiting"], stopped.get("reason") or "-",
                  time.time() - self.started, self.memory_peak)
         return code, body
+
+    def _validate(self, body: dict[str, Any]) -> None:
+        """v5.2 stage 8: the run's final check - only now, after every scheduled step has ended. A stage still
+        waiting (e.g. the DEM for a collar CRS that was not confirmed) ends BLOCKED with what it waited for."""
+        st = self.stages
+        try:
+            snap = st.snapshot()
+            for x in snap["stages"]:
+                if x["key"] != "validation" and x["state"] in ("PENDING", "RUNNING"):
+                    st.release(x["key"])
+                    st.done(x["key"], "BLOCKED", x["reason"] or ("not reached: the run ended at "
+                                                                 f"{(self.auto.get('stopped') or {}).get('reason') or body.get('error_code') or 'its last step'}"))
+            summary = ((body.get("model") or {}).get("summary") or {}) if body.get("ok") else {}
+            run_status = summary.get("run_status") if body.get("ok") else "FAILED"
+            label = summary.get("run_label") or run_status
+            stopped = (self.auto.get("stopped") or {}).get("reason")
+            why = "" if run_status == "COMPLETE_SUCCESS" else (label if body.get("ok") else
+                                                              f"{body.get('error_code')}: {body.get('message') or ''}")
+            if stopped and stopped not in ("NO_PROGRESS",) and run_status != "COMPLETE_SUCCESS":
+                why += f" (follow-up steps stopped: {stopped})"
+            st.info("validation", run_status=run_status, run_label=label, steps=len(self.auto.get("steps") or []))
+            st.done("validation", outcome_state(run_status), why)
+            body["run_stages"] = st.snapshot()
+        except Exception as exc:  # noqa: BLE001 - the stage view never changes the result
+            log.warning("run stages final check failed exception=%s", type(exc).__name__)
 
     def run_detached(self) -> None:
         s = self.s

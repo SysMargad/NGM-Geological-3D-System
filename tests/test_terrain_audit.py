@@ -131,11 +131,12 @@ def test_dem_and_ortho_from_the_master_folder_and_dem_derived_elevation():
     res = process(con, ProcessRequest(source_url=syn.ALPHA_URL), retain=True)
     s = res.summary
     assert res.status == "MODEL_READY" and s["terrain_status"] == "READY"
-    # v5.1 lightweight first: Generate shows the DEM as a coarse surface; the orthophoto comes with an area's detail
-    assert s["terrain_dem_used"] == ["dem.tif"] and s["terrain_texture_used"] == []
+    # v5.1 lightweight first: Generate shows the DEM as a coarse surface; v5.2 drapes the orthophoto on it at once
+    assert s["terrain_dem_used"] == ["dem.tif"] and s["terrain_texture_used"] == ["orthomosaic.tif"]
     first = json.loads(gzip.decompress(res.terrain_gz))["patches"]
-    assert [p.get("overview") for p in first] == [True] and first[0]["hs"] and not first[0]["rgb"]
-    assert res.terrain_report["statuses"]["ortho"]["status"] == "AREA_NOT_SELECTED"
+    assert [p.get("overview") for p in first] == [True] and first[0]["hs"] and first[0]["rgb"] and first[0]["a"]
+    assert first[0]["texture"] == "ortho" and first[0]["ortho"] == ["orthomosaic.tif"]
+    assert res.terrain_report["statuses"]["ortho"]["status"] == "LOADED"
     a = audit(res)
     hole = a.loc["FXDH2604"]  # no measured elevation -> DEM-derived, now in absolute 3D
     assert hole["Elevation_Source"] == "DEM_DERIVED" and hole["Included_Absolute_3D"]
@@ -149,17 +150,19 @@ def test_dem_and_ortho_from_the_master_folder_and_dem_derived_elevation():
     assert rep["vertical"][0]["status"] == "CONSISTENT_WITH_MEASURED_COLLARS"
     total = sum(len(v) for k, v in files.items())
     b0 = con.range_bytes
-    assert 0 < b0 < total  # windowed, decimated reads - never the whole raster (Generate)
+    # windowed, decimated reads, each range read once (these 0.5 MB fixtures fit in one read chunk; the 1.3 GB
+    # production-shape DEM of test_v51_dem checks the "never the whole raster" bound)
+    assert 0 < b0 <= total
     area = next(a_ for g in rep["groups"] for a_ in g.get("areas") or [])
     res = terrain_update(con, res.retained, area=area, model=res)  # the area selected in the page
     assert res.ok and res.summary["terrain_texture_used"] == ["orthomosaic.tif"]
     allp = json.loads(gzip.decompress(res.terrain_gz))["patches"]
     patches = [p for p in allp if not p.get("overview")]
     ov = [p for p in allp if p.get("overview")]  # v4.6: ~20 m project overview around the area patch
-    assert len(ov) == 1 and ov[0]["cell"] >= 20 and ov[0]["hs"] and not ov[0]["rgb"]
+    assert len(ov) == 1 and ov[0]["cell"] >= 20 and ov[0]["hs"] and ov[0]["rgb"]  # v5.2: overview draped too
     assert len(patches) == 1 and not patches[0]["flat"] and patches[0]["rgb"] and patches[0]["hs"]
     assert patches[0]["label"] and 1240 < patches[0]["z_min"] < patches[0]["z_max"] < 1270
-    assert 0 < con.range_bytes - b0 < total  # the area load: again windowed reads only
+    assert 0 < con.range_bytes - b0 <= total  # the area load: again windowed reads, each range once
     payload_holes = {h["id"]: h for h in json.loads(gzip.decompress(res.payload_gz))["holes"]}
     assert payload_holes["FXDH2604"]["zsrc"] == "DEM_DERIVED"
 
@@ -237,7 +240,7 @@ def test_no_overlap_and_unsupported_formats():
     r = build_terrain(con, files, _collars(), {"status": "STATED_IN_SOURCE", "epsg": 32648})
     st = {x["name"]: x for x in r.rasters}
     assert st["dem.tif"]["alignment"] == "NO_OVERLAP"
-    assert st["survey_block.ecw"]["status"] == "DRIVER_UNAVAILABLE" and "GeoTIFF" in st["survey_block.ecw"]["note"]
+    assert st["survey_block.ecw"]["status"] == "ECW_DECODER_UNAVAILABLE" and "GeoTIFF" in st["survey_block.ecw"]["note"]
     assert {o["kind"] for o in r.other_files} == {"point_cloud", "vector"} and r.status == "NOT_ALIGNED"
 
 

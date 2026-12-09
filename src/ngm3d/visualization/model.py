@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from .. import TEMPLATE_ID, config
+from ..parsers.values import unit_factor
 
 PAYLOAD_SCHEMA = 1
 
@@ -130,6 +131,10 @@ def build_payload(tables: dict[str, pd.DataFrame], meta: dict[str, Any]) -> dict
     elements_meta = []
     value_block: dict[str, list] = {}
     lod_block: dict[str, list] = {}
+    # v5.2: the original unit of each value (assay-bar hover: original and normalised value). One list of
+    # units per element; a per-reading unit code only for an element read in more than one unit.
+    unit_block: dict[str, list] = {}
+    has_units = "Original_Unit" in vals.columns
     for _, s in order.iterrows():
         el = s["Element"]
         g = vals[vals["Element"] == el]
@@ -145,10 +150,22 @@ def build_payload(tables: dict[str, pd.DataFrame], meta: dict[str, Any]) -> dict
             continue
         value_block[el] = arr
         lod_block[el] = sorted(lod)
+        units: list[str] = []
+        if has_units and len(g):
+            ucol = g["Original_Unit"].astype(str)
+            units = sorted(set(ucol))
+            if len(units) > 1:
+                code = {u: k for k, u in enumerate(units)}
+                ub: list = [None] * n
+                for uid, u in zip(g["Reading_UID"], ucol):
+                    ub[uid_pos[uid]] = code[u]
+                unit_block[el] = ub
+            del ucol
         elements_meta.append({"id": el, "type": s["Analyte_Type"], "valid": int(s["Valid_Count"]),
                               "lod": int(s["LOD_Count"]), "min": _sig(s["Min"]), "max": _sig(s["Max"]),
                               "median": _sig(s["Median"]), "p90": _sig(s.get("P90")), "p95": _sig(s.get("P95")),
-                              "p99": _sig(s.get("P99"))})
+                              "p99": _sig(s.get("P99")), "units": units,
+                              "unit_factors": [unit_factor(u) for u in units]})
 
     stats_records = json.loads(stats.to_json(orient="records")) if len(stats) else []
     return {
@@ -163,6 +180,7 @@ def build_payload(tables: dict[str, pd.DataFrame], meta: dict[str, Any]) -> dict
         "readings": readings_block,
         "values": value_block,
         "lod": lod_block,
+        "units": unit_block,
         "stats": stats_records,
         "completeness": json.loads(comp.to_json(orient="records")) if len(comp) else [],
         "audit": audit_records(audit),

@@ -70,7 +70,8 @@ def test_production_shape_dem_is_inspected_first_survives_and_is_loaded(tcfg):
     assert 1200 < smp["p2"] < smp["p98"] < 1400
     # the ECW is rejected before any read, with the conversion it needs - never "resource budget exceeded"
     ecw = st[ps.ECW_NAME]
-    assert ecw["status"] == "DRIVER_UNAVAILABLE" and ecw["bytes_read_mb"] == 0
+    assert ecw["status"] == "ECW_DECODER_UNAVAILABLE" and ecw["bytes_read_mb"] == 0
+    assert ecw["ecw"]["driver_registered"] is False and ecw["ecw"]["decode_verified"] is False
     assert ecw["conversion"]["code"] == "ORTHOPHOTO_CONVERSION_REQUIRED"
     # derived products by name are never opened
     derived = [r for r in tr["rasters"] if "FeOx" in r["name"] or "geology" in r["name"]]
@@ -101,18 +102,31 @@ def test_production_shape_dem_is_inspected_first_survives_and_is_loaded(tcfg):
     for name, b in tr["budgets"].items():
         assert b["budget_mb"] is None or b["used_mb"] <= b["budget_mb"], name
     assert tr["budgets"]["dem_terrain"]["used_mb"] > 0 and tr["budgets"]["collar_sampling"]["used_mb"] > 0
-    # statuses: DEM loaded, orthophoto on area selection, collar elevations recovered, unified 3D with terrain
+    # statuses: DEM loaded, orthophoto draped on the overview (v5.2), collar elevations recovered, unified 3D
     sx = s["statuses"]
     assert sx["dem"]["status"] == "LOADED" and sx["collar_elevation"]["status"] == "RECOVERED"
-    assert sx["ortho"]["status"] == "AREA_NOT_SELECTED" and sx["unified"]["status"] == "MODEL_READY_WITH_TERRAIN"
-    assert s["run_status"] == "SUCCESS"
+    assert sx["ortho"]["status"] == "LOADED" and sx["unified"]["status"] == "MODEL_READY_WITH_TERRAIN"
+    assert sx["unified"]["texture"] == "ORTHOPHOTO" and patches[0]["texture"] == "ortho" and patches[0]["rgb"]
+    assert patches[0]["coverage_texture"] > 0 and tr["budgets"]["ortho_texture"]["requests"] > 0
+    al = tr["alignment"]
+    assert al and al[0]["checks"]["crs"]["ok"] and al[0]["checks"]["orientation"]["north_up"] is True
+    assert al[0]["checks"]["rgb_bands"]["bands"] >= 3 and al[0]["checks"]["terrain"]["patches"] == ["OV"]
+    assert s["run_status"] == "COMPLETE_SUCCESS" and s["run_label"] == "COMPLETE_SUCCESS"
+    assert sx["pxrf"]["status"] == "PXRF_READY" and sx["assay_graph"]["status"] == "ASSAY_GRAPH_READY"
     cand = tr["dem_candidates"][0]
     assert cand["name"] == ps.DEM_NAME and cand["decision"] == "SELECTED" and cand["first_failed"] is None
     assert cand["layout"] == "STRIPED" and cand["size_mb"] > 1200 and cand["bytes_read_mb"] > 0
     stg = stages(res)
     assert stg["E"]["status"] == "DONE" and stg["G"]["status"] == "DONE"
-    assert stg["F"]["status"] == "SKIPPED" and stg["F"]["reason"]
+    assert stg["F"]["status"] == "DONE"  # v5.2: the orthophoto is draped on the overview at Generate
     assert all(x["status"] != "NOT_NEEDED" for x in stg.values())
+    # v5.2: the eight stages in dependency order, all completed, DEM and orthophoto before pXRF
+    rs = res.run_stages["stages"]
+    assert [x["key"] for x in rs] == ["discovery", "collars", "dem", "ortho", "geometry", "pxrf", "unified",
+                                      "validation"]
+    assert all(x["state"] == "COMPLETED" for x in rs), [(x["key"], x["state"], x["reason"]) for x in rs]
+    assert [x["key"] for x in sorted(rs, key=lambda x: x["order"])] == [x["key"] for x in rs]
+    assert res.run_stages["finished"] and not res.run_stages["concurrent"]
     dem_step = next(x for x in res.discovery["steps"] if x["key"] == "dem")
     assert dem_step["outcome"] == "LOADED" and dem_step["count"] >= 1
 

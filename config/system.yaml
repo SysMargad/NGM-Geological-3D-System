@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 5.1.0
+engine_version: 5.2.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -272,6 +272,11 @@ terrain:
   pointcloud_extensions: [".las", ".laz"]
   # Formats whose GDAL driver is proprietary and absent from the open-source build used here.
   unsupported_formats: {".ecw": "ECW (ERDAS ECW/JP2 SDK, proprietary)", ".sid": "MrSID (LizardTech SDK, proprietary)"}
+  # v5.2 ECW: decoded natively only when the authorised Hexagon ECW/JP2 SDK is in the image, a non-project sample
+  # decodes (env NGM_ECW_VERIFY_SAMPLE) and the operator declares the server licence (env NGM_ECW_SERVER_LICENCE).
+  # Otherwise ECW_DECODER_UNAVAILABLE / ECW_LICENCE_REQUIRED and the ECW is never opened; a COG equivalent
+  # converted once (docs/ecw_conversion.md) is preferred automatically. SDK cache limit for windowed reads (MB):
+  ecw_cache_mb: 32
   # Name/folder words: a hint only - every raster's content is checked (bands, data type, values).
   role_keywords:
     hillshade: ["hillshade", "hill shade", "hs", "shaded relief", "shade", "relief"]

@@ -143,16 +143,22 @@ def test_no_drilling_folder_falls_back_to_a_full_scan():
 @pytest.mark.parametrize("wrap", [lambda f: f, master], ids=["acquisition", "master"])
 def test_large_acquisition_folder_reads_only_the_drilling_data(wrap, baseline):
     con = Mem("Project", wrap(acquisition()))
-    seen = []
-    res = process(con, req(), on_model=lambda r: seen.append((list(con.fetched), list(con.ranged), counts(r))))
-    assert res.ok and res.summary["run_status"] == "SUCCESS", res.message
+    at: dict[str, tuple] = {}
+
+    def progress(stage, detail):  # what had been downloaded / range-read when each stage started
+        at.setdefault(stage, (list(con.fetched), list(con.ranged)))
+    res = process(con, req(), progress=progress)
+    assert res.ok and res.summary["run_status"] == "COMPLETE_SUCCESS", res.message
     assert counts(res) == baseline  # same model as the drilling folder linked directly
-    fetched_before, ranged_before, early = seen[0]
-    assert fetched_before and all("9. Drilling/" in p for p in fetched_before)  # nothing else downloaded
-    assert ranged_before == []  # the model was published before any raster was read
-    assert early["holes_collar"] == baseline["holes_collar"] and early["readings_total"] == baseline["readings_total"]
-    assert early["holes_absolute_3d"] == 5 and early["collars_dem_derived"] == 0  # DEM-derived elevation comes with terrain
-    assert set(con.fetched) == set(fetched_before)  # terrain reads ranges only, never whole files
+    fetched = list(con.fetched)
+    assert fetched and all("9. Drilling/" in p for p in fetched)  # nothing else downloaded
+    # v5.2 order: the collar tables, then the DEM / orthophoto (ranges), then the pXRF tables
+    f_dem, r_dem = at["terrain_inspect"]
+    assert f_dem and all("collar" in p.lower() or "survey" in p.lower() for p in f_dem) and r_dem == []
+    f_pxrf, r_pxrf = at["read_tables"]
+    assert {p.rsplit("/", 1)[-1] for p in r_pxrf} == {"dem.tif", "orthomosaic.tif"} and f_pxrf == f_dem
+    assert res.summary["collars_dem_derived"] == 1  # applied once, in the one model build
+    assert set(con.fetched) == set(fetched)  # terrain reads ranges only, never whole files
     assert {p.rsplit("/", 1)[-1] for p in con.ranged} == {"dem.tif", "orthomosaic.tif"}  # FeOx never opened
     plan = res.discovery["plan"]
     assert plan["mode"] == "targeted" and len([p for p in plan["other_topics"] if p != "Reports"]) == 5
@@ -160,20 +166,26 @@ def test_large_acquisition_folder_reads_only_the_drilling_data(wrap, baseline):
     assert not any("Geochemistry" in p or "Geophysics" in p or "Trenching" in p for p in files)
 
 
-def test_terrain_is_searched_after_the_model(baseline):
+def test_v52_terrain_is_read_after_the_collars_and_before_pxrf(baseline):
     con = Mem("1. Geological Data Acquisition", acquisition())
     stages: list[str] = []
     marks = []
     res = process(con, req(), progress=lambda s, d: stages.append(s), on_model=lambda r: marks.append(len(stages)))
-    assert stages.index("build_model") < marks[0] <= stages.index("terrain_search")
+    first = {s: stages.index(s) for s in dict.fromkeys(stages)}
+    order = ["discover_drillholes", "terrain_search", "read_collars", "normalise_collars", "terrain_inspect",
+             "terrain_elevations", "terrain_dem", "terrain_ortho", "build_geometry", "read_tables", "normalise",
+             "qaqc_xyz", "build_model"]
+    assert [first[s] for s in order] == sorted(first[s] for s in order), stages
+    assert marks == []  # the model is built once, with its terrain - no drillhole-only model first
     rep = {s["key"]: s for s in res.diagnostic["stages"]}
-    # v5.1: the orthophoto is draped when an area is selected - F says so (SKIPPED + reason), never NOT_NEEDED
-    assert set(rep) == set("ABCDEFG") and all(s["status"] == "DONE" for k, s in rep.items() if k != "F")
-    assert rep["F"]["status"] == "SKIPPED" and "selected area" in rep["F"]["reason"]
+    assert set(rep) == set("ABCDEFG") and all(s["status"] == "DONE" for s in rep.values()), rep
     assert rep["D"]["files"] >= 3 and rep["B"]["files"] >= 8
     tl = res.discovery["terrain_listing"]
     assert tl["kept"] == 3  # dem, ortho, FeOx: photos and the GPS table are not terrain files
     assert res.summary["terrain_status"] == "READY" and res.summary["collars_dem_derived"] == 1
+    rs = {x["key"]: x for x in res.run_stages["stages"]}
+    assert all(x["state"] == "COMPLETED" for x in rs.values()), [(k, x["state"], x["reason"]) for k, x in rs.items()]
+    assert rs["dem"]["order"] < rs["geometry"]["order"] < rs["pxrf"]["order"] < rs["unified"]["order"]
 
 
 # ----------------------------------------------------------------------------- Drive: requests and photo folders
@@ -224,10 +236,14 @@ def test_requests_before_the_first_model_v43_scope_vs_v44(paged):
 
     svc, con = paged("1. Geological Data Acquisition", files)
     at_model = {}
-    res = process(con, ProcessRequest(source_url=URL),
-                  on_model=lambda r: at_model.update(lists=len(_requests(svc, "list")),
-                                                     media=len(_requests(svc, "get_media"))
-                                                     + len(_requests(svc, "export_media"))))
+
+    def progress(stage, detail):  # v5.2: the model is built once, after the terrain - measured when it starts
+        if stage == "build_model" and not at_model:
+            # table downloads only: the DEM / orthophoto range reads now come before the model (v5.2)
+            tables = [c for c in _requests(svc) if c[0] in ("get_media", "export_media")
+                      and not svc.path_of.get(c[1].get("fileId"), "").lower().endswith((".tif", ".tiff"))]
+            at_model.update(lists=len(_requests(svc, "list")), media=len(tables))
+    res = process(con, ProcessRequest(source_url=URL), progress=progress)
     assert res.ok and res.summary["holes_absolute_3d"] == 6
     assert at_model["lists"] < v43_lists / 2, (at_model, v43_lists)
     assert at_model["media"] < v43_tables, (at_model, v43_tables)

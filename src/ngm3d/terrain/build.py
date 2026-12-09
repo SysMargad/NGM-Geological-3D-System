@@ -78,6 +78,9 @@ class TerrainResult:
     collar_elevations: list[dict[str, Any]] = field(default_factory=list)
     budgets: dict[str, dict[str, Any]] = field(default_factory=dict)
     statuses: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # v5.2: orthophoto / DEM alignment checks of every draped orthophoto, and this server's ECW decoding state
+    alignment: list[dict[str, Any]] = field(default_factory=list)
+    ecw: dict[str, Any] = field(default_factory=dict)
 
     def report(self) -> dict[str, Any]:
         """Everything except the grids (for the terrain source report)."""
@@ -91,7 +94,7 @@ class TerrainResult:
                 "dem_choices": self.dem_choices, "crs_suggestions": self.crs_suggestions,
                 "dem_diagnosis": self.dem_diagnosis, "selection": self.selection,
                 "dem_candidates": self.dem_candidates, "collar_elevations": self.collar_elevations,
-                "budgets": self.budgets, "statuses": self.statuses}
+                "budgets": self.budgets, "statuses": self.statuses, "alignment": self.alignment, "ecw": self.ecw}
 
     def payload(self) -> dict[str, Any]:
         return {"status": self.status, "patches": self.patches}
@@ -342,10 +345,13 @@ def _conversion(f: SourceFile, nrole: str | None, why: str) -> dict[str, Any]:
     the user's approval."""
     ortho = nrole == "ortho" or nrole is None
     code = "ORTHOPHOTO_CONVERSION_REQUIRED" if ortho else "DEM_CONVERSION_REQUIRED"
-    cmd = ("gdal_translate -of COG -co COMPRESS=JPEG -co QUALITY=90 -co BLOCKSIZE=512 -co OVERVIEWS=AUTO "
-           "input output_COG.tif" if ortho else
-           "gdal_translate -of COG -co COMPRESS=DEFLATE -co PREDICTOR=3 -co BLOCKSIZE=512 -co OVERVIEWS=AUTO "
-           "-co RESAMPLING=AVERAGE input output_COG.tif")
+    # v5.2: the copy keeps the original's name stem, so the next run finds it as the COG equivalent by itself
+    stem = re.sub(r"\.[A-Za-z0-9]+$", "", f.name or "input")
+    out = f"{stem}_RGB_COG.tif" if ortho else f"{stem}_COG.tif"
+    cmd = (f'gdal_translate -of COG -co COMPRESS=JPEG -co QUALITY=90 -co BLOCKSIZE=512 -co OVERVIEWS=AUTO '
+           f'-co BIGTIFF=YES -b 1 -b 2 -b 3 "{f.name}" "{out}"' if ortho else
+           f'gdal_translate -of COG -co COMPRESS=DEFLATE -co PREDICTOR=3 -co BLOCKSIZE=512 -co OVERVIEWS=AUTO '
+           f'-co RESAMPLING=AVERAGE -co BIGTIFF=YES "{f.name}" "{out}"')
     return {"code": code, "format": why, "command": cmd,
             "note": "convert in an authorised cloud environment with a GDAL build that has this driver, then put "
                     "the Cloud Optimized GeoTIFF next to the original (only with your approval) - it is used "
@@ -524,6 +530,25 @@ class _Builder:
                                                       "or orthophoto) - not opened")
             return row
         why = unsupported_format(f)
+        if f.name.lower().endswith(".ecw"):
+            # v5.2: ECW is decoded natively only with the SDK driver, a verified decode and a declared server
+            # licence (capability.ecw_capability); otherwise it is not opened and needs its approved COG
+            from .capability import ecw_capability
+
+            cap = ecw_capability()
+            row["ecw"] = {k: cap.get(k) for k in ("status", "driver_registered", "decode_verified", "licence")}
+            if cap.get("status") != "ECW_NATIVE_AVAILABLE":
+                conv = _conversion(f, nrole, why or "ECW (ERDAS ECW/JP2 SDK, proprietary)")
+                code = cap.get("status") or "ECW_DECODER_UNAVAILABLE"
+                row.update(status=code, conversion=conv,
+                           note=f"{code}: {cap.get('verify_detail') or ''} - not opened (0 bytes read). "
+                                f"{conv['code']}: convert it once to a Cloud Optimized GeoTIFF in an authorised "
+                                f"cloud environment ({conv['command']}; docs/ecw_conversion.md) - {conv['note']}.")
+                return row
+            import os
+
+            os.environ.setdefault("ECW_CACHE_MAXMEM", str(int(cap.get("cache_max_mb") or 32) * 1048576))
+            why = None  # native, bounded: opened like any raster (windowed / overview decoding only)
         if why:
             # v5.1: rejected BEFORE any read (no bytes, no inspection slot): the conversion it needs
             conv = _conversion(f, nrole, why)
@@ -551,6 +576,7 @@ class _Builder:
                         except Exception:  # an unreadable .prj is reported, never guessed
                             crs = None
                 georef = not ds.transform.is_identity
+                row["north_up"] = bool(georef and ds.transform.b == 0 and ds.transform.d == 0)
                 row["res"] = round(abs(ds.res[0]), 4) if georef else None
                 row["bounds"] = [round(float(b), 3) for b in ds.bounds] if georef else None
                 row["crs"] = _crs_label(crs)
@@ -1017,6 +1043,7 @@ class _Builder:
 
         self._resolve_repository(collar_crs)
         _prefer_optimised(res.rasters)
+        _prefer_cog_equivalent(res.rasters)
         usable = [r for r in res.rasters if r["status"] == "OK" and r["role"] and r["alignment"] in ALIGNED
                   and r["collars_in_bounds"] > 0
                   and not (r.get("repository_match") in ("spatial", "similar") and not r.get("collars_valid"))]
@@ -1271,6 +1298,8 @@ class _Builder:
             for r in usable:
                 if r["name"] in ov["dem"] and "terrain geometry" not in r["used_for"]:
                     r["used_for"].append("terrain geometry")
+                if r["name"] in ov["ortho"] and "terrain texture" not in r["used_for"]:
+                    r["used_for"].append("terrain texture")
 
     def _overview(self, usable: list[dict], pts, collar_crs, unit: float, plan: dict[str, Any]) -> dict | None:
         """Project overview terrain (v4.6; v5.1 read FIRST, the lightweight surface of Generate): the DEM around
@@ -1326,18 +1355,50 @@ class _Builder:
         zmin, zmax = float(np.nanmin(z)), float(np.nanmax(z))
         hs = _hillshade(z, cell / unit if unit != 1 else cell)
         finite = np.isfinite(z)
+        # v5.2: the RGB orthophoto is draped on the overview at Generate (actual colours, same grid; detail on area
+        # selection) - only when the memory headroom allows it and under the orthophoto texture read budget
+        tex_used: list[str] = []
+        rgb = self._overview_texture(usable, (x0, y0, x1, y1), Affine(cell, 0, x0, 0, -cell, y1), (ny, nx),
+                                     collar_crs, plan, tex_used, notes)
         return {
             "id": "OV", "overview": True, "label": "Overview", "holes": sorted(p[0] for p in pts),
             "x0": x0 + cell / 2, "y0": y1 - cell / 2, "cell": cell, "nx": nx, "ny": ny, "flat": False, "flat_z": None,
-            "dem": used, "dem_role": best[0]["role"], "ortho": [], "texture": None,
-            "coverage_dem": round(float(finite.mean()), 3), "coverage_texture": 0.0, "notes": notes,
-            "z_min": round(zmin, 2), "z_max": round(zmax, 2), "_z": z, "_hs": hs}
+            "dem": used, "dem_role": best[0]["role"], "ortho": tex_used, "texture": "ortho" if tex_used else None,
+            "coverage_dem": round(float(finite.mean()), 3),
+            "coverage_texture": round(float(np.isfinite(rgb[0]).mean()), 3) if rgb is not None else 0.0,
+            "notes": notes, "z_min": round(zmin, 2), "z_max": round(zmax, 2), "_z": z, "_hs": hs, "_rgb": rgb}
+
+    def _overview_texture(self, usable: list[dict], aoi, transform, shape, collar_crs, plan: dict[str, Any],
+                          used: list[str], notes: list[str]):
+        """The orthophoto on the overview grid (RGB values as colours only - never elevations), or None."""
+        orthos = [r for r in usable if r["role"] == "ortho"]
+        if not orthos or not bool(self.cfg.get("overview_texture", True)):
+            return None
+        need_mb = TEXTURE_BYTES_PER_CELL * shape[0] * shape[1] / 1048576
+        lim, rss = plan.get("limit_mb"), memory_mb()[0]
+        if lim is not None and rss is not None:
+            head = lim - rss - float(plan.get("gdal_cache_mb") or 0) - float(self.cfg.get("memory_reserve_mb", 24))
+            if head < need_mb:
+                for r in orthos:
+                    r["note"] = (r.get("note") + "; " if r.get("note") else "") + \
+                        f"MEMORY_LIMIT: not draped on the overview - {need_mb:.0f} MB needed, {max(0.0, head):.0f} MB free"
+                self.res.hints.append(f"Orthophoto not draped on the overview terrain: {need_mb:.0f} MB needed, "
+                                      f"{max(0.0, head):.0f} MB of memory headroom (elevation colours shown instead).")
+                return None
+        best = sorted(orthos, key=lambda r: (-int(r.get("collars_in_bounds") or 0),
+                                             (r.get("layout") or {}).get("range_reads") != "efficient",
+                                             self.meta[r["file_id"]]["res"]))
+        self.phase("terrain_ortho")
+        self.progress("overview texture")
+        with self.budget.purpose("ortho_texture"):
+            return self.mosaic([r["file_id"] for r in best], aoi, transform, shape, collar_crs, "rgb", used, notes)
 
     @staticmethod
     def _mask_under(ov: dict, areas: list[dict]) -> None:
         """Overview cells under a detailed patch are left empty (no overlapping surfaces); grids serialised."""
         z, cell, nx, ny = ov.pop("_z"), ov["cell"], ov["nx"], ov["ny"]
         hs = ov.pop("_hs")
+        rgb = ov.pop("_rgb", None)
         x0, y1 = ov["x0"] - cell / 2, ov["y0"] + cell / 2
         cols = x0 + (np.arange(nx) + 0.5) * cell
         rows = y1 - (np.arange(ny) + 0.5) * cell
@@ -1349,9 +1410,15 @@ class _Builder:
             ic = (cols > left + cell) & (cols < right - cell)
             ir = (rows > bottom + cell) & (rows < top - cell)
             z[np.ix_(ir, ic)] = np.nan
+            if rgb is not None:
+                rgb[:, ir[:, None] & ic[None, :]] = np.nan
         finite = np.isfinite(z)
         ov["z"] = [round(float(v), 2) if ok else None for v, ok in zip(z.ravel(), finite.ravel())]
         ov["rgb"], ov["a"], ov["hs"] = None, None, _b64(hs)
+        if rgb is not None:
+            ok = np.isfinite(rgb[0]) & finite
+            ov["rgb"] = _b64(np.nan_to_num(np.moveaxis(rgb, 0, -1), nan=0).clip(0, 255).round())
+            ov["a"] = _b64(ok.astype("uint8") * 255)
 
     def _memory_stop(self, usable: list[dict], plan: dict[str, Any]) -> None:
         """Not enough memory for any terrain grid: report it on every usable raster (RESOURCE_LIMIT)."""
@@ -1375,6 +1442,11 @@ class _Builder:
         res.dem_candidates = dem_candidates(res.rasters, int(self.cfg.get("dem_candidates_reported", 8)))
         self._collar_report()
         res.statuses = terrain_statuses(res)
+        res.alignment = ortho_alignment(res)
+        if any(r["name"].lower().endswith(".ecw") for r in res.rasters):
+            from .capability import ecw_capability
+
+            res.ecw = {k: v for k, v in ecw_capability().items() if k != "cache_max_mb"}
         self.rio.close()
         return res
 
@@ -1443,6 +1515,75 @@ def _prefer_optimised(rasters: list[dict[str, Any]]) -> None:
         if alt is not None and alt is not r and (r.get("layout") or {}).get("range_reads") != "efficient":
             r.update(status="SUPERSEDED_BY_OPTIMISED", note=f"the optimised copy {alt['name']} (tiled, overviews) is "
                                                             "read instead of this file")
+
+
+_COG_NOISE = re.compile(r"(cog|cloud|optimi[sz]ed|rgb|ortho(?:photo|mosaic|image)?|mosaic|converted|jpeg|"
+                        r"deflate|lzw|tif+|ecw|v\d+|\d{1,2}cm|final)", re.I)
+
+
+def _cog_key(name: str) -> str:
+    """Name stem without format / product words: "<P>_Orthophoto.ecw" and "<P>_Orthophoto_RGB_COG.tif" match."""
+    stem = re.sub(r"\.(tif|tiff|ecw|jp2|img|vrt)$", "", (name or "").strip(), flags=re.I)
+    return re.sub(r"[^a-z0-9]+", "", _COG_NOISE.sub(" ", stem).lower())
+
+
+def _prefer_cog_equivalent(rasters: list[dict[str, Any]]) -> None:
+    """v5.2: a Cloud Optimized GeoTIFF equivalent of an ECW orthophoto (converted ONCE in an authorised cloud environment
+    and placed in Drive with the user's approval - docs/ecw_conversion.md) is used instead of the ECW - also when native ECW decoding is
+    available. Equivalence needs the same name stem (format / product words removed) and a COG that passed the
+    RGB content check; the ECW is listed (SUPERSEDED_BY_COG), never converted again."""
+    cogs = [r for r in rasters if r.get("status") == "OK" and r.get("role") == "ortho"
+            and (r.get("layout") or {}).get("range_reads") == "efficient"]
+    for r in rasters:
+        if not r["name"].lower().endswith(".ecw") or r.get("status") == "SUPERSEDED_BY_COG":
+            continue
+        key = _cog_key(r["name"])
+        alt = next((c for c in cogs if key and _cog_key(c["name"]) == key), None)
+        if alt is None:
+            continue
+        r.update(status="SUPERSEDED_BY_COG", role="", note=f"its Cloud Optimized GeoTIFF equivalent {alt['name']} "
+                                                            "(same name stem; RGB content and range-read layout "
+                                                            "checked) is used instead - this ECW is not opened and "
+                                                            "not converted")
+        alt["equivalent_of"] = r["name"]
+
+
+def ortho_alignment(res: "TerrainResult") -> list[dict[str, Any]]:
+    """v5.2: alignment of each draped orthophoto with the DEM terrain - CRS, extent, pixel size, dimensions,
+    RGB bands, NoData / alpha, overlap, orientation and the terrain patch it is draped on (checks only)."""
+    dems = [r for r in res.rasters if "terrain geometry" in (r.get("used_for") or [])]
+    out = []
+    for r in res.rasters:
+        if "terrain texture" not in (r.get("used_for") or []) or r.get("role") != "ortho":
+            continue
+        d = dems[0] if dems else {}
+        rb, db = r.get("bounds"), d.get("bounds")
+        overlap = None
+        if rb and db and r.get("crs") == d.get("crs"):
+            w = max(0.0, min(rb[2], db[2]) - max(rb[0], db[0]))
+            h = max(0.0, min(rb[3], db[3]) - max(rb[1], db[1]))
+            area = (rb[2] - rb[0]) * (rb[3] - rb[1])
+            overlap = round(w * h / area, 3) if area > 0 else None
+        patches = [p for p in res.patches if r["name"] in (p.get("ortho") or [])]
+        cov = [p.get("coverage_texture") for p in patches if p.get("coverage_texture") is not None]
+        checks = {
+            "crs": {"ok": bool(r.get("crs")) and r.get("alignment") in ALIGNED, "ortho": r.get("crs"),
+                    "dem": d.get("crs"), "mode": r.get("alignment")},
+            "extent": {"ok": overlap is None or overlap > 0, "ortho": rb, "dem": db, "overlap_of_ortho": overlap},
+            "pixel_size": {"ok": bool(r.get("res")), "ortho_m": r.get("res"), "dem_m": d.get("res"),
+                           "drape_cell_m": [round(p["cell"], 3) for p in patches]},
+            "dimensions": {"ok": bool(r.get("width") and r.get("height")), "width": r.get("width"),
+                           "height": r.get("height")},
+            "rgb_bands": {"ok": (r.get("bands") or 0) >= 3 and r.get("content") in ("rgb", "rgb_like", "rgba", "rgb_alpha")
+                          or (r.get("bands") or 0) >= 3, "bands": r.get("bands"), "dtype": r.get("dtype"),
+                          "content": r.get("content")},
+            "nodata_alpha": {"ok": True, "nodata": r.get("nodata"), "alpha": (r.get("bands") or 0) >= 4},
+            "overlap": {"ok": bool(cov) and max(cov) > 0, "texture_coverage": cov},
+            "orientation": {"ok": r.get("north_up", True), "north_up": r.get("north_up")},
+            "terrain": {"ok": bool(patches), "patches": [p["id"] for p in patches]}}
+        out.append({"file": r["name"], "dem": d.get("name"), "ok": all(c["ok"] for c in checks.values()),
+                    "checks": checks})
+    return out
 
 
 def early_footprints(connector, files: list[SourceFile], candidates: list[SourceFile],
@@ -1514,9 +1655,10 @@ DEM_CHECKS = ("listed", "format", "inspected", "access", "read_budget", "opened"
               "terrain_read")
 BUDGET_PURPOSES = ("dem_inspect", "collar_sampling", "dem_terrain", "ortho_inspect", "ortho_texture")
 COLLAR_STATUSES = ("NOT_NEEDED", "RECOVERED", "PARTIAL", "NOT_RECOVERED", "NOT_CHECKED")
-STATUS_EXTRA = ("COLLARS_ONLY", "AREA_NOT_SELECTED", "ORTHOPHOTO_CONVERSION_REQUIRED")
+STATUS_EXTRA = ("COLLARS_ONLY", "AREA_NOT_SELECTED", "ORTHOPHOTO_CONVERSION_REQUIRED", "ECW_DECODER_UNAVAILABLE",
+                "ECW_LICENCE_REQUIRED", "SUPERSEDED_BY_COG", "MEMORY_LIMIT")
 _NOT_CHOSEN = ("NOT_SELECTED_AUTO", "NOT_SELECTED_BY_USER", "AMBIGUOUS_PROJECT_MATCH", "SUPERSEDED_BY_OPTIMISED",
-               "IGNORED_BY_USER")
+               "IGNORED_BY_USER", "SUPERSEDED_BY_COG")
 _LIMITS = ("READ_BUDGET_EXCEEDED", "TIME_LIMIT", "WINDOW_TOO_LARGE")
 
 
@@ -1542,7 +1684,7 @@ def _dem_checks(r: dict[str, Any], other_used: bool = False) -> list[dict[str, A
     def add(key: str, status: str, detail: str = "") -> None:
         out.append({"check": key, "status": status, "detail": detail})
     add("listed", "OK", str(r.get("source") or ""))
-    if st in ("DRIVER_UNAVAILABLE", "RUNTIME_UNSUPPORTED"):
+    if st in ("DRIVER_UNAVAILABLE", "RUNTIME_UNSUPPORTED") + ECW_BLOCKED:
         add("format", "FAILED", note or st)
         return out
     if st == "DERIVED_PRODUCT" and not r.get("content"):
@@ -1674,7 +1816,7 @@ def terrain_statuses(res: TerrainResult, collars: pd.DataFrame | None = None) ->
     elif any("collar elevation" in (r.get("used_for") or []) for r in dem_rows):
         dem["status"] = "COLLARS_ONLY"
     orows = [r for r in rows if raster_role(r) == "ortho" or (r.get("conversion") or {}).get("code") ==
-             "ORTHOPHOTO_CONVERSION_REQUIRED"]
+             "ORTHOPHOTO_CONVERSION_REQUIRED" or r.get("status") == "SUPERSEDED_BY_COG"]
     tex = [r for r in orows if "terrain texture" in (r.get("used_for") or [])]
     conv = [r for r in orows if (r.get("conversion") or {}).get("code") == "ORTHOPHOTO_CONVERSION_REQUIRED"]
     ok_ortho = [r for r in orows if r.get("role") == "ortho" and r.get("status") == "OK"]
@@ -1685,9 +1827,12 @@ def terrain_statuses(res: TerrainResult, collars: pd.DataFrame | None = None) ->
         ortho = {"status": "AREA_NOT_SELECTED", "file": ok_ortho[0]["name"],
                  "reason": "the orthophoto is draped on the detailed terrain of a selected area"}
     elif conv:
-        ortho = {"status": "ORTHOPHOTO_CONVERSION_REQUIRED", "file": conv[0]["name"],
-                 "reason": conv[0]["conversion"]["format"] + " - convert to a Cloud Optimized GeoTIFF: "
-                           + conv[0]["conversion"]["command"]}
+        # v5.2: the ECW's own decoder status (ECW_DECODER_UNAVAILABLE / ECW_LICENCE_REQUIRED), with the conversion
+        c0 = conv[0]
+        code = c0.get("status") if c0.get("status") in ECW_BLOCKED else "ORTHOPHOTO_CONVERSION_REQUIRED"
+        ortho = {"status": code, "file": c0["name"], "conversion": c0["conversion"]["code"],
+                 "reason": c0["conversion"]["format"] + " - convert it once to a Cloud Optimized GeoTIFF in an "
+                           "authorised cloud environment (docs/ecw_conversion.md): " + c0["conversion"]["command"]}
     else:
         out = category_outcome(orows, searched=True, search_complete=True)
         ortho = {"status": out, "file": orows[0]["name"] if orows else None,
@@ -1827,6 +1972,7 @@ def _hillshade(z: np.ndarray, cell: float, azimuth: float = 315.0, altitude: flo
 # kill that would also lose the drillhole model. A smaller grid is a coarser terrain, never a fake one.
 GRID_BYTES_PER_CELL = 160  # z + RGB float32 grids, reprojection sources, mask, float64 hillshade, JSON lists
 MIN_GRID = 64
+TEXTURE_BYTES_PER_CELL = 48  # v5.2 overview drape: RGB float32 window + reprojected grid + mask
 
 
 def memory_mb() -> tuple[float | None, float | None]:
@@ -1889,8 +2035,10 @@ def memory_text(plan: dict[str, Any]) -> str:
 # says "not found" when raster support was unavailable or the search did not finish
 OUTCOMES = ("NOT_SEARCHED", "SEARCH_INCOMPLETE", "NOT_FOUND", "FOUND", "UNSUPPORTED", "INCOMPATIBLE_CRS",
             "OUTSIDE_COVERAGE", "RESOURCE_LIMIT", "UNREADABLE", "LOADED", "AMBIGUOUS", "REJECTED")
+ECW_BLOCKED = ("ECW_DECODER_UNAVAILABLE", "ECW_LICENCE_REQUIRED")
 _NOT_INSPECTED = ("RUNTIME_UNSUPPORTED", "NOT_INSPECTED_LIMIT", "DRIVER_UNAVAILABLE", "TIME_LIMIT",
-                  "READ_BUDGET_EXCEEDED", "WINDOW_TOO_LARGE", "UNREADABLE", "ACCESS_ERROR")
+                  "READ_BUDGET_EXCEEDED", "WINDOW_TOO_LARGE", "UNREADABLE", "ACCESS_ERROR", "SUPERSEDED_BY_COG") \
+    + ECW_BLOCKED
 
 
 def raster_role(row: dict[str, Any]) -> str:
@@ -1911,8 +2059,10 @@ def raster_outcome(row: dict[str, Any]) -> str:
         return "RESOURCE_LIMIT"  # sampled for collar elevations at most; no terrain grid was read
     if row.get("used_for"):
         return "LOADED"
-    if st in ("RUNTIME_UNSUPPORTED", "DRIVER_UNAVAILABLE"):
+    if st in ("RUNTIME_UNSUPPORTED", "DRIVER_UNAVAILABLE") + ECW_BLOCKED:
         return "UNSUPPORTED"
+    if st == "SUPERSEDED_BY_COG":
+        return "FOUND"
     if st == "AMBIGUOUS_PROJECT_MATCH":
         return "AMBIGUOUS"
     if st in ("TIME_LIMIT", "READ_BUDGET_EXCEEDED", "WINDOW_TOO_LARGE", "NOT_INSPECTED_LIMIT") \

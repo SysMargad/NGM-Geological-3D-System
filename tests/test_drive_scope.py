@@ -199,7 +199,7 @@ def test_inaccessible_subfolder_and_file_give_partial_success(drive):
                      rate_limit_once={"1. Alpha North"})
     res = process(con, ProcessRequest(source_url=URL))
     assert res.status == "MODEL_READY" and res.summary["run_status"] == "PARTIAL_SUCCESS"
-    assert res.message.startswith("Partial success: 2 Google Drive item(s)")
+    assert "Partial success: 2 Google Drive item(s)" in res.message
     issues = {i["path"]: i for i in res.discovery["access_issues"]}
     folder, file = issues[DENIED_PXRF], issues[RESTRICTED]
     assert (folder["kind"], folder["operation"], folder["http_status"], folder["reason"], folder["category"],
@@ -221,12 +221,19 @@ def test_inaccessible_subfolder_and_file_give_partial_success(drive):
     assert "access_issues" not in res.discovery["listing"] and "file_tiers" not in res.discovery["listing"]
 
 
-def test_all_readable_is_success(drive):
+def test_all_readable_without_terrain_is_a_stated_partial_success(drive):
+    """Every file readable, but the folder has no DEM / orthophoto: v5.2 never calls a model without its terrain a
+    complete success - it is PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_UNAVAILABLE with the reason."""
     _, con = drive(syn.ALPHA_NAME, syn.alpha_files())
     res = process(con, ProcessRequest(source_url=URL))
-    assert res.status == "MODEL_READY" and res.summary["run_status"] == "SUCCESS"
-    assert res.discovery["access_issues"] == [] and res.discovery["run_status"] == "SUCCESS"
-    assert not res.message.startswith("Partial success")
+    assert res.status == "MODEL_READY" and res.summary["run_status"] == "PARTIAL_SUCCESS"
+    assert res.summary["run_label"] == "PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_UNAVAILABLE"
+    assert "no DEM/DTM/DSM or orthophoto raster was found" in res.summary["statuses"]["unified"]["reason"]
+    assert res.discovery["access_issues"] == [] and res.discovery["run_status"] == "PARTIAL_SUCCESS"
+    assert "Partial success:" not in res.message  # no access / table / time problem to report
+    stg = {x["key"]: x for x in res.run_stages["stages"]}
+    assert stg["dem"]["state"] == "SKIPPED" and stg["dem"]["reason"].startswith("NOT_FOUND")
+    assert stg["pxrf"]["state"] == "COMPLETED" and stg["validation"]["state"] == "PARTIAL"
     assert res.summary["listing_mode"] == "user"  # My Drive root: default corpus
 
 

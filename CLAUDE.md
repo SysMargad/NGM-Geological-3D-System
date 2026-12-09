@@ -102,7 +102,7 @@
   coverage (`NOT_SELECTED_AUTO`; a true tie stays a user choice), optimised copy preferred
   (`SUPERSEDED_BY_OPTIMISED`), `selection_reasons` in the terrain report, `NO_SURVEYED_COLLARS` vertical
   status (all collars `DEM_DERIVED`, labelled estimates). Project aliases only from env
-  `NGM_PROJECT_ALIASES` (hints, never proof). Page: 7 progress steps (`#runSteps`), manual actions under
+  `NGM_PROJECT_ALIASES` (hints, never proof). Page: progress steps (`#runSteps`, v5.2: 8 server stages), manual actions under
   `#advOpts`, area selection loads its terrain (`autoAreaTerrain`). An area load never rebuilds the
   drillhole model: `engine.area_reuse` → collar table only, the session's model reused (`_with_terrain`),
   admitted with `memory.terrain_area_job_mb`; new DEM values at collars → an admitted rebuild. Tests:
@@ -118,6 +118,15 @@
   `PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_UNAVAILABLE`, stages `BLOCKED` / `SKIPPED` with reasons. A
   rejected DEM stays in its category (`REJECTED`), never `NOT_FOUND`. Tests: `tests/test_v51_dem.py` with the
   synthetic `tests/fixtures/production_shape.py` (virtual 1.3 GB striped DEM, computed per range).
+- v5.2: `coordinator.py` (`RunStages`: 8 stages discovery / collars / dem / ortho / geometry / pxrf / unified /
+  validation, states PENDING..SKIPPED; `/api/progress` → `run_stages`; `Job._validate` closes stage 8 only
+  after the last step - never a fixed page-side step mapping). Engine: known CRS → `_early_terrain` before pXRF,
+  one model build; else deferred terrain. `COMPLETE_SUCCESS` needs drillholes + pXRF + DEM + ortho texture.
+  ECW: `capability.ecw_capability()` (verified sample `NGM_ECW_VERIFY_SAMPLE` + `NGM_ECW_SERVER_LICENCE`;
+  a registered driver name is never support), `ECW_DECODER_UNAVAILABLE` / `ECW_LICENCE_REQUIRED`, same-stem COG
+  preferred (`SUPERSEDED_BY_COG`); never convert on Render (`docs/ecw_conversion.md`). Assay bars:
+  `static/assay_bars.js` (pure, Node-tested), one batched 3D trace, 2D section tab with the DEM profile; element
+  changes never request. Tests: `tests/test_v52.py`.
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

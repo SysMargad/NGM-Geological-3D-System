@@ -20,7 +20,7 @@ defaults:
   colormap: Viridis
   point_size: 4
   vertical_exaggeration: 1.0
-  display_mode: points    # points | traces | spheres | anomaly | section | collars
+  display_mode: bars      # bars | points | traces | spheres | anomaly | section | collars
   show_lod: false
   show_qaqc: false
   # Half-length (m) of the trace segment coloured around a point reading in
@@ -32,4 +32,4 @@ performance:
   # Rendering-only level of detail. The processed model always keeps every record.
   max_rendered_points: 250000
 
-display_modes: [points, traces, spheres, anomaly, section, collars]
+display_modes: [bars, points, traces, spheres, anomaly, section, collars]

@@ -28,26 +28,54 @@ def req(**kw) -> ProcessRequest:
 
 
 # ------------------------------------------------------------------ progressive delivery
-def test_drillhole_model_is_handed_out_before_terrain():
-    seen = []
-    stages = []
+CRS = {"epsg": 32648, "confirmed_by": "synthetic test"}
 
-    def on_model(res):
-        seen.append((res.phase, res.status, res.summary["terrain_status"], res.summary["holes_absolute_3d"],
-                     list(stages)))
-    res = process(alpha_with(RASTERS), req(), progress=lambda s, d: stages.append(s), on_model=on_model)
-    [(phase, status, terrain, holes_abs, before)] = seen
-    assert phase == "drillholes" and status == "MODEL_READY" and terrain == "PENDING"
-    assert "terrain" not in before  # delivered before any raster is read
-    assert holes_abs == 5  # FXDH2604 has no measured elevation yet: relative preview until the DEM
+
+def alpha_no_crs(extra: dict[str, bytes]):
+    """The synthetic project with a collar table that does not state its coordinate system."""
+    from ngm3d.connectors import InMemoryConnector
+
+    files = {**syn.alpha_files(), **extra}
+    collar = [["Hole ID", "Easting", "Northing", "RL", "Azimuth", "Dip", "EOH"]]
+    collar += [[h, *v] for h, v in syn.ALPHA_HOLES.items()]
+    files["FXA_COLLAR.xlsx"] = syn.xlsx({"Collar": collar})
+    return InMemoryConnector(syn.ALPHA_FOLDER_ID, syn.ALPHA_NAME, files)
+
+
+def test_v52_with_a_stated_crs_the_terrain_comes_first_and_the_model_is_built_once():
+    seen, stages = [], []
+    res = process(alpha_with(RASTERS), req(), progress=lambda s, d: stages.append(s), on_model=seen.append)
+    assert seen == []  # one model, with its terrain and DEM-derived collar elevations
+    assert stages.index("terrain_dem") < stages.index("build_geometry") < stages.index("read_tables")
     assert res.phase == "complete" and res.summary["terrain_status"] == "READY"
     assert res.summary["holes_absolute_3d"] == 6 and res.summary["collars_dem_derived"] == 1
     assert res.diagnostic["category"] == "ok" and len(res.diagnostic["id"]) == 8
 
 
+def test_drillhole_model_is_handed_out_before_terrain_while_the_collar_crs_waits():
+    seen, stages, flag = [], [], {"confirmed": False}
+
+    def on_model(res):
+        seen.append((res.phase, res.status, res.summary["terrain_status"], res.summary["holes_absolute_3d"],
+                     list(stages), {x["key"]: x["state"] for x in res.run_stages.get("stages", [])} if res.run_stages
+                     else None))
+        flag["confirmed"] = True  # the user confirms the collar EPSG once the drillholes are shown
+    res = process(alpha_no_crs(RASTERS), req(), progress=lambda s, d: stages.append(s), on_model=on_model,
+                  crs_provider=lambda: CRS if flag["confirmed"] else None)
+    [(phase, status, terrain, holes_abs, before, _)] = seen
+    assert phase == "drillholes" and status == "MODEL_READY" and terrain == "PENDING"
+    assert not any(s.startswith("terrain_inspect") for s in before)  # delivered before any raster is read
+    assert holes_abs == 5  # FXDH2604 has no measured elevation yet: relative preview until the DEM
+    assert res.phase == "complete" and res.summary["terrain_status"] == "READY"
+    assert res.summary["holes_absolute_3d"] == 6 and res.summary["collars_dem_derived"] == 1
+    rs = {x["key"]: x for x in res.run_stages["stages"]}
+    # the DEM ran after pXRF here (it waited for the CRS): the real order is shown, never a fixed one
+    assert rs["pxrf"]["order"] < rs["dem"]["order"] and rs["dem"]["state"] == "COMPLETED"
+
+
 def test_pending_terrain_is_shown_as_pending_in_discovery():
     seen = []
-    process(alpha_with(RASTERS), req(), on_model=seen.append)
+    process(alpha_no_crs(RASTERS), req(), on_model=seen.append)
     steps = {s["key"]: s["state"] for s in seen[0].discovery["steps"]}
     assert steps["terrain"] == steps["dem"] == steps["ortho"] == "pending"
     assert "Terrain (DEM / orthophoto) is being added." in seen[0].message
@@ -77,6 +105,10 @@ def test_terrain_failure_keeps_the_drillhole_model(monkeypatch, caplog):
     assert steps["terrain"] == "warning" and steps["holes"] == "done"
     assert "synthetic terrain failure" not in caplog.text  # messages never logged
     assert f"terrain stage failed diag={d['id']} exception=RuntimeError" in caplog.text
+    # v5.2: the failed DEM stage never blocks pXRF
+    rs = {x["key"]: x["state"] for x in res.run_stages["stages"]}
+    assert rs["dem"] == "FAILED" and rs["ortho"] == "BLOCKED" and rs["pxrf"] == "COMPLETED"
+    assert rs["validation"] == "PARTIAL"
 
 
 def test_terrain_failure_without_on_model_still_returns_the_model(monkeypatch):
@@ -93,9 +125,21 @@ def test_cancel_during_terrain_keeps_the_delivered_model():
 
     def on_model(res):
         flag["stop"] = True  # the user cancels once the drillholes are shown
-    res = process(alpha_with(RASTERS), req(), cancelled=lambda: flag["stop"], on_model=on_model)
+    res = process(alpha_no_crs(RASTERS), req(), cancelled=lambda: flag["stop"], on_model=on_model,
+                  crs_provider=lambda: CRS if flag["stop"] else None)
     assert res.ok and res.summary["terrain_status"] == "CANCELLED"
     assert "Terrain was cancelled" in res.message
+
+
+def test_v52_cancel_during_the_dem_stage_stops_the_run():
+    """Before pXRF there is no model yet: a cancel ends the run (the session's previous model is unchanged)."""
+    stages: list[str] = []
+    res = process(alpha_with(RASTERS), req(), progress=lambda s, d: stages.append(s),
+                  cancelled=lambda: "terrain_dem" in stages)
+    assert not res.ok and res.error_code == "CANCELLED"
+    rs = {x["key"]: x for x in res.run_stages["stages"]}
+    assert rs["dem"]["state"] == "FAILED" and "CANCELLED" in rs["dem"]["reason"]
+    assert rs["pxrf"]["state"] == "BLOCKED" and rs["validation"]["state"] == "FAILED"
 
 
 # ------------------------------------------------------------------ per-table isolation
@@ -113,7 +157,7 @@ def test_a_table_that_cannot_be_processed_is_left_out_and_reported(monkeypatch):
     assert fails and all("Bruker" in f["file"] and f["exception_type"] == "KeyError" for f in fails)
     assert res.summary["tables_not_processed"] == len(fails)
     assert any(i["code"] == "TABLE_NOT_PROCESSED" for i in res.qaqc_report["issues"])
-    assert res.message.startswith("Partial success:") and "table(s) could not be processed" in res.message
+    assert "Partial success:" in res.message and "table(s) could not be processed" in res.message
 
 
 # ------------------------------------------------------------------ failure diagnostics

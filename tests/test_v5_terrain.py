@@ -96,14 +96,16 @@ def test_unsupported_ecw_orthophoto_never_blocks_the_model(repo_env):
     res = run(connector({"Fixture_Alpha_DEM_5m.tif": DEM}, project_extra=extra))
     st = rasters(res)
     ecw = st["Fixture_Alpha_Orthomosaic.ecw"]
-    assert ecw["status"] == "DRIVER_UNAVAILABLE" and "Cloud Optimized GeoTIFF" in ecw["note"]
-    # v5.1: rejected before any read - no bytes, no inspection slot - with the conversion it needs
-    assert ecw["conversion"]["code"] == "ORTHOPHOTO_CONVERSION_REQUIRED" and ecw["bytes_read_mb"] == 0
+    # v5.2: the approved COG equivalent (same name stem, RGB content checked) replaces the ECW - never opened
+    assert ecw["status"] == "SUPERSEDED_BY_COG" and "Cloud Optimized GeoTIFF" in ecw["note"]
+    assert ecw["bytes_read_mb"] == 0 and ecw["ecw"]["status"] == "ECW_DECODER_UNAVAILABLE"
     assert res.status == "MODEL_READY" and res.summary["terrain_status"] == "READY"
-    # the compatible equivalent is valid; v5.1 drapes it on the detailed terrain of a selected area
     rgb_row = st["Fixture_Alpha_Orthomosaic_RGB.tif"]
     assert rgb_row["status"] == "OK" and rgb_row["role"] == "ortho"
-    assert res.terrain_report["statuses"]["ortho"]["status"] == "AREA_NOT_SELECTED"
+    assert rgb_row["equivalent_of"] == "Fixture_Alpha_Orthomosaic.ecw"
+    # v5.2: draped on the overview at Generate (detail on area selection)
+    assert res.terrain_report["statuses"]["ortho"]["status"] == "LOADED"
+    assert "terrain texture" in rgb_row["used_for"]
 
 
 def test_ecw_only_keeps_the_dem_surface_and_names_the_conversion(repo_env):
@@ -111,9 +113,22 @@ def test_ecw_only_keeps_the_dem_surface_and_names_the_conversion(repo_env):
     res = run(connector({"Fixture_Alpha_DEM_5m.tif": DEM}, project_extra=extra))
     assert res.summary["terrain_status"] == "READY"  # the DEM surface without texture - no invented image
     assert not any("terrain texture" in (r.get("used_for") or []) for r in rasters(res).values())
-    assert "Cloud Optimized GeoTIFF" in rasters(res)["Fixture_Alpha_Orthomosaic.ecw"]["note"]
-    assert res.terrain_report["statuses"]["ortho"]["status"] == "ORTHOPHOTO_CONVERSION_REQUIRED"
+    ecw = rasters(res)["Fixture_Alpha_Orthomosaic.ecw"]
+    assert "Cloud Optimized GeoTIFF" in ecw["note"] and ecw["status"] == "ECW_DECODER_UNAVAILABLE"
+    assert ecw["conversion"]["code"] == "ORTHOPHOTO_CONVERSION_REQUIRED" and ecw["bytes_read_mb"] == 0
+    o = res.terrain_report["statuses"]["ortho"]
+    assert o["status"] == "ECW_DECODER_UNAVAILABLE" and o["conversion"] == "ORTHOPHOTO_CONVERSION_REQUIRED"
     assert res.terrain_report["statuses"]["dem"]["status"] == "LOADED"  # the ECW never blocks the DEM
+    # v5.2: the DEM terrain is ready, the orthophoto is not: stated as such, never COMPLETE_SUCCESS
+    s = res.summary
+    assert s["run_status"] == "PARTIAL_SUCCESS"
+    assert s["run_label"] == "PARTIAL_SUCCESS — TERRAIN_READY, ORTHOPHOTO_UNAVAILABLE"
+    assert s["statuses"]["unified"]["texture"] == "ELEVATION_COLOURS"
+    assert res.terrain_report["ecw"]["status"] == "ECW_DECODER_UNAVAILABLE"
+    stg = {x["key"]: x for x in res.run_stages["stages"]}
+    assert stg["ortho"]["state"] == "BLOCKED" and "ECW_DECODER_UNAVAILABLE" in stg["ortho"]["reason"]
+    assert stg["dem"]["state"] == "COMPLETED" and stg["pxrf"]["state"] == "COMPLETED"
+    assert stg["validation"]["state"] == "PARTIAL"
 
 
 def test_thematic_rasters_are_never_used_as_orthophoto(repo_env):

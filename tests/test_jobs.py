@@ -15,7 +15,7 @@ import ngm3d.engine as engine  # noqa: E402
 from ngm3d.dashboard.server import Handler  # noqa: E402
 from ngm3d.engine import ProcessingError  # noqa: E402
 from tests.fixtures import synthetic as syn  # noqa: E402
-from tests.test_progressive import RASTERS  # noqa: E402
+from tests.test_progressive import RASTERS, alpha_no_crs  # noqa: E402
 from tests.test_server import DEMO, Browser, start  # noqa: E402,F401
 from tests.test_terrain_audit import alpha_with  # noqa: E402
 
@@ -23,6 +23,13 @@ from tests.test_terrain_audit import alpha_with  # noqa: E402
 @pytest.fixture
 def server(start):  # noqa: F811
     srv, base = start(DEMO, connector_factory=lambda s: alpha_with(RASTERS))
+    return srv, base
+
+
+@pytest.fixture
+def server_crs_wait(start):  # noqa: F811
+    """v5.2: the drillhole model is published before the terrain only while the collar CRS waits for the user."""
+    srv, base = start(DEMO, connector_factory=lambda s: alpha_no_crs(RASTERS))
     return srv, base
 
 
@@ -62,8 +69,8 @@ def job_done(p) -> bool:
     return (p.get("job") or {}).get("state") == "done"
 
 
-def test_drillholes_are_shown_while_terrain_is_read(server, gate):
-    b = Browser(server[1])
+def test_drillholes_are_shown_while_terrain_is_read(server_crs_wait, gate):
+    b = Browser(server_crs_wait[1])
     job_id = start_job(b)
     p = wait_for(b, lambda p: p.get("phase") == "drillholes")
     assert p["running"] and p["job"]["id"] == job_id and p["model_version"] == 1
@@ -71,10 +78,14 @@ def test_drillholes_are_shown_while_terrain_is_read(server, gate):
     assert s["busy"] and s["model"]["phase"] == "drillholes" and s["model"]["summary"]["terrain_status"] == "PENDING"
     assert b.req("/api/model")[0] == 200  # the drillhole model can be drawn now
     assert b.json("/api/job")[0] == 202
+    assert b.post("/api/crs", {"crs_epsg": 32648})[0] in (200, 202)  # confirmed while the terrain waits
     gate.set()
     p = wait_for(b, job_done)
-    assert p["stage"] == "done" and p["model_version"] == 2
     code, j = b.json("/api/job")
+    # the CRS arrived while the terrain step was already running: the coordinator applies it in one follow-up
+    # terrain step of the same job (bounded), so the run ends with the DEM terrain in the confirmed CRS
+    assert p["stage"] == "done" and p["model_version"] in (2, 3), j["result"].get("auto")
+    assert j["result"]["auto"]["crs_steps"] <= 1
     assert code == 200 and j["http_status"] == 200 and j["result"]["ok"] and j["result"]["replaced"]
     assert j["result"]["model"]["phase"] == "complete" and j["result"]["diagnostic"]["category"] == "ok"
     code, s = b.json("/api/session")
@@ -91,8 +102,8 @@ def test_second_job_in_the_same_session_is_refused(server, gate):
     wait_for(b, job_done)
 
 
-def test_cancel_during_terrain_keeps_the_drillhole_model(server, gate):
-    b = Browser(server[1])
+def test_cancel_during_terrain_keeps_the_drillhole_model(server_crs_wait, gate):
+    b = Browser(server_crs_wait[1])
     start_job(b)
     wait_for(b, lambda p: p.get("phase") == "drillholes")
     code, r = b.post("/api/cancel")
@@ -103,8 +114,8 @@ def test_cancel_during_terrain_keeps_the_drillhole_model(server, gate):
     assert b.json("/api/session")[1]["model"]["phase"] == "complete"
 
 
-def test_clear_during_a_job_discards_its_result(server, gate):
-    b = Browser(server[1])
+def test_clear_during_a_job_discards_its_result(server_crs_wait, gate):
+    b = Browser(server_crs_wait[1])
     start_job(b)
     wait_for(b, lambda p: p.get("phase") == "drillholes")
     assert b.post("/api/clear")[0] == 200
@@ -115,6 +126,31 @@ def test_clear_during_a_job_discards_its_result(server, gate):
     code, s = b.json("/api/session")
     assert s["model"] is None and not s["busy"]
     assert b.json("/api/job")[0] == 404
+
+
+def test_v52_progress_shows_the_eight_stages_as_the_backend_runs_them(server, gate):
+    b = Browser(server[1])
+    start_job(b)
+    p = wait_for(b, lambda p: any(x["key"] == "dem" and x["state"] == "RUNNING"
+                                  for x in (p.get("run_stages") or {}).get("stages", [])))
+    rs = {x["key"]: x for x in p["run_stages"]["stages"]}
+    assert [x["key"] for x in p["run_stages"]["stages"]] == ["discovery", "collars", "dem", "ortho", "geometry",
+                                                             "pxrf", "unified", "validation"]
+    assert rs["discovery"]["state"] == rs["collars"]["state"] == "COMPLETED"
+    assert rs["collars"]["info"]["crs_status"] == "STATED_IN_SOURCE" and rs["collars"]["files_done"] == 1
+    # DEM and orthophoto are processed together by the terrain builder: shown as concurrent, nothing after them
+    assert rs["ortho"]["state"] == "RUNNING" and set(p["run_stages"]["concurrent"]) == {"dem", "ortho"}
+    assert all(rs[k]["state"] == "PENDING" for k in ("geometry", "pxrf", "unified", "validation"))
+    assert p["run_stages"]["elapsed_s"] >= 0 and "used_mb" in p["run_stages"]["memory"]
+    assert p.get("phase") != "drillholes"  # no drillhole-only model before the terrain (v5.2 order)
+    gate.set()
+    p = wait_for(b, job_done)
+    rs = {x["key"]: x for x in p["run_stages"]["stages"]}
+    assert all(x["state"] == "COMPLETED" for x in rs.values()), [(k, x["state"], x["reason"]) for k, x in rs.items()]
+    assert rs["pxrf"]["info"]["readings"] > 0 and rs["pxrf"]["batch"] == 1 and p["run_stages"]["finished"]
+    code, j = b.json("/api/job")
+    assert j["result"]["run_stages"]["stages"][-1]["state"] == "COMPLETED"
+    assert j["result"]["model"]["summary"]["run_status"] == "COMPLETE_SUCCESS"
 
 
 def test_time_limit_before_the_model_is_reported(server, monkeypatch):

@@ -14,12 +14,19 @@ v5.1: Generate draws the coarse DEM overview (shaded relief + elevation colours)
 reads the project DEM first (the primary DEM candidate must be SELECTED although 65 unrelated rasters sit in the
 project folder and the DEM has NoData at its centre); the orthophoto texture and the detailed terrain of a group
 are read when its area is selected. The ECW must be reported with ORTHOPHOTO_CONVERSION_REQUIRED, 0 bytes read.
+v5.2: the eight stages come from the backend (`run_stages`): every stage ends in a final state, the page lists
+the eight stages with their states, the DEM is read before the pXRF tables when the CRS is known in time, and the
+run is COMPLETE_SUCCESS only with the DEM terrain and the orthophoto texture. The ECW is never decoded: it is
+ECW_DECODER_UNAVAILABLE (conversion required) or SUPERSEDED_BY_COG (its RGB COG equivalent is used), 0 bytes
+read. The default 3D scene shows the downhole assay bars (one batched trace); the 2D assay section shows the
+bars with the actual DEM profile; a reading picked in 2D is selected in 3D; switching elements makes no data
+request (only the page's own model is redrawn).
 --raster-free: the v4.9 mode (satellite map in split view with the Maps API stub; terrain DISABLED).
 
 Memory comes from the server's /healthz (container cgroup: working set, memory.peak) every second and,
 with --container, from `docker inspect` at the end (OOMKilled, restarts). The run fails when the
 process restarted (boot ID changed), the container was OOM-killed, a step failed, or the peak reached
---max-peak-mb. Screenshots are never taken.
+--max-peak-mb. Screenshots only with --screenshots DIR (synthetic data; a directory outside the repository).
 """
 
 from __future__ import annotations
@@ -128,6 +135,130 @@ def visible(page, sel: str) -> bool:
     return bool(el and el.is_visible())
 
 
+STAGES8 = ["discovery", "collars", "dem", "ortho", "geometry", "pxrf", "unified", "validation"]
+# the page's plotted traces, read from the Plotly graph div (counts only - no data values leave the page)
+TRACES_JS = """(id) => { const g = document.getElementById(id); return (g && g.data ? g.data : []).map(t => ({
+  type: t.type, name: String(t.name || ''), n: (t.x || []).filter(v => v != null).length,
+  bar_hover: String(t.hovertemplate || '').includes('customdata[10]'), mode: t.mode || '',
+  profile: t.type === 'scatter' && t.mode === 'lines' && String(t.hovertemplate || '').includes('%{y:.1f} m'),
+  selected: t.type === 'scatter3d' && t.marker && t.marker.symbol === 'circle-open' && (t.x || []).length === 1 })); }"""
+DATA_PATHS = ("api/model", "api/terrain", "api/generate", "api/refresh", "api/continue", "api/crs", "api/job",
+              "api/progress", "api/audit", "api/discovery", "api/qaqc", "api/manifest", "api/schema")
+
+
+def v52_checks(page, shots: str | None) -> dict[str, Any]:
+    """Stage list, assay bars (3D + 2D section), linked selection and element switching without data requests."""
+    import os
+    out: dict[str, Any] = {}
+    out["ui_stages"] = page.evaluate("() => Array.from(document.querySelectorAll('#runSteps li[data-stage]'))"
+                                     ".map(n => [n.dataset.stage, n.dataset.state])")
+    out["job_run_stages"] = page.evaluate("async () => { const r = await (await fetch('api/job', {cache: 'no-store'})).json();"
+                                          " const s = (r.result || {}).run_stages || {}; return {finished: s.finished,"
+                                          " stages: (s.stages || []).map(x => [x.key, x.state, x.order])}; }")
+    tr3 = page.evaluate(TRACES_JS, "viewport")
+    out["bars_3d"] = sum(t["n"] // 2 for t in tr3 if t["bar_hover"] and t["type"] == "scatter3d" and t["mode"] == "lines")
+    out["bar_traces_3d"] = sum(1 for t in tr3 if t["bar_hover"] and t["type"] == "scatter3d" and t["mode"] == "lines")
+    out["traces_3d"] = len(tr3)
+    if shots:
+        os.makedirs(shots, exist_ok=True)
+        page.screenshot(path=os.path.join(shots, "v52_3d_bars.png"))
+        # one drillhole: the camera fits it and its bars (display filter only; restored afterwards)
+        page.click("#hNone")
+        page.locator("#cHoles input[type=checkbox]").first.check()
+        time.sleep(2.0)
+        page.screenshot(path=os.path.join(shots, "v52_3d_bars_one_hole.png"))
+        page.click("#hAll")
+        time.sleep(1.5)
+    # element switch: only the page's model is redrawn (no data request of any kind)
+    reqs: list[str] = []
+    listener = lambda r: reqs.append(r.url)  # noqa: E731
+    page.on("request", listener)
+    opts = page.evaluate("() => Array.from(document.querySelectorAll('#cElement option')).map(o => o.value)")
+    first = page.input_value("#cElement")
+    for el in [x for x in opts if x != first][:3] + [first]:
+        page.select_option("#cElement", el)
+        time.sleep(0.8)
+    page.remove_listener("request", listener)
+    out["element_switch_data_requests"] = sorted({u.split("?")[0] for u in reqs if any(p in u for p in DATA_PATHS)})
+    out["element_switch_bars"] = sum(t["n"] // 2 for t in page.evaluate(TRACES_JS, "viewport") if t["bar_hover"])
+    # 2D assay section (single hole along its collar azimuth, then the selected / shown holes)
+    page.click("#btabs button[data-tab=assay]")
+    page.wait_for_function("() => { const g = document.getElementById('chAssay'); return g && g.data && g.data.length; }",
+                           timeout=60_000)
+    a2 = page.evaluate(TRACES_JS, "chAssay")
+    out["bars_2d_single"] = sum(t["n"] for t in a2 if t["type"] == "bar")
+    out["bar_traces_2d"] = sum(1 for t in a2 if t["type"] == "bar")
+    out["dem_profile_2d"] = any(t["profile"] for t in a2)
+    out["assay_note"] = page.evaluate("() => document.getElementById('assayNote').textContent.length")
+    if shots:
+        page.screenshot(path=os.path.join(shots, "v52_2d_assay_single.png"))
+    # linked selection: a bar picked in the 2D section is selected in the 3D view
+    page.evaluate("""() => { const g = document.getElementById('chAssay');
+      const t = g.data.find(x => x.type === 'bar'); if (!t || !t.customdata.length) return;
+      g.emit('plotly_click', {points: [{customdata: t.customdata[Math.floor(t.customdata.length / 2)]}]}); }""")
+    time.sleep(1.5)
+    out["linked_selection_3d"] = any(t["selected"] for t in page.evaluate(TRACES_JS, "viewport"))
+    # selected holes: the picked hole plus its two nearest neighbours (from the 3D collar markers), focused by
+    # name in the hole list as a user would; the section plane is then fitted through their collars
+    near = page.evaluate("""() => { const g = document.getElementById('viewport');
+      const c = (g.data || []).find(t => Array.isArray(t.customdata) && Array.isArray(t.customdata[0])
+                                         && t.customdata[0].length === 4 && String(t.mode).includes('markers'));
+      if (!c) return [];
+      const pick = Array.from(document.querySelectorAll('#cHoles label > span:not(.hint)'))
+        .find(s => s.style.fontWeight === '700');
+      const k0 = c.customdata.findIndex(d => pick && d[1] === pick.textContent);
+      if (k0 < 0) return [];
+      return c.customdata.map((d, k) => [Math.hypot(c.x[k] - c.x[k0], c.y[k] - c.y[k0]), d[1]])
+        .filter((_, k) => k !== k0).sort((a, b) => a[0] - b[0]).slice(0, 2).map(x => x[1]); }""")
+    out["neighbours"] = len(near)
+    for name in near:
+        page.locator("#cHoles").get_by_text(name, exact=True).first.click()
+        time.sleep(0.6)
+    out["focused_holes"] = page.evaluate("() => Array.from(document.querySelectorAll('#cHoles label > span:not(.hint)'))"
+                                         ".filter(s => s.style.fontWeight === '700').length")
+    page.select_option("#aMode", "multi")
+    time.sleep(1.5)
+    out["bars_2d_multi"] = sum(t["n"] for t in page.evaluate(TRACES_JS, "chAssay") if t["type"] == "bar")
+    if shots:
+        page.screenshot(path=os.path.join(shots, "v52_2d_assay_multi.png"))
+    page.select_option("#aMode", "single")
+    page.click("#btabs button[data-tab=discovery]")
+    return out
+
+
+def v52_errors(v: dict[str, Any], seen: dict[str, Any]) -> list[str]:
+    errs = []
+    ui = v.get("ui_stages") or []
+    if [k for k, _ in ui] != STAGES8:
+        errs.append(f"v5.2: the page does not list the eight stages in order: {ui}")
+    if any(st in ("PENDING", "RUNNING") for _, st in ui):
+        errs.append(f"v5.2: a stage is still pending / running after the run: {ui}")
+    js = v.get("job_run_stages") or {}
+    if not js.get("finished"):
+        errs.append(f"v5.2: the job's run_stages are not finished: {js}")
+    st = {k: s for k, s, _ in js.get("stages") or []}
+    if st.get("validation") != "COMPLETED" or st.get("dem") != "COMPLETED" or st.get("ortho") != "COMPLETED":
+        errs.append(f"v5.2: final stage states {st}")
+    if not v.get("bars_3d") or v.get("bar_traces_3d") != 1:
+        errs.append(f"v5.2: 3D assay bars {v.get('bars_3d')} in {v.get('bar_traces_3d')} trace(s) (one batched trace expected)")
+    if v.get("element_switch_data_requests"):
+        errs.append(f"v5.2: switching elements requested data: {v['element_switch_data_requests']}")
+    if not v.get("bars_2d_single") or v.get("bar_traces_2d") != 1:
+        errs.append(f"v5.2: 2D assay section bars {v.get('bars_2d_single')} in {v.get('bar_traces_2d')} trace(s)")
+    if not v.get("dem_profile_2d"):
+        errs.append("v5.2: the 2D assay section has no DEM profile although the DEM is loaded")
+    if not v.get("linked_selection_3d"):
+        errs.append("v5.2: a reading picked in the 2D section is not selected in the 3D view")
+    if (v.get("focused_holes") or 0) < 2:
+        errs.append(f"v5.2: selecting holes in the hole list focused {v.get('focused_holes')} hole(s)")
+    elif (v.get("bars_2d_multi") or 0) <= (v.get("bars_2d_single") or 0):
+        errs.append(f"v5.2: the section of {v.get('focused_holes')} selected holes has no more bars than one hole: "
+                    f"{v.get('bars_2d_multi')}")
+    if seen.get("ui_stage_items") != 8:
+        errs.append(f"v5.2: the progress list showed {seen.get('ui_stage_items')} stages while running")
+    return errs
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("base")
@@ -141,6 +272,7 @@ def main() -> int:
                     help="at least one area selection must load terrain by itself (server --cluster-m 1000)")
     ap.add_argument("--legacy-terrain", action="store_true", help="(v4.9 name) the v5.0 default")
     ap.add_argument("--raster-free", action="store_true", help="the v4.9 raster-free map workflow")
+    ap.add_argument("--screenshots", help="directory OUTSIDE the repository for screenshots of the synthetic run")
     a = ap.parse_args()
 
     from playwright.sync_api import sync_playwright
@@ -152,7 +284,8 @@ def main() -> int:
     errors: list[str] = []
     events: list[dict[str, Any]] = []
     crs_done = {"v": False}
-    seen = {"versions": set(), "phases": set(), "auto_batches": 0, "steps_ui": False, "continue_visible": False}
+    seen = {"versions": set(), "phases": set(), "auto_batches": 0, "steps_ui": False, "continue_visible": False,
+            "stage_first_running": [], "max_concurrent": 0, "ui_stage_items": 0}
 
     def confirm_crs_early() -> None:
         if not crs_done["v"] and visible(page, "#earlyEpsg"):
@@ -174,6 +307,13 @@ def main() -> int:
             seen["phases"].add(p.get("phase"))
             seen["auto_batches"] = max(seen["auto_batches"], int((p.get("auto") or {}).get("batches") or 0))
         seen["steps_ui"] = seen["steps_ui"] or visible(page, "#runSteps")
+        rs = p.get("run_stages") or {}
+        for x in rs.get("stages") or []:  # v5.2: the order in which the backend started each stage
+            if x.get("state") == "RUNNING" and x["key"] not in seen["stage_first_running"]:
+                seen["stage_first_running"].append(x["key"])
+        seen["max_concurrent"] = max(seen["max_concurrent"], len(rs.get("concurrent") or []))
+        seen["ui_stage_items"] = max(seen["ui_stage_items"], page.evaluate(
+            "() => document.querySelectorAll('#runSteps li[data-stage]').length"))
         seen["continue_visible"] = seen["continue_visible"] or visible(page, "#btnContinue")
 
     def step(name: str, action, tick=None) -> None:
@@ -197,7 +337,7 @@ def main() -> int:
     t_start = time.time()
     with sync_playwright() as p:
         browser = p.chromium.launch(channel=a.channel, headless=True)
-        ctx = browser.new_context()
+        ctx = browser.new_context(**({"viewport": {"width": 1600, "height": 1000}} if a.screenshots else {}))
         external: list[str] = []
 
         def route(r):  # the Maps JavaScript API -> local stub; nothing else leaves the runner
@@ -237,13 +377,16 @@ def main() -> int:
                          "phases_seen": sorted(x for x in seen["phases"] if x),
                          "steps_ui_shown": seen["steps_ui"], "continue_button_needed": seen["continue_visible"],
                          "ortho_after_generate": (ras.get(wl.ORTHO_NAME) or {}).get("used_for"),
-                         "ecw": {k: (ras.get(wl.ECW_NAME) or {}).get(k) for k in ("status", "note", "bytes_read_mb")},
+                         "ecw": {k: (ras.get(wl.ECW_NAME) or {}).get(k) for k in ("status", "note", "bytes_read_mb",
+                                                                                   "equivalent_of")},
+                         "ecw_capability": (tr.get("ecw") or {}).get("status"),
                          "ecw_conversion": ((ras.get(wl.ECW_NAME) or {}).get("conversion") or {}).get("code"),
                          "primary_dem": {k: ((tr.get("dem_candidates") or [{}])[0]).get(k)
                                          for k in ("name", "decision", "first_failed", "reason")},
                          "budgets": {k: (v or {}).get("used_mb") for k, v in (tr.get("budgets") or {}).items()},
                          "selection": [x.get("name") for x in tr.get("selection") or []],
                          "terrain_traces_drawn": drawn, "groups": [(g.get("id"), g.get("loaded")) for g in tr.get("groups") or []]}
+            one_click["v52"] = v52_checks(page, a.screenshots)
             loaded0 = sum(1 for g in tr.get("groups") or [] if g.get("loaded"))
             area_holes = page.evaluate(AREA_HOLES_JS)  # area name -> hole IDs, from the model payload
             areas = page.evaluate("() => Array.from(document.querySelectorAll('#cArea option')).map(o => o.value)")
@@ -255,6 +398,8 @@ def main() -> int:
                 def choose(v=v):
                     page.select_option("#cArea", v)
                 step(f"area_{idx}", choose)
+                if a.screenshots and idx == 0:  # the selected area's drillholes with their assay bars, closer
+                    page.screenshot(path=__import__("os").path.join(a.screenshots, "v52_3d_bars_area.png"))
                 after = {g.get("id"): bool(g.get("loaded")) for g in groups_of(page, holes_v)}
                 per_area.append({"area": idx, "groups": len(after), "loaded_before": sum(before.values()),
                                  "loaded_after": sum(after.values()),
@@ -333,12 +478,14 @@ def main() -> int:
         "workload": {"holes": exp["holes"], "readings": exp["readings"], "elements": exp["elements"]},
         "steps": steps, "events": events, "seconds_total": round(time.time() - t_start, 1),
         "model_bytes": size, "terrain_bytes": tsize,
-        "final": {k: summ.get(k) for k in ("run_status", "terrain_status", "holes_discovered", "holes_absolute_3d",
+        "final": {k: summ.get(k) for k in ("run_status", "run_label", "terrain_status", "holes_discovered", "holes_absolute_3d",
                                           "readings_total", "readings_valid", "collars_dem_derived",
                                           "terrain_dem_used", "statuses")},
         "boot_unchanged": boot0 is not None and boot0 == boot1,
         "mode": "raster_free_google_maps" if a.raster_free else "one_click_project_dem_orthophoto",
         "crs": (final.get("model") or {}).get("crs"), "map": map_info, "one_click": one_click,
+        "stages_seen": {"first_running_order": seen["stage_first_running"], "max_concurrent": seen["max_concurrent"],
+                        "ui_stage_items": seen["ui_stage_items"]},
         # baseline: the idle server with the benchmark's own fixture files in memory (not in production)
         "baseline_used_mb": smp.peak("start"),
         "peak_used_mb": peak_used,  # sampled working set (what an out-of-memory kill is decided on)
@@ -370,10 +517,18 @@ def main() -> int:
             errors.append(f"files still waiting after one Generate: {oc.get('files_waiting')}")
         if not oc.get("ortho") or "terrain texture" not in oc["ortho"]:
             errors.append(f"orthophoto not applied: {oc.get('ortho')}")
-        if (oc.get("ecw") or {}).get("status") != "DRIVER_UNAVAILABLE":
-            errors.append(f"ECW not reported as unsupported: {oc.get('ecw')}")
-        if oc.get("ecw_conversion") != "ORTHOPHOTO_CONVERSION_REQUIRED" or (oc.get("ecw") or {}).get("bytes_read_mb"):
-            errors.append(f"ECW: conversion {oc.get('ecw_conversion')}, read {(oc.get('ecw') or {}).get('bytes_read_mb')} MB")
+        ecw = oc.get("ecw") or {}
+        if ecw.get("status") not in ("ECW_DECODER_UNAVAILABLE", "SUPERSEDED_BY_COG"):  # never decoded in this image
+            errors.append(f"ECW not reported as undecodable / superseded by its COG: {ecw}")
+        if ecw.get("status") == "ECW_DECODER_UNAVAILABLE" and oc.get("ecw_conversion") != "ORTHOPHOTO_CONVERSION_REQUIRED":
+            errors.append(f"ECW: conversion {oc.get('ecw_conversion')}")
+        if ecw.get("bytes_read_mb"):
+            errors.append(f"ECW bytes were read: {ecw.get('bytes_read_mb')} MB")
+        if not oc.get("ortho_after_generate") or "terrain texture" not in oc["ortho_after_generate"]:
+            errors.append(f"v5.2: the orthophoto is not the terrain texture at Generate: {oc.get('ortho_after_generate')}")
+        if summ.get("run_status") != "COMPLETE_SUCCESS":
+            errors.append(f"v5.2: run status {summ.get('run_status')} / {summ.get('run_label')} (DEM + orthophoto are available)")
+        errors.extend(v52_errors(oc.get("v52") or {}, seen))
         pd = oc.get("primary_dem") or {}
         if pd.get("name") != wl.DEM_NAME or pd.get("decision") != "SELECTED":
             errors.append(f"the project DEM is not the selected primary DEM: {pd}")

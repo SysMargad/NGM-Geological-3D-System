@@ -145,7 +145,7 @@ pytest.importorskip("rasterio")
 import ngm3d.engine as engine  # noqa: E402
 from tests.fixtures import synthetic as syn  # noqa: E402
 from tests.test_jobs import job_done, start_job, wait_for  # noqa: E402
-from tests.test_progressive import RASTERS  # noqa: E402
+from tests.test_progressive import RASTERS, alpha_no_crs  # noqa: E402
 from tests.test_server import DEMO, Browser, start  # noqa: E402,F401
 from tests.test_terrain_audit import alpha_with  # noqa: E402
 
@@ -206,8 +206,9 @@ def gate(monkeypatch):
     opened.set()
 
 
-def test_hard_limit_stops_the_terrain_step_and_keeps_the_drillhole_model(server, gate):
-    srv, base = server
+def test_hard_limit_stops_the_terrain_step_and_keeps_the_drillhole_model(start, gate):  # noqa: F811
+    # v5.2: the drillhole model comes before the terrain while the collar CRS waits for the user
+    srv, base = start(DEMO, connector_factory=lambda s: alpha_no_crs(RASTERS))
     b = Browser(base)
     start_job(b)
     wait_for(b, lambda p: p.get("phase") == "drillholes")
@@ -220,3 +221,25 @@ def test_hard_limit_stops_the_terrain_step_and_keeps_the_drillhole_model(server,
     assert res["ok"] and "memory reached its limit" in res["message"]
     assert res["model"]["summary"]["terrain_status"] == "CANCELLED"
     assert b.json("/api/session")[1]["model"]["summary"]["holes_absolute_3d"] > 0
+
+
+def test_v52_hard_limit_in_the_dem_stage_stops_the_run_and_keeps_the_session(server, gate):
+    """With a stated collar CRS the DEM is read before pXRF: a hard memory stop there ends the run (no model yet)
+    with MEMORY_BUDGET - the session (and any earlier model) stays, and the stage that stopped is named."""
+    srv, base = server
+    b = Browser(base)
+    start_job(b)
+    wait_for(b, lambda p: any(x["key"] == "dem" and x["state"] == "RUNNING"
+                              for x in (p.get("run_stages") or {}).get("stages", [])))
+    memory.set_probe(probe(430.0))
+    srv.app.memory.sample()
+    p = wait_for(b, job_done)
+    memory.set_probe(None)
+    code, j = b.json("/api/job")
+    res = j["result"]
+    assert not res["ok"] and res["error_code"] == "MEMORY_BUDGET"
+    rs = {x["key"]: x for x in p["run_stages"]["stages"]}
+    assert rs["dem"]["state"] == "FAILED" and rs["validation"]["state"] == "FAILED"
+    assert rs["pxrf"]["state"] == "BLOCKED" and rs["pxrf"]["reason"]
+    code, s = b.json("/api/session")
+    assert code == 200 and not s["busy"]

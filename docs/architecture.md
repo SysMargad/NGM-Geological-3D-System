@@ -165,6 +165,25 @@ applied before that step builds its model. Early precheck: after the collar tabl
 `terrain.build.early_footprints` reads only DEM headers (CRS + bounds). The page offers the EPSG of DEMs
 whose footprint contains the collars (`crs_candidates`), never applies it alone.
 
+## Processing coordinator (v5.2)
+`ngm3d/coordinator.py` holds the eight user-visible stages of one Generate (`STAGES8`: discovery, collars, dem,
+ortho, geometry, pxrf, unified, validation) and their states (`PENDING`, `RUNNING`, `COMPLETED`, `PARTIAL`,
+`BLOCKED`, `FAILED`, `SKIPPED`). Every engine step maps to exactly one stage (`STEP_STAGE`); the engine reports
+steps through `_Progress` and marks each stage's outcome with a reason. DEM and orthophoto are held together
+(`hold`) while the terrain builder works on both. The server's `Job` owns one tracker per Generate (follow-up
+steps reuse it) and marks `validation` only after the last scheduled step (`Job._validate`); a stage still
+waiting then ends `BLOCKED` with what it waited for. The tracker holds counts, codes and durations only.
+
+Engine order with a known collar CRS: discovery → collar tables (`_collar_tables`) → DEM + orthophoto
+(`_early_terrain`) → trajectories → pXRF → one model build. Without it, or when the pXRF workbooks bring new
+collars that need a DEM elevation, the drillhole model is published first and terrain follows
+(`_terrain_stages`). The collar and geometry stages are brought up to date from the final model
+(`_refresh_collars_geometry`).
+
+The page draws downhole assay bars from the model already in the browser (`static/assay_bars.js` holds the bar
+scale; one batched trace in 3D, one bar trace in the 2D section): changing the element or a bar setting
+makes no request.
+
 ## Terrain (project DEM + orthophoto; on by default again in v5.0)
 `NGM_RASTER_TERRAIN=0` gives the v4.9 raster-free mode (no raster listed or read, status `DISABLED`).
 Only real rasters found in the project or the central DEM repository are used; nothing is invented.
@@ -252,8 +271,9 @@ second rendering stack for the same view.
 `MODEL_READY` (placeable readings and valid values exist) · `NEEDS_MAPPING` (blocking schema
 items) · `NO_MODEL` (nothing placeable, nothing to confirm) · `FAILED` (link, access, Drive or
 internal error). The HTTP status follows the error code (400, 401, 403, 409, 422, 429, 500, 502, 503).
-Run status `SUCCESS` / `PARTIAL_SUCCESS` (unreadable Drive items, tables not processed, tables
-beyond the memory limits, terrain stopped) / `FAILED`.
+Run status (v5.2) `COMPLETE_SUCCESS` (drillholes, pXRF, DEM terrain and orthophoto texture) / `PARTIAL_SUCCESS`
+(unreadable Drive items, tables not processed, tables beyond the memory limits, terrain or orthophoto
+unavailable - `summary.run_label` names what is missing) / `FAILED`.
 
 ## Deployment
 Container (`Dockerfile`) on Render (`render.yaml`) or Google Cloud Run, one instance — see [hosting.md](hosting.md).

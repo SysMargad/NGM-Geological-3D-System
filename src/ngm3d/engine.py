@@ -1,9 +1,12 @@
 """Live processing engine: one Google Drive link in, one in-memory 3D model out.
 
-    validate URL -> verify access -> A targeted drillhole discovery -> B collar / survey / pXRF
-    tables (parse, normalise, QA/QC, XYZ) -> C drillhole 3D model (published at once) ->
-    D terrain discovery (listing + raster metadata) -> E DEM -> F orthophoto -> G DEM-derived
-    collar elevations -> final model
+    v5.2 dependency order (coordinator.STAGES8, shown stage by stage on the page):
+    1 project discovery (drillhole + terrain folders, DEM repositories) -> 2 collar / survey tables and the
+    collar CRS -> 3 DEM (content check, collar elevations, overview terrain) -> 4 orthophoto (texture on the
+    terrain) -> 5 drillhole geometry (trajectories with the recovered collar elevations) -> 6 pXRF tables
+    (parse, normalise, QA/QC, positions along the trajectories) -> 7 unified 3D model (built once) ->
+    8 final validation (run status). With no confirmed collar CRS the DEM and orthophoto wait: the drillhole
+    model is published first and the terrain follows (the v4.x progressive order).
 
 Every stage has its own time budget (config `stages`, StageClock) inside the job limit: a stage
 that reaches it stops safely, keeps what it produced and is reported as incomplete
@@ -43,6 +46,7 @@ from . import TEMPLATE_ID, config
 from .connectors.base import SourceAccessError, SourceConnector
 from .connectors.drive_errors import RESOLUTION, drive_link
 from .connectors.urls import InvalidSourceURL, parse_drive_url
+from .coordinator import STEP_STAGE, RunStages, outcome_state
 from .discovery import DiscoveryResult, discover, file_matches
 from .discovery.scope import TIER_PRIORITY, relevant_file
 from .discovery.tables import timed
@@ -57,7 +61,7 @@ from .normalization.overrides import TABLE_KINDS
 from .normalization.pxrf import concat_compact
 from .parsers.sample_id import _GENERIC_HOLE_RE, SampleIdParser, canon_hole_id
 from .terrain import TerrainResult, build_terrain
-from .terrain.build import (category_outcome, dem_diagnosis, early_crs_candidates, early_footprints, raster_outcome,
+from .terrain.build import (CONFIRMED_CRS, category_outcome, dem_diagnosis, early_crs_candidates, early_footprints, raster_outcome,
                             raster_role)
 from .terrain.classify import OVERRIDE_ROLES, descend_folder, is_derived, is_raster, keep_file, name_role
 from .terrain.drive_io import ReadLimit
@@ -84,13 +88,15 @@ log = logging.getLogger(__name__)
 
 # Progressive order: the drillhole + pXRF model is built (and, with `on_model`, handed out) before
 # terrain; terrain then updates the model. A terrain failure never removes the drillhole model.
-STAGES = ("validate_url", "verify_access", "discover_drillholes", "read_tables", "normalise", "qaqc_xyz",
-          "build_model", "terrain_search", "terrain_inspect", "terrain_elevations", "terrain_dem", "terrain_ortho",
-          "terrain_model")
-# Performance report: the processing stages A-G and the engine steps each one covers
+STAGES = ("validate_url", "verify_access", "discover_drillholes", "terrain_search", "read_collars",
+          "normalise_collars", "terrain_inspect", "terrain_elevations", "terrain_dem", "terrain_ortho",
+          "build_geometry", "read_tables", "normalise", "qaqc_xyz", "build_model", "terrain_model", "validate_run")
+# Performance report: the processing stages A-G and the engine steps each one covers (the user-visible
+# eight-stage progress is coordinator.STAGES8)
 STAGE_GROUPS = (("A", "drillhole_discovery", ("validate_url", "verify_access", "discover_drillholes")),
-                ("B", "collar_pxrf", ("read_tables", "normalise", "qaqc_xyz")),
-                ("C", "model_publication", ("build_model",)),
+                ("B", "collar_pxrf", ("read_collars", "normalise_collars", "build_geometry", "read_tables", "normalise",
+                                      "qaqc_xyz")),
+                ("C", "model_publication", ("build_model", "validate_run")),
                 ("D", "terrain_discovery", ("terrain_search", "terrain_inspect")),
                 ("E", "dem", ("terrain_dem",)),
                 ("F", "orthophoto", ("terrain_ortho",)),
@@ -189,6 +195,7 @@ class ModelResult:
     # run record / failure report: diagnostic ID, stage, exception type, code location, memory, timing
     diagnostic: dict[str, Any] = field(default_factory=dict)
     phase: str = "complete"  # "drillholes": handed out before terrain (progressive); "complete": final
+    run_stages: dict[str, Any] = field(default_factory=dict)  # v5.2: the eight stages' states (coordinator)
     # packed context for terrain retry / another area (session memory only; never sent or logged)
     retained: dict[str, Any] | None = field(default=None, repr=False)
 
@@ -248,8 +255,10 @@ class _Progress:
     """Forwards stage changes to the caller and records per-stage timings."""
 
     def __init__(self, fn: ProgressFn | None, timings: dict[str, float],
-                 cancelled: Callable[[], bool] | None = None, meter: Callable[[], dict] | None = None):
+                 cancelled: Callable[[], bool] | None = None, meter: Callable[[], dict] | None = None,
+                 stages: RunStages | None = None):
         self.fn, self.timings = fn, timings
+        self.stages = stages if stages is not None else RunStages()
         self.last_ok: str | None = None  # last stage that completed (diagnostics)
         self.failed_stage: str | None = None
         self.cancelled = cancelled or (lambda: False)
@@ -269,11 +278,22 @@ class _Progress:
             self.close()
             self.stage, self.t0 = stage, time.perf_counter()
             self.m0 = self._snap()
+        try:
+            self.stages.step(stage, detail)
+        except Exception:  # the stage display never breaks processing
+            pass
         if self.fn:
             try:
                 self.fn(stage, detail)
             except Exception:  # a progress display must never break processing
                 pass
+
+    def mark(self, key: str, state: str, reason: str = "", **info: Any) -> None:
+        """v5.2: a stage's outcome (coordinator states) - shown on the page as it happens."""
+        try:
+            self.stages.done(key, state, reason, **info)
+        except Exception:  # noqa: BLE001 - the stage display never breaks processing
+            log.warning("stage mark failed key=%s state=%s", key, state)
 
     def _snap(self) -> dict:
         try:
@@ -651,6 +671,7 @@ class _RunState:
         self.skipped_stages: list[str] = []  # stages not started (job time limit too close)
         self.terrain_status: str | None = None
         self.terrain_phases: dict = {}
+        self.terrain_diag: dict | None = None  # v5.2: the diagnostic of a terrain stage that failed before pXRF
         self.selection = None  # discovery.provenance.Selection (dataset of every table file)
         # stage B / C time split (v4.5): download, workbook open, sheet rows, header detection,
         # classification, normalisation, QA/QC + dedupe, coordinates, serialisation - seconds
@@ -752,7 +773,8 @@ def process(connector: SourceConnector, req: ProcessRequest, progress: ProgressF
             on_model: Callable[["ModelResult"], None] | None = None, deadline: float | None = None,
             area: str | None = None, retain: bool = False,
             on_early: Callable[[dict[str, Any]], None] | None = None,
-            crs_provider: Callable[[], dict[str, Any] | None] | None = None) -> ModelResult:
+            crs_provider: Callable[[], dict[str, Any] | None] | None = None,
+            stages: RunStages | None = None) -> ModelResult:
     """Run the whole live pipeline. Never raises for data or access problems: the outcome is
     in ModelResult.status / error_code / message (messages contain no credentials); a failed
     run carries `diagnostic` and the Discovery & Processing report of what it reached.
@@ -765,10 +787,13 @@ def process(connector: SourceConnector, req: ProcessRequest, progress: ProgressF
     v4.7 DEM-first: `on_early(info)` receives the collar CRS evidence and the central-repository DEM
     candidates right after the collar / survey tables are read - before the long pXRF reading - and
     `crs_provider()` returns a collar CRS the user confirmed meanwhile (applied before the model is
-    normalised, or at the latest before terrain)."""
+    normalised, or at the latest before terrain).
+    v5.2: `stages` = the coordinator's RunStages of a run made of several engine steps (the server's
+    one-click job); without it this call has its own and ends its validation stage itself."""
     return _run("import", connector, progress, cancelled, deadline,
                 lambda step, st, clock, diag_id, t0: _process(connector, req, step, st, on_model, diag_id, t0,
-                                                              clock, area, retain, on_early, crs_provider))
+                                                              clock, area, retain, on_early, crs_provider),
+                stages)
 
 
 def terrain_update(connector: SourceConnector, retained: dict[str, Any], area: str | None = None,
@@ -776,7 +801,7 @@ def terrain_update(connector: SourceConnector, retained: dict[str, Any], area: s
                    deadline: float | None = None, crs: dict[str, Any] | None = None,
                    dem: str | None = None,
                    crs_provider: Callable[[], dict[str, Any] | None] | None = None,
-                   model: ModelResult | None = None) -> ModelResult:
+                   model: ModelResult | None = None, stages: RunStages | None = None) -> ModelResult:
     """Retry the terrain stages, or load the terrain of another exploration area, for the model
     of a previous run - without re-reading the drillhole files: the normalised tables come from
     `retained` (process(..., retain=True)). Terrain already loaded for other areas is kept.
@@ -787,7 +812,8 @@ def terrain_update(connector: SourceConnector, retained: dict[str, Any], area: s
     the drillhole model when `area_reuse` allows it."""
     return _run("terrain", connector, progress, cancelled, deadline,
                 lambda step, st, clock, diag_id, t0: _terrain_retry(connector, retained, area, step, st, diag_id,
-                                                                    t0, clock, crs, dem, crs_provider, model))
+                                                                    t0, clock, crs, dem, crs_provider, model),
+                stages)
 
 
 def area_reuse(retained: dict[str, Any] | None, area: str | None, crs: dict[str, Any] | None = None,
@@ -808,10 +834,13 @@ def area_reuse(retained: dict[str, Any] | None, area: str | None, crs: dict[str,
     return (model.geo_context.get("crs") or {}).get("epsg") == (crs_now or {}).get("epsg")
 
 
-def _run(kind: str, connector: SourceConnector, progress, cancelled, deadline, body) -> ModelResult:
+def _run(kind: str, connector: SourceConnector, progress, cancelled, deadline, body,
+         stages: RunStages | None = None) -> ModelResult:
     timings: dict[str, float] = {}
     meter = getattr(connector, "metrics", None)
-    step = _Progress(progress, timings, cancelled, meter if callable(meter) else None)
+    own = stages is None
+    tracker = RunStages(memory=memory_now) if own else stages
+    step = _Progress(progress, timings, cancelled, meter if callable(meter) else None, tracker)
     st = _RunState()
     clock = StageClock(deadline)
     diag_id = secrets.token_hex(4)
@@ -862,6 +891,7 @@ def _run(kind: str, connector: SourceConnector, progress, cancelled, deadline, b
         result.discovery = _failed_discovery(connector, st, [], result.diagnostic)
     failed_stage = step.stage
     step.close()
+    _end_stages(tracker, result, failed_stage, own)
     result.timings = timings
     perf = _stage_report(step, st, result, failed_stage)
     result.diagnostic["stages"] = perf
@@ -872,6 +902,38 @@ def _run(kind: str, connector: SourceConnector, progress, cancelled, deadline, b
     _log_stages(kind, result.diagnostic.get("id"), perf)
     _log_run(result, result.diagnostic)
     return result
+
+
+def _end_stages(tracker: RunStages, result: ModelResult, failed_stage: str | None, own: bool) -> None:
+    """v5.2: the stage states at the end of one engine step. A failed step marks its stage FAILED (with the
+    reason) and the stages it never reached BLOCKED by it. A successful step closes its running stages. The
+    final validation is marked here only for a standalone call; the server's one-click job marks it when
+    every follow-up step has ended."""
+    try:
+        if not result.ok:
+            key = STEP_STAGE.get(failed_stage or "") or tracker.current or "discovery"
+            why = f"{result.error_code or result.status}: {scrub_secrets(result.message)[:300]}"
+            if tracker.state(key) not in ("FAILED",):
+                tracker.done(key, "FAILED", why)
+            if own:
+                for k in [x["key"] for x in tracker.snapshot()["stages"] if x["state"] in ("PENDING", "RUNNING")]:
+                    if k != "validation":
+                        tracker.done(k, "BLOCKED", f"not reached: the {key} stage did not complete")
+        tracker.close_running()
+        tracker.step("validate_run")
+        if result.summary:
+            tracker.info("validation", run_status=result.summary.get("run_status"),
+                         run_label=result.summary.get("run_label"))
+        if own:
+            run_status = (result.summary or {}).get("run_status") if result.ok else "FAILED"
+            label = (result.summary or {}).get("run_label") or run_status or result.status
+            tracker.done("validation", outcome_state(run_status), "" if run_status == "COMPLETE_SUCCESS" else
+                         (label if result.ok else f"{result.error_code or result.status}"))
+    except Exception as exc:  # noqa: BLE001 - the stage display never changes the result
+        log.warning("stage tracker end failed exception=%s", type(exc).__name__)
+    result.run_stages = tracker.snapshot()
+    if result.summary:
+        result.summary["run_stages"] = result.run_stages
 
 
 def _publish(ctx: dict[str, Any], built: dict[str, Any], st: "_RunState", on_model) -> ModelResult | None:
@@ -948,11 +1010,15 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
     def kind_for(sf: SourceFile, sheet: str | None) -> str | None:
         return "collar_planned" if sf.file_id in planned_ids_files else ov.kind_for(sf, sheet)
 
-    # v4.7 DEM-first precheck: the central DEM repository (listing only) and the collar / survey
-    # tables before the long pXRF reading - the collar CRS can then be confirmed while pXRF is read
+    # v4.7 DEM-first precheck: the central DEM repository (listing only). v5.2: the project's terrain folders
+    # are listed here too - project discovery is complete before the collars are read, and the DEM and the
+    # orthophoto are processed right after the collars (before the long pXRF reading)
+    terrain_on = config.raster_terrain()
     early_ctx: dict[str, Any] = {"root": root, "req": req, "files": files, "file_classes": dict(sel.classes),
-                                 "terrain_files": [f for f in files if is_terrain_file(f)] + list(plan.loose_files)}
-    if repository_urls() and config.raster_terrain():  # v4.9: legacy raster workflow only
+                                 "terrain_files": [f for f in files if is_terrain_file(f)] + list(plan.loose_files),
+                                 "terrain_roots": terrain_roots, "terrain_listed": not terrain_roots,
+                                 "terrain_listing": {}, "listing": listing, "incomplete": incomplete}
+    if repository_urls() and terrain_on:
         clock.start("dem_precheck")
         try:
             _scan_dem_repositories(connector, early_ctx, step, clock)
@@ -961,21 +1027,37 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
         except Exception as exc:  # noqa: BLE001 - the repository is retried at the terrain stage
             log.warning("dem precheck failed exception=%s", type(exc).__name__)
             early_ctx.pop("repository_scanned", None)
+    if terrain_on and terrain_roots:
+        clock.start("terrain_search")
+        _list_terrain(connector, early_ctx, step, clock)
+    n_rasters = sum(1 for f in early_ctx["terrain_files"] if is_raster(f))
+    disc_info = {"folders": listing.get("folders"), "table_files": len(files), "selected": len(to_read),
+                 "rasters": n_rasters}
+    if listing.get("unlisted_paths") or plan.stopped or not early_ctx["terrain_listed"]:
+        step.mark("discovery", "PARTIAL", f"{len(listing.get('unlisted_paths') or [])} drilling folder(s) and "
+                  f"{len((early_ctx['terrain_listing'] or {}).get('unlisted_paths') or [])} terrain folder(s) not "
+                  "listed within the time budget (not treated as empty)", **disc_info)
+    else:
+        step.mark("discovery", "COMPLETED", "", **disc_info)
 
-    # B: collar / survey / pXRF tables, one file at a time (bounded, in memory)
-    step("read_tables", f"0/{len(to_read)}")
+    # 2: collar / survey tables (bounded, in memory) and the collar CRS
+    first = [f for f in to_read if _first_named(f)]
+    rest = [f for f in to_read if not _first_named(f)]
+    cur = {"step": "read_collars", "before": 0, "n": len(first)}
+    step("read_collars", f"0/{len(first)}")
+    step.stages.files("collars", 0, len(first))
     clock.start("read_tables")
-    done_before = [0]
 
     def on_file(i: int, n: int, sf: SourceFile) -> None:
-        st.item, st.files_read = sf.full_path, done_before[0] + i - 1
-        step("read_tables", f"{done_before[0] + i}/{len(to_read)}")
+        st.item, st.files_read = sf.full_path, cur["before"] + i - 1
+        key = "collars" if cur["step"] == "read_collars" else "pxrf"
+        step.stages.files(key, i, cur["n"])
+        step(cur["step"], f"{i}/{cur['n']}")
+
     def read(batch: list[SourceFile]) -> DiscoveryResult:
         return discover(_collars_first(batch), connector.fetch, exclude=ov.is_excluded, column_map=ov.column_map_for,
                         kind_for=kind_for, on_file=on_file, stop=clock.expired, timer=st.read_timer)
-    first = [f for f in to_read if _first_named(f)]
     disc_first = read(first) if first else DiscoveryResult()
-    done_before[0] = len(first)
     early = _early_info(disc_first, ov, early_ctx, connector)
     st.early = early
     if on_early is not None:
@@ -983,7 +1065,61 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
             on_early(early)
         except Exception:  # noqa: BLE001 - a display callback never breaks processing
             pass
-    rest = [f for f in to_read if not _first_named(f)]
+    step("normalise_collars")
+    confirmed = crs_provider() if crs_provider is not None else None
+    if confirmed and confirmed.get("epsg") and not (req.mapping or {}).get("crs"):
+        req = _with_crs(req, confirmed)
+        ov = Overrides.from_dict(req.mapping)
+    early_t = _collar_tables(disc_first, files, ov, filt, connector, sel.classes)
+    n_xy = int((early_t["collars"]["Easting"].notna() & early_t["collars"]["Northing"].notna()).sum()) \
+        if len(early_t["collars"]) else 0
+    ecrs = early_t["crs"]
+    crs_ok = bool(ecrs.get("status") in CONFIRMED_CRS and ecrs.get("epsg"))
+    col_info = {"collar_tables": len(disc_first.by_kind("collar")), "survey_tables": len(disc_first.by_kind("survey")),
+                "collars": int(len(early_t["collars"])), "collars_xy": n_xy,
+                "collars_measured_z": int(early_t["collars"]["Elevation"].notna().sum()) if len(early_t["collars"]) else 0,
+                "crs_status": ecrs.get("status"), "crs_epsg": ecrs.get("epsg")}
+    if not n_xy:
+        step.mark("collars", "PARTIAL", "no collar coordinates in the collar / survey tables read so far - collar "
+                  "sheets of other workbooks are read with the pXRF files", **col_info)
+    elif not crs_ok:
+        step.mark("collars", "PARTIAL", f"collar coordinate system {ecrs.get('status') or 'UNKNOWN'}: confirm the "
+                  "collar EPSG - the DEM and orthophoto wait for it (never guessed)", **col_info)
+    else:
+        step.mark("collars", "COMPLETED", "", **col_info)
+
+    # 3-4: DEM and orthophoto right after the collars (v5.2) when the collar CRS is known; otherwise they wait
+    candidates = terrain_on and (bool(terrain_roots) or any(is_raster(f) for f in early_ctx["terrain_files"])
+                                 or bool(repository_urls()))
+    early_terrain: TerrainResult | None = None
+    early_ctx["ov"] = ov
+    if candidates and crs_ok and n_xy and area is None:
+        early_terrain = _early_terrain(connector, early_t, early_ctx, step, st, clock, diag_id, t0)
+    elif candidates:
+        why = ("waiting for collar coordinates (read with the pXRF workbooks)" if not n_xy else
+               "waiting for the collar coordinate system (confirm the EPSG; never guessed)" if not crs_ok else
+               "the selected area's terrain is read after the drillhole model")
+        step.stages.wait("dem", why)
+        step.stages.wait("ortho", why)
+    elif not terrain_on:
+        for k in ("dem", "ortho"):
+            step.mark(k, "SKIPPED", "raster terrain is switched off on this server (NGM_RASTER_TERRAIN=0)")
+    else:
+        step.mark("dem", "SKIPPED", "NOT_FOUND: no DEM/DTM/DSM raster in the project folders and no DEM repository "
+                                    "configured")
+        step.mark("ortho", "SKIPPED", "NOT_FOUND: no RGB orthophoto raster in the project folders")
+
+    # 5: drillhole geometry - trajectories from the collars (with DEM-derived elevations) and surveys
+    step("build_geometry")
+    _mark_geometry(step, early_t, early_terrain, ov)
+    early_holes = {h for h in early_t["collars"]["Hole_ID"] if isinstance(h, str)} if len(early_t["collars"]) else set()
+    del early_t
+    release_memory()
+
+    # 6: pXRF tables, one file at a time (bounded, in memory)
+    cur.update(step="read_tables", before=len(first), n=len(rest))
+    step("read_tables", f"0/{len(rest)}")
+    step.stages.files("pxrf", 0, len(rest))
     disc_rest, integrated = _read_with_integrated(read, rest, files, ov, connector, req.datasets, pre=disc_first)
     disc = _merge_disc([disc_first, disc_rest])
     if integrated:
@@ -1012,22 +1148,18 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
            "source_fp": fingerprint([(f["file_id"], f["checksum"] or f["modified_time"] or f["size"])
                                      for f in manifest_files] + [sorted(req.holes or []), ov.raw]),
            "incomplete": incomplete, "plan": plan.report(), "terrain_roots": terrain_roots,
-           "terrain_files": [f for f in files if is_terrain_file(f)] + list(plan.loose_files),
-           "terrain_listed": not terrain_roots, "terrain_listing": {}, "crs_provider": crs_provider,
-           "early": early}
+           "terrain_files": early_ctx["terrain_files"], "terrain_listed": early_ctx["terrain_listed"],
+           "terrain_listing": early_ctx["terrain_listing"], "crs_provider": crs_provider, "early": early}
     for k in ("repository", "repository_report", "repository_scanned"):  # the precheck's repository search
         if k in early_ctx:
             ctx[k] = early_ctx[k]
-    if early_ctx.get("repository_scanned"):
-        seen = {f.file_id for f in ctx["terrain_files"]}
-        ctx["terrain_files"] += [f for f in early_ctx["terrain_files"] if f.file_id not in seen]
+    if not ctx["terrain_listed"]:
+        incomplete.append("D")
 
-    # C: the drillhole + pXRF model, published before any terrain work
-    legacy = config.raster_terrain()
-    candidates = legacy and (bool(terrain_roots) or any(is_raster(f) for f in ctx["terrain_files"])
-                             or bool(repository_urls()))
-    if not legacy:  # v4.9: project rasters are never read - Google Maps in the browser is the geographical view
+    if not terrain_on:  # project rasters switched off by the deployment
         pending = raster_terrain_disabled()
+    elif early_terrain is not None:
+        pending = early_terrain
     else:
         pending = TerrainResult(status="PENDING" if candidates else "NO_TERRAIN",
                                 message="Terrain is searched and read after the drillhole model is shown." if candidates
@@ -1035,16 +1167,45 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
         if not candidates:
             pending.dem_diagnosis = dem_diagnosis(pending, 0, False)
     # v4.9: a collar CRS confirmed while the tables were normalised is applied before the model is built
-    # (v4.8 applied it only at the terrain stage - without terrain the model kept CRS UNKNOWN)
-    _apply_late_crs(tables, ctx)
+    crs_late = _apply_late_crs(tables, ctx)
+    if early_terrain is not None:
+        # v5.2: the terrain read before pXRF stays valid unless the collar CRS changed meanwhile or collars that
+        # need a DEM elevation appeared in the pXRF workbooks (then the terrain is read again for the final collars)
+        new = _collars_needing_dem(tables, early_holes)
+        if crs_late or new:
+            why = ("the collar CRS was confirmed during the pXRF reading" if crs_late else
+                   f"{new} collar(s) without a measured elevation were found in the pXRF workbooks")
+            step.stages.wait("dem", f"read again: {why}")
+            step.stages.wait("ortho", f"read again: {why}")
+            ctx["crs_late"] = crs_late
+            early_terrain = None
+            pending = TerrainResult(status="PENDING", message=f"Terrain is read again: {why}.")
+    if early_terrain is not None:
+        frames = (_pack_frames(tables) or False) if retain else None  # v4.8: packed before the model is built
+        step("qaqc_xyz")
+        built = _finish(tables, early_terrain, ctx)
+        _mark_pxrf(step, built, disc)
+        step("build_model")
+        final = _assemble(ctx, built)
+        if early_terrain.status == "FAILED" and getattr(st, "terrain_diag", None):
+            final = _terrain_stopped(final, "FAILED", early_terrain.message, st.terrain_diag)  # its diagnostic ID
+        _mark_unified(step, final)
+        final.phase = "complete"
+        if retain and _retainable(final):
+            final.retained = _retain(connector, tables, ctx, final, early_terrain, frames)
+        return final
+
+    # without a confirmed collar CRS: the drillhole model is published first and the terrain follows
     step("qaqc_xyz")
     built = _finish(tables, pending, ctx)
+    _mark_pxrf(step, built, disc)
     step("build_model")
     result: ModelResult | None = None
     if on_model is not None and candidates:
         result = _publish(ctx, built, st, on_model)
     if not candidates:  # nothing to search for: the drillhole model is the final model
         final = result if result is not None else _assemble(ctx, built)
+        _mark_unified(step, final)
         final.phase = "complete"
         if retain and _retainable(final):
             final.retained = _retain(connector, tables, ctx, final)
@@ -1054,6 +1215,244 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
     # a time budget here keeps the drillhole model and reports the terrain stage as incomplete
     return _terrain_stages(connector, tables, ctx, built, result, step, st, clock, diag_id, t0, area, retain)
 
+
+def _collar_tables(disc: DiscoveryResult, files: list[SourceFile], ov: Overrides, filt, connector,
+                   file_classes: dict[str, str] | None) -> dict[str, Any]:
+    """v5.2: the collar, planned-collar and survey tables read so far, normalised on their own (the DEM and the
+    drillhole geometry need them before pXRF). The final model normalises every table again."""
+    only = DiscoveryResult(file_reports=disc.file_reports, content_sha256=disc.content_sha256,
+                           access_issues=disc.access_issues, not_read=disc.not_read)
+    only.tables = [t for t in disc.tables if t.kind in ("collar", "collar_planned", "survey")]
+    return _normalise_tables(only, files, ov, filt, connector, file_classes=file_classes)
+
+
+def _collars_needing_dem(tables: dict[str, Any], early_holes: set[str]) -> int:
+    """Collars of the final tables that were not known when the terrain was read and have no elevation."""
+    c = tables.get("collars")
+    if c is None or not len(c):
+        return 0
+    need = c["Elevation"].isna() & c["Easting"].notna() & c["Northing"].notna()
+    return int(sum(1 for h in c.loc[need, "Hole_ID"] if isinstance(h, str) and h not in early_holes))
+
+
+def _list_terrain(connector, ctx: dict[str, Any], step: _Progress, clock: StageClock) -> None:
+    """Terrain folders of the project (rasters only, photo folders not paged): into ctx terrain_files /
+    terrain_listing / terrain_listed. A folder not listed is reported, never treated as empty."""
+    step("terrain_search")
+    tl: dict = {}
+    found = connector.list_tree(
+        ctx["root"], is_terrain_file, None, tl,
+        progress=lambda nf, nk: step("terrain_search", f"{nf} folders · {nk} rasters"),
+        scope=TerrainScope(), starts=[(t["id"], t["path"], TIER_PRIORITY) for t in ctx["terrain_roots"]],
+        stop=clock.expired, media_cutoff=True) if ctx["terrain_roots"] else []
+    tl.pop("paths", None)
+    tl.pop("file_tiers", None)
+    seen = {f.file_id for f in ctx["terrain_files"]}
+    ctx["terrain_files"] = ctx["terrain_files"] + [f for f in found if f.file_id not in seen]
+    ctx["terrain_listing"] = {k: v for k, v in tl.items() if k not in ("failed_requests",)}
+    ctx["terrain_listed"] = not tl.get("unlisted_paths")
+    for i in tl.get("access_issues") or []:  # a terrain folder that could not be listed
+        ctx["listing"].setdefault("access_issues", []).append({**i, "stage": "D"})
+
+
+def _early_terrain(connector, t: dict[str, Any], ctx: dict[str, Any], step: _Progress, st: "_RunState",
+                   clock: StageClock, diag_id: str, t0: float) -> TerrainResult:
+    """v5.2 stages 3-4: DEM (content check at the collars, collar elevations, overview terrain) and orthophoto
+    (texture on the overview) for the collars read so far, before pXRF. A failure here never stops the run:
+    the drillhole and pXRF stages go on without terrain (cancellation still stops the run)."""
+    if not clock.can_start_terrain():
+        st.skipped_stages = ["D", "E", "F", "G"]
+        ctx["incomplete"] += ["D", "E", "F", "G"]
+        terrain = TerrainResult(status="NOT_STARTED", message="Terrain was not started: the job time limit was "
+                                                              "too close. Use 'Retry terrain' - the drillhole model "
+                                                              "is kept.")
+        _mark_terrain(step, terrain)
+        return terrain
+    try:
+        if repository_urls() and not ctx.get("repository_scanned"):
+            _scan_dem_repositories(connector, ctx, step, clock)
+        step.stages.hold("dem", "ortho")
+        step("terrain_inspect")
+        terrain = build_terrain(connector, ctx["terrain_files"], t["collars"], t["crs"], ctx["ov"].terrain_roles,
+                                progress=lambda d: step(step.stage or "terrain_inspect", d),
+                                cancelled=step.cancelled, area_holes=None, phase=lambda name: step(name),
+                                deadline=clock.deadline_for, repository=ctx.get("repository"))
+        _terrain_notes(terrain, ctx, st)
+    except (ProcessingError, ReadLimit):  # cancellation / time limit of the job
+        raise
+    except Exception as exc:  # noqa: BLE001 - incl. MemoryError and Drive errors: the run goes on without it
+        gc.collect()
+        d = _diagnostic(diag_id, "memory" if isinstance(exc, MemoryError) else "internal", step, st, exc, t0)
+        log.error("terrain stage failed diag=%s exception=%s location=%s", diag_id, type(exc).__name__,
+                  " <- ".join(reversed(d["location"])) or "-")
+        terrain = TerrainResult(status="FAILED", message=f"Terrain could not be read ({type(exc).__name__}, "
+                                                         f"diagnostic ID {diag_id}); the drillhole model is built "
+                                                         "without it.")
+        st.terrain_diag = d
+    st.terrain_status = terrain.status
+    _mark_terrain(step, terrain)
+    release_memory()
+    return terrain
+
+
+def _terrain_notes(terrain: TerrainResult, ctx: dict[str, Any], st: "_RunState") -> None:
+    """Repository hints, the DEM diagnosis and incomplete terrain stages of a terrain read."""
+    terrain.repository = ctx.get("repository_report") or {}
+    for rep in terrain.repository.get("repositories") or []:  # never reported as "no DEM found"
+        if rep.get("status") == "NOT_ACCESSIBLE":
+            terrain.hints.append(f"Central DEM repository {rep['index']} could not be read with this account "
+                                 f"({rep.get('code')}): {rep.get('message') or ''}".strip())
+        elif rep.get("status") == "SEARCH_INCOMPLETE":
+            terrain.hints.append(f"Central DEM repository {rep['index']}: {rep['unlisted']} folder(s) not "
+                                 "listed within the time budget (not treated as empty) - Retry terrain.")
+    reps = terrain.repository.get("repositories") or []
+    # "no match" only when every repository was searched completely - never for one not read
+    if repository_urls() and ctx.get("repository_scanned") and reps and all(
+            r.get("status") == "SEARCHED" for r in reps) and not any(
+            r.get("matched") or r.get("spatial_candidates") for r in reps):
+        names = ", ".join(p["name"] for p in terrain.repository.get("projects") or []) or "none recognised"
+        terrain.hints.append(f"No DEM in the central repository matches this project (project names used: "
+                             f"{names}).")
+    terrain.dem_diagnosis = dem_diagnosis(terrain, len(repository_urls()), bool(ctx.get("repository_scanned")))
+    st.terrain_phases = terrain.phases
+    inc = ctx.setdefault("incomplete", [])
+    if not ctx.get("terrain_listed") or "terrain_inspect" in terrain.incomplete:
+        inc.append("D")
+    if "terrain_dem" in terrain.incomplete:
+        inc.append("E")
+    if "terrain_ortho" in terrain.incomplete:
+        inc.append("F")
+
+
+def _mark_terrain(step: _Progress, terrain: TerrainResult) -> None:
+    """v5.2: the DEM and orthophoto stages from the terrain's own statuses - never NOT_NEEDED for a stage that
+    was blocked, never 'loaded' for an orthophoto that is not draped."""
+    ts, msg = terrain.status, terrain.message or ""
+    sts = terrain.statuses or {}
+    if ts == "DISABLED":
+        for k in ("dem", "ortho"):
+            step.mark(k, "SKIPPED", "raster terrain is switched off on this server (NGM_RASTER_TERRAIN=0)")
+        return
+    if ts == "NOT_STARTED":
+        for k in ("dem", "ortho"):
+            step.mark(k, "BLOCKED", msg)
+        return
+    if ts in ("FAILED", "CANCELLED") and not sts:
+        step.mark("dem", "FAILED", msg)
+        step.mark("ortho", "BLOCKED", f"the terrain read failed: {msg}")
+        return
+    d, o, c = sts.get("dem") or {}, sts.get("ortho") or {}, sts.get("collar_elevation") or {}
+    ds, os_ = d.get("status"), o.get("status")
+    dinfo = {"file": d.get("file"), "status": ds, "terrain": ts, "collars_missing_z": c.get("missing"),
+             "collars_recovered": c.get("recovered"), "collar_elevation": c.get("status")}
+    dwhy = f"{ds}: {d.get('reason') or msg}"
+    if ds == "LOADED":
+        step.mark("dem", "PARTIAL" if ts == "PARTIAL" or c.get("status") in ("PARTIAL", "NOT_RECOVERED") else
+                  "COMPLETED", "" if ts != "PARTIAL" and c.get("status") not in ("PARTIAL", "NOT_RECOVERED") else
+                  (msg if ts == "PARTIAL" else f"collar elevations {c.get('status')}: {c.get('reason') or ''}"),
+                  **dinfo)
+    elif ds == "COLLARS_ONLY":
+        step.mark("dem", "PARTIAL", f"the DEM is valid at the collars but its terrain was not read - {ts}: {msg}",
+                  **dinfo)
+    elif ds in ("NOT_FOUND", None):
+        step.mark("dem", "SKIPPED", f"NOT_FOUND: {d.get('reason') or msg}", **dinfo)
+    else:
+        step.mark("dem", "FAILED" if d.get("first_failed") == "terrain_read" else "BLOCKED", dwhy, **dinfo)
+    oinfo = {"file": o.get("file"), "status": os_}
+    if os_ == "LOADED":
+        step.mark("ortho", "COMPLETED", "", **oinfo)
+    elif os_ == "AREA_NOT_SELECTED":
+        step.mark("ortho", "PARTIAL", f"{os_}: {o.get('reason') or ''}", **oinfo)
+    elif os_ in ("NOT_FOUND", None):
+        step.mark("ortho", "SKIPPED", f"NOT_FOUND: {o.get('reason') or 'no RGB orthophoto was found'}", **oinfo)
+    elif ds not in ("LOADED",) and os_ in ("OK", "FOUND"):
+        step.mark("ortho", "BLOCKED", f"no terrain surface to drape it on - DEM {dwhy}", **oinfo)
+    else:
+        step.mark("ortho", "BLOCKED", f"{os_}: {o.get('reason') or ''}", **oinfo)
+
+
+def _mark_geometry(step: _Progress, t: dict[str, Any], terrain: TerrainResult | None, ov: Overrides) -> None:
+    """v5.2 stage 5: trajectories of the collars read so far (with DEM-derived elevations when the DEM gave
+    them); the final model rebuilds them with every collar."""
+    collars, surveys = t["collars"], t["surveys"]
+    if not len(collars):
+        step.mark("geometry", "BLOCKED", "no collar table read yet - the geometry is built with the collar sheets "
+                                         "found in the pXRF workbooks", holes=0)
+        return
+    if terrain is not None:
+        collars = _apply_dem_elevation(collars, terrain, [])
+    dips = list(collars["Dip"].dropna()) + (list(surveys["Dip"].dropna()) if len(surveys) else [])
+    convention, _ = detect_dip_convention(dips, ov.dip_convention)
+    trajs, _ = build_trajectories(collars, surveys, convention)
+    modes = [tr.coord_mode for tr in trajs.values()]
+    info = {"holes": len(trajs), "absolute": modes.count("ABSOLUTE"), "relative": modes.count("RELATIVE"),
+            "no_xy": modes.count("NONE"), "surveyed": sum(1 for tr in trajs.values() if tr.stations),
+            "dem_derived_z": sum(1 for h in (terrain.filled if terrain is not None else {}) if h in trajs)}
+    if info["absolute"] == info["holes"]:
+        step.mark("geometry", "COMPLETED", "", **info)
+    else:
+        step.mark("geometry", "PARTIAL", f"{info['relative']} hole(s) without a collar elevation (relative depth "
+                                         f"preview only), {info['no_xy']} without coordinates", **info)
+
+
+def _mark_pxrf(step: _Progress, built: dict[str, Any], disc: DiscoveryResult) -> None:
+    """v5.2 stage 6: readings read, placed along the trajectories, and files still waiting."""
+    r, v = built["readings"], built["values"]
+    stc = r["Validation_Status"].value_counts().to_dict() if len(r) else {}
+    info = {"readings": int(len(r)), "placed": int(stc.get("VALID", 0)), "relative": int(stc.get("RELATIVE_ONLY", 0)),
+            "excluded": int(stc.get("EXCLUDED", 0)), "elements": int(v["Element"].nunique()) if len(v) else 0,
+            "files_waiting": int(disc.not_read)}
+    if not len(r):
+        step.mark("pxrf", "SKIPPED" if not disc.by_kind("pxrf") and not disc.not_read else "PARTIAL",
+                  "no pXRF table in the selected data" if not disc.by_kind("pxrf") else
+                  "no pXRF reading could be read from the pXRF tables", **info)
+    elif disc.not_read:
+        step.mark("pxrf", "PARTIAL", f"{disc.not_read} file(s) wait for the next batch (read automatically)", **info)
+    elif not info["placed"]:
+        step.mark("pxrf", "PARTIAL", "no reading could be placed in absolute 3D (see the drillhole audit)", **info)
+    else:
+        step.mark("pxrf", "COMPLETED", "", **info)
+
+
+def _refresh_collars_geometry(step: _Progress, final: ModelResult) -> None:
+    """v5.2: stages 2 and 5 marked early (before pXRF) are brought up to date with the final model - a collar CRS
+    confirmed during the run, collar sheets found in the pXRF workbooks and DEM-derived collar elevations change
+    them. A stage keeps PARTIAL with the final counts when the final model still lacks something."""
+    s = final.summary or {}
+    crs = (final.geo_context or {}).get("crs") or {}
+    if step.stages.state("collars") == "PARTIAL" and crs.get("epsg") and crs.get("status") in CONFIRMED_CRS:
+        step.mark("collars", "COMPLETED", "", crs_status=crs.get("status"), crs_epsg=crs.get("epsg"),
+                  crs_confirmed_during_run=True)
+    if step.stages.state("geometry") not in ("PARTIAL", "BLOCKED", "COMPLETED"):
+        return
+    rel, ab = s.get("holes_relative_only") or 0, s.get("holes_absolute_3d") or 0
+    info = {"holes_absolute_3d": ab, "holes_relative_only": rel, "collars_dem_derived": s.get("collars_dem_derived")}
+    if rel:
+        step.mark("geometry", "PARTIAL", f"{rel} hole(s) without a collar elevation (relative depth preview only); "
+                                         f"{ab} in absolute 3D", **info)
+    elif ab:
+        step.mark("geometry", "COMPLETED", "", **info)
+
+
+def _mark_unified(step: _Progress, final: ModelResult) -> None:
+    """v5.2 stage 7: the unified model - drillholes, pXRF, DEM terrain and orthophoto together."""
+    s = final.summary or {}
+    sts = s.get("statuses") or {}
+    info = {"holes_absolute_3d": s.get("holes_absolute_3d"), "readings_valid": s.get("readings_valid"),
+            "terrain": (sts.get("terrain") or {}).get("status"), "ortho": (sts.get("ortho") or {}).get("status")}
+    if not final.ok:
+        step.mark("unified", "FAILED", f"{final.error_code or final.status}", **info)
+        return
+    _refresh_collars_geometry(step, final)
+    step.stages.info("geometry", holes_absolute_3d=s.get("holes_absolute_3d"), holes_relative_only=s.get("holes_relative_only"))
+    label = s.get("run_label") or ""
+    if (sts.get("terrain") or {}).get("status") == "PENDING":
+        step.mark("unified", "PARTIAL", "drillhole model shown; the terrain is added next", **info)
+    elif label.startswith("PARTIAL_SUCCESS —"):
+        step.mark("unified", "PARTIAL", label + ((": " + (sts.get("unified") or {}).get("reason", "")) if
+                                                 (sts.get("unified") or {}).get("reason") else ""), **info)
+    else:
+        step.mark("unified", "COMPLETED", "", **info)
 
 def _terrain_roots(plan: Plan, listing: dict) -> list[dict]:
     seen: set[str] = set()
@@ -1102,60 +1501,30 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
                                               "'Retry terrain' - the drillhole model is kept.")
             if previous is not None:
                 terrain.message = "Terrain was not retried: the job time limit was too close."
+            if previous is not None and previous.status not in ("PENDING", "NOT_STARTED"):
+                step.stages.wait("dem", terrain.message)
+                step.stages.wait("ortho", terrain.message)
         else:
-            # D: terrain discovery - deferred terrain folders, rasters only, photo folders not paged
-            step("terrain_search")
+            # D: terrain discovery - terrain folders not listed yet (v5.2: normally listed with the project
+            # discovery), rasters only, photo folders not paged
             clock.start("terrain_search")
             if not ctx.get("terrain_listed"):
-                tl: dict = {}
-                found = connector.list_tree(
-                    ctx["root"], is_terrain_file, None, tl,
-                    progress=lambda nf, nk: step("terrain_search", f"{nf} folders · {nk} rasters"),
-                    scope=TerrainScope(), starts=[(t["id"], t["path"], TIER_PRIORITY) for t in ctx["terrain_roots"]],
-                    stop=clock.expired, media_cutoff=True) if ctx["terrain_roots"] else []
-                tl.pop("paths", None)
-                tl.pop("file_tiers", None)
-                seen = {f.file_id for f in ctx["terrain_files"]}
-                ctx["terrain_files"] = ctx["terrain_files"] + [f for f in found if f.file_id not in seen]
-                ctx["terrain_listing"] = {k: v for k, v in tl.items() if k not in ("failed_requests",)}
-                ctx["terrain_listed"] = not tl.get("unlisted_paths")
-                for i in tl.get("access_issues") or []:  # a terrain folder that could not be listed
-                    ctx["listing"].setdefault("access_issues", []).append({**i, "stage": "D"})
+                _list_terrain(connector, ctx, step, clock)
             if repository_urls() and not ctx.get("repository_scanned"):
                 _scan_dem_repositories(connector, ctx, step, clock)
+            step.stages.hold("dem", "ortho")
+            step("terrain_inspect")
             terrain = build_terrain(connector, ctx["terrain_files"], tables["collars"], tables["crs"],
                                     ctx["ov"].terrain_roles, progress=lambda d: step(step.stage or "terrain_inspect", d),
                                     cancelled=step.cancelled, area_holes=_area_holes(built["areas"] if built is not None
                                                                            else ctx.get("hole_areas"), area),
                                     phase=lambda name: step(name), deadline=clock.deadline_for,
                                     repository=ctx.get("repository"), dem_choice=ctx.get("dem_choice"))
-            terrain.repository = ctx.get("repository_report") or {}
-            for rep in terrain.repository.get("repositories") or []:  # never reported as "no DEM found"
-                if rep.get("status") == "NOT_ACCESSIBLE":
-                    terrain.hints.append(f"Central DEM repository {rep['index']} could not be read with this account "
-                                         f"({rep.get('code')}): {rep.get('message') or ''}".strip())
-                elif rep.get("status") == "SEARCH_INCOMPLETE":
-                    terrain.hints.append(f"Central DEM repository {rep['index']}: {rep['unlisted']} folder(s) not "
-                                         "listed within the time budget (not treated as empty) - Retry terrain.")
-            reps = terrain.repository.get("repositories") or []
-            # "no match" only when every repository was searched completely - never for one not read
-            if repository_urls() and ctx.get("repository_scanned") and reps and all(
-                    r.get("status") == "SEARCHED" for r in reps) and not any(
-                    r.get("matched") or r.get("spatial_candidates") for r in reps):
-                names = ", ".join(p["name"] for p in terrain.repository.get("projects") or []) or "none recognised"
-                terrain.hints.append(f"No DEM in the central repository matches this project (project names used: "
-                                     f"{names}).")
             if previous is not None:
                 terrain = _merge_terrain(previous, terrain)
-            terrain.dem_diagnosis = dem_diagnosis(terrain, len(repository_urls()), bool(ctx.get("repository_scanned")))
-            st.terrain_phases = terrain.phases
-            if not ctx.get("terrain_listed") or "terrain_inspect" in terrain.incomplete:
-                incomplete.append("D")
-            if "terrain_dem" in terrain.incomplete:
-                incomplete.append("E")
-            if "terrain_ortho" in terrain.incomplete:
-                incomplete.append("F")
+            _terrain_notes(terrain, ctx, st)
         st.terrain_status = terrain.status
+        _mark_terrain(step, terrain)
         # G: DEM samples / derived elevations change collars and audit reasons: recompute; otherwise
         # only the terrain state changes
         step("terrain_model")
@@ -1192,10 +1561,16 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
         base = st.delivered or result
         cancelled = getattr(exc, "code", "") == "CANCELLED"
         st.terrain_status = "CANCELLED" if cancelled else "FAILED"
-        return _terrain_stopped(base, "CANCELLED" if cancelled else "FAILED",
-                                "Terrain was cancelled; the drillhole model is complete without it." if cancelled else
-                                f"Terrain stopped ({getattr(exc, 'code', '')}); the drillhole model is shown "
-                                "without it.")
+        step.stages.release("dem", "ortho")
+        out = _terrain_stopped(base, "CANCELLED" if cancelled else "FAILED",
+                               "Terrain was cancelled; the drillhole model is complete without it." if cancelled else
+                               f"Terrain stopped ({getattr(exc, 'code', '')}); the drillhole model is shown "
+                               "without it.")
+        for k in ("dem", "ortho"):
+            if step.stages.state(k) in ("PENDING", "RUNNING"):
+                step.mark(k, "FAILED" if not cancelled else "BLOCKED", out.terrain_report.get("message") or "")
+        _mark_unified(step, out)
+        return out
     except Exception as exc:  # incl. MemoryError and Drive errors: terrain never removes the model
         gc.collect()
         if reuse is not None:
@@ -1211,10 +1586,16 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
             status="FAILED", message="Terrain could not be applied."), ctx))
         out = _terrain_stopped(base, "FAILED", f"Terrain could not be applied ({type(exc).__name__}, diagnostic "
                                                f"ID {diag_id}); the drillhole model is shown without it.", d)
+        step.stages.release("dem", "ortho")
+        for k in ("dem", "ortho"):
+            if step.stages.state(k) in ("PENDING", "RUNNING"):
+                step.mark(k, "FAILED", out.terrain_report.get("message") or "")
+        _mark_unified(step, out)
         if retain and out.ok:
             out.retained = _retain(connector, tables, ctx, out, previous, frames)
         return out
     final.phase = "complete"
+    _mark_unified(step, final)
     if retain and _retainable(final):
         final.retained = _retain(connector, tables, ctx, final, terrain, frames)
     return final
@@ -1275,8 +1656,9 @@ def _terrain_stopped(result: ModelResult, status: str, message: str, diag: dict 
     result.terrain_report = {**(result.terrain_report or {}), "status": status, "message": message}
     result.terrain_gz = None
     result.summary["terrain_status"] = status
-    if result.summary.get("run_status") == "SUCCESS":
+    if result.summary.get("run_status") == "COMPLETE_SUCCESS":
         result.summary["run_status"] = "PARTIAL_SUCCESS"
+    result.summary["run_label"] = TERRAIN_UNAVAILABLE
     if isinstance(result.summary.get("statuses"), dict):  # v5.1
         result.summary["statuses"]["terrain"] = {"status": status, "reason": message}
         result.summary["statuses"]["unified"] = {"status": TERRAIN_UNAVAILABLE, "reason": message}
@@ -1288,7 +1670,9 @@ def _terrain_stopped(result: ModelResult, status: str, message: str, diag: dict 
     if diag:
         result.diagnostic = {**result.diagnostic, "terrain": diag}
         disc["diagnostic"] = public_diagnostic(diag)
-    result.message = result.message.replace(" Terrain (DEM / orthophoto) is being added.", "") + " " + message
+    result.message = result.message.replace(" Terrain (DEM / orthophoto) is being added.", "")
+    if message and message not in result.message:
+        result.message += " " + message
     return result
 
 
@@ -1471,14 +1855,16 @@ def files_waiting(retained: dict[str, Any] | None) -> int:
 
 def continue_update(connector: SourceConnector, retained: dict[str, Any], progress: ProgressFn | None = None,
                     cancelled: Callable[[], bool] | None = None, deadline: float | None = None,
-                    crs_provider: Callable[[], dict[str, Any] | None] | None = None) -> ModelResult:
+                    crs_provider: Callable[[], dict[str, Any] | None] | None = None,
+                    stages: RunStages | None = None) -> ModelResult:
     """Continue processing (v4.5): read the selected files a previous run did not reach (time or
     memory budget) and merge them into the session's model. Files already read are never read
     again; the normalised tables come from `retained` (session memory only). v5.0: the next batch of
     a one-click run; `crs_provider` = a collar CRS confirmed meanwhile (applied to this batch's model)."""
     return _run("continue", connector, progress, cancelled, deadline,
                 lambda step, st, clock, diag_id, t0: _continue(connector, retained, step, st, diag_id, t0, clock,
-                                                               crs_provider))
+                                                               crs_provider),
+                stages)
 
 
 def _merge_tables(old: dict[str, Any], new: dict[str, Any], filt) -> dict[str, Any]:
@@ -1934,10 +2320,13 @@ def _model_sentence(summary: dict[str, Any]) -> str:
 def _run_outcome(status: str, placeable: int, summary: dict[str, Any], access: list[dict], limited: list,
                  incomplete: list[str], disc: DiscoveryResult, terrain: TerrainResult,
                  message: str) -> tuple[str, str]:
-    """Run status (SUCCESS / PARTIAL_SUCCESS / FAILED) and the model message with what did not complete."""
+    """Run status (COMPLETE_SUCCESS / PARTIAL_SUCCESS / FAILED) and the model message with what did not complete.
+    v5.2: COMPLETE_SUCCESS only when every part is ready - drillholes, pXRF, the DEM terrain and the orthophoto
+    texture; `summary["run_label"]` names what is missing (e.g. PARTIAL_SUCCESS — TERRAIN_READY,
+    ORTHOPHOTO_UNAVAILABLE)."""
     problems = len(access) + summary["tables_not_processed"] + len(limited) + len(incomplete)
     run_status = ("FAILED" if status != "MODEL_READY" and not placeable else
-                  "PARTIAL_SUCCESS" if problems else "SUCCESS")
+                  "PARTIAL_SUCCESS" if problems else "COMPLETE_SUCCESS")
     if status == "MODEL_READY" and problems:
         essential = sum(1 for i in access if i.get("essential"))
         parts = []
@@ -1960,18 +2349,51 @@ def _run_outcome(status: str, placeable: int, summary: dict[str, Any], access: l
         message = "Partial success: " + "; ".join(parts) + " - see Discovery & Processing. " + message
     # v5.1: terrain that was looked for but could not be shown makes the run a partial success - stated as such
     unavailable = _terrain_unavailable(terrain) if status == "MODEL_READY" else None
+    no_ortho = _ortho_unavailable(terrain) if status == "MODEL_READY" and not unavailable else None
+    label = run_status
     if unavailable:
-        if run_status == "SUCCESS":
+        if run_status == "COMPLETE_SUCCESS":
             run_status = "PARTIAL_SUCCESS"
+        label = TERRAIN_UNAVAILABLE
         message = f"{TERRAIN_UNAVAILABLE}: {unavailable}. " + message
+    elif no_ortho:
+        if run_status == "COMPLETE_SUCCESS":
+            run_status = "PARTIAL_SUCCESS"
+        label = ORTHO_UNAVAILABLE
+        message = f"{ORTHO_UNAVAILABLE}: {no_ortho}. " + message
+    elif terrain.status in ("PENDING", "NOT_STARTED") and status == "MODEL_READY":
+        if run_status == "COMPLETE_SUCCESS":
+            run_status = "PARTIAL_SUCCESS"  # never complete before the terrain was read
+        label = "PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_PENDING"
+    elif run_status == "PARTIAL_SUCCESS":
+        label = "PARTIAL_SUCCESS"
     if terrain.status == "PENDING" and status == "MODEL_READY":
         message += " Terrain (DEM / orthophoto) is being added."
-    summary["statuses"] = _statuses(status, summary, terrain, unavailable)
+    summary["run_label"] = label
+    summary["run_status"] = run_status
+    summary["statuses"] = _statuses(status, summary, terrain, unavailable, no_ortho)
     return run_status, message
 
 
 TERRAIN_UNAVAILABLE = "PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_UNAVAILABLE"
+ORTHO_UNAVAILABLE = "PARTIAL_SUCCESS — TERRAIN_READY, ORTHOPHOTO_UNAVAILABLE"
+RUN_LABELS = ("COMPLETE_SUCCESS", "PARTIAL_SUCCESS", TERRAIN_UNAVAILABLE, ORTHO_UNAVAILABLE,
+              "PARTIAL_SUCCESS — DRILLHOLES_READY, TERRAIN_PENDING", "FAILED")
 _TERRAIN_SHOWN = ("READY", "PARTIAL", "FLAT_ONLY")
+
+
+def _ortho_unavailable(terrain: TerrainResult) -> str | None:
+    """v5.2: why the DEM terrain shown has no orthophoto texture (None when the orthophoto is draped). Never
+    replaced by a geological map or a generated image: the terrain keeps its elevation colours."""
+    if terrain.status not in ("READY", "PARTIAL"):
+        return None
+    o = (terrain.statuses or {}).get("ortho") or {}
+    st = o.get("status")
+    if st == "LOADED":
+        return None
+    if st in ("NOT_FOUND", None):
+        return "no RGB orthophoto raster was found in the project folders"
+    return f"{st}" + (f" - {o['file']}" if o.get("file") else "") + (f": {o['reason']}" if o.get("reason") else "")
 
 
 def _terrain_unavailable(terrain: TerrainResult) -> str | None:
@@ -1981,11 +2403,18 @@ def _terrain_unavailable(terrain: TerrainResult) -> str | None:
     if terrain.status == "FLAT_ONLY" and d.get("file") and d.get("status") not in ("LOADED", None):
         # an orthophoto drawn flat is a preview: the DEM that was found could not give it elevations
         return f"flat orthophoto preview only - DEM {d['status']} - {d['file']}: {d.get('reason') or ''}".strip()
-    if terrain.status in _TERRAIN_SHOWN + ("DISABLED", "PENDING", "NOT_STARTED"):
+    if terrain.status == "FLAT_ONLY":  # v5.2: a flat preview is never the DEM terrain
+        return f"flat orthophoto preview only - no DEM: {d.get('reason') or 'no DEM/DTM/DSM raster was found'}"
+    if terrain.status in _TERRAIN_SHOWN + ("PENDING", "NOT_STARTED"):
         return None
+    if terrain.status in ("FAILED", "CANCELLED"):
+        return terrain.message or terrain.status
+    if terrain.status == "DISABLED":  # v5.2: the complete model includes the terrain - stated, never hidden
+        return "raster terrain is switched off on this server (NGM_RASTER_TERRAIN=0)"
     repos = (terrain.repository or {}).get("repositories") or []
     if not terrain.rasters and not repos:
-        return None
+        return ("no DEM/DTM/DSM or orthophoto raster was found in the project folders"
+                + ("" if repository_urls() else " and no central DEM repository is configured"))
     if d.get("status") == "COLLARS_ONLY" and d.get("file"):  # valid DEM: the terrain read itself is the reason
         return (f"DEM {d['file']} is valid at the collars, but its terrain was not read - {terrain.status}: "
                 f"{terrain.message or ''}").strip()
@@ -1994,10 +2423,14 @@ def _terrain_unavailable(terrain: TerrainResult) -> str | None:
     return terrain.message or terrain.status
 
 
-def _statuses(status: str, summary: dict[str, Any], terrain: TerrainResult, unavailable: str | None) -> dict:
-    """v5.1 separate statuses: drillholes / pXRF, DEM, orthophoto, collar elevation recovery, unified 3D."""
+def _statuses(status: str, summary: dict[str, Any], terrain: TerrainResult, unavailable: str | None,
+              no_ortho: str | None = None) -> dict:
+    """v5.1 separate statuses: drillholes / pXRF, DEM, orthophoto, collar elevation recovery, unified 3D.
+    v5.2 adds pXRF and the downhole assay graph (bars need readings placed along trajectories)."""
     ts = terrain.statuses or {}
     ready = status == "MODEL_READY"
+    placed = int(summary.get("readings_valid") or 0)
+    n_el = len(summary.get("elements") or [])
     unified = (TERRAIN_UNAVAILABLE if ready and unavailable else
                "MODEL_READY_WITH_TERRAIN" if ready and terrain.status in _TERRAIN_SHOWN else
                "DRILLHOLES_READY, TERRAIN_PENDING" if ready and terrain.status in ("PENDING", "NOT_STARTED") else
@@ -2009,7 +2442,17 @@ def _statuses(status: str, summary: dict[str, Any], terrain: TerrainResult, unav
             "dem": ts.get("dem") or {"status": terrain.status}, "ortho": ts.get("ortho") or {"status": terrain.status},
             "collar_elevation": ts.get("collar_elevation") or {"status": "NOT_CHECKED"},
             "terrain": {"status": terrain.status, "reason": terrain.message},
-            "unified": {"status": unified, "reason": unavailable or ""}}
+            "pxrf": {"status": ("PXRF_READY" if ready and placed else "NO_PLACED_READINGS" if ready else status),
+                     "readings_total": summary.get("readings_total"), "readings_valid": placed, "elements": n_el,
+                     "files_waiting": summary.get("files_not_read_time_budget")},
+            "assay_graph": {"status": ("ASSAY_GRAPH_READY" if ready and placed and n_el else
+                                       "NO_PLACED_READINGS" if ready else status),
+                            "readings": placed, "elements": n_el,
+                            "reason": "" if placed else "no pXRF reading is placed along a trajectory in absolute 3D"},
+            "unified": {"status": unified, "reason": unavailable or no_ortho or "",
+                        "texture": "ORTHOPHOTO" if terrain.status in ("READY", "PARTIAL") and not no_ortho else
+                                   "ELEVATION_COLOURS" if terrain.status in ("READY", "PARTIAL") else None},
+            "run": {"status": summary.get("run_status"), "label": summary.get("run_label")}}
 
 
 # the discovery steps that describe the terrain (and the access check, which includes raster reads)
@@ -2135,7 +2578,7 @@ def _access_summary(listing: dict, access: list[dict]) -> dict[str, Any]:
 
 def _discovery_checklist(root, listing: dict, disc: DiscoveryResult, built: dict, summary: dict,
                          terrain: TerrainResult, status: str, access: list[dict] | None = None,
-                         run_status: str = "SUCCESS") -> dict[str, Any]:
+                         run_status: str = "COMPLETE_SUCCESS") -> dict[str, Any]:
     """What the run actually found, step by step (shown in the discovery panel). A step is
     'done' only when it completed; missing or incompatible data is stated explicitly."""
     def files_of(kind):

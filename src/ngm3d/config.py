@@ -93,6 +93,22 @@ def auto_settings() -> dict[str, Any]:
             "min_step_s": float(a.get("min_step_s", 60))}
 
 
+def default_source(env: dict[str, str] | None = None) -> str | None:
+    """v5.3 the deployment's default project link (env NGM_DEFAULT_SOURCE_URL - a deployment setting, never in the
+    repository): the page opens it after sign-in without the link being typed. Only a Google Drive folder link is
+    accepted; anything else is ignored (None)."""
+    env = os.environ if env is None else env
+    url = (env.get("NGM_DEFAULT_SOURCE_URL") or "").strip()
+    if not url:
+        return None
+    from .connectors.urls import parse_drive_url
+    try:
+        ref = parse_drive_url(url)
+    except Exception:  # noqa: BLE001 - an invalid setting is ignored, never a failure of the page
+        return None
+    return url if getattr(ref, "kind", None) == "folder" else None
+
+
 def maps_settings(env: dict[str, str] | None = None) -> dict[str, Any]:
     """v4.9 Google Maps (browser) settings: the browser API key and map ID come from the environment only.
     v5.0: optional and OFF unless NGM_GOOGLE_MAPS_ENABLED=1 is set together with a key - never required."""

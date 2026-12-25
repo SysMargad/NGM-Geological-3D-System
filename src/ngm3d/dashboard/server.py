@@ -637,7 +637,10 @@ class Handler(BaseHTTPRequestHandler):
                 "timing": self._timing(s) if s and s.authenticated else None, "server": self._server_info(),
                 "resume": ({k: s.resume.get(k) for k in ("kind", "area")} if s and s.resume else None),
                 "pending_crs": ({"epsg": s.pending_crs.get("epsg")} if s and s.pending_crs else None),
-                "early": s.early if s else None}
+                "early": s.early if s else None,
+                # v5.3: the deployment's default project link, for signed-in users only (never to anonymous pages)
+                "default_source": config.default_source() if s and s.authenticated else None,
+                "default_source_set": bool(config.default_source())}
 
     def _timing(self, s: Session) -> dict[str, Any]:
         app = self.app

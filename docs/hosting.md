@@ -54,6 +54,7 @@ exist only in Render, never in the repository):
 | `NGM_ALLOWED_DOMAINS` | company e-mail domain(s), comma separated | config |
 | `NGM_ALLOWED_EMAILS` | optional individual accounts, comma separated (may be left empty if domains are set) | config |
 | `NGM_PUBLIC_URL` | **not needed** — Render's `RENDER_EXTERNAL_URL` is used; set only for a custom domain | config |
+| `NGM_DEFAULT_SOURCE_URL` | v5.3 optional — a Google Drive folder link opened right after sign-in without typing it (signed-in users only) | config |
 | `NGM_DEM_REPOSITORY_URLS` | **v5.0: needed for terrain** — the central DEM repository folder link(s), comma separated (read-only). `/healthz → dem_repositories_configured` shows how many are set | config |
 | `NGM_PROJECT_ALIASES` | optional: other spellings of project names, `A = A2 \| A3; B = B2` (discovery hints only; coverage is still verified) | config |
 | `NGM_GOOGLE_MAPS_API_KEY` + `NGM_GOOGLE_MAPS_ENABLED=1` | optional (v4.9 map, **off by default since v5.0** — never required): Google Maps **browser** key restricted to this site — see [google_maps_setup.md](google_maps_setup.md). The key alone does not show the map | browser key (restricted) |

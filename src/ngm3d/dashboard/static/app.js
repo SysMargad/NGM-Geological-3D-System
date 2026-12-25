@@ -3144,6 +3144,15 @@
       try { const p = await getJSON("api/progress"); if (p.job && p.job.state === "running") await follow(p.job.id); }
       catch (e) { /* nothing to follow */ }
     }
+    // v5.3: the deployment's default project (NGM_DEFAULT_SOURCE_URL) opens without typing the link - generated once
+    // per session; a link in the address (#source=) or a model already in the session takes precedence
+    if (!hp.source && S.session && !S.session.busy) {
+      const dflt = S.session.default_source;
+      if (dflt && !S.P && !(S.session.model) && canProcess()) { $("fUrl").value = dflt; setStatus("busy", t("default_source_opening")); await generate(); }
+      else if (dflt && !$("fUrl").value) $("fUrl").value = (S.session.request && S.session.request.source_url) || dflt;
+      else if (S.session.default_source_set && !canProcess() && S.session.auth_mode === "oauth")
+        setStatus("info", t("default_source_sign_in"), linkButton(t("sign_in"), signIn));
+    }
     if (hp.source) {
       $("fUrl").value = hp.source;
       if (hp.holes) $("fHoles").value = hp.holes;

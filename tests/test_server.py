@@ -666,3 +666,26 @@ def test_healthz_commit_is_a_short_hash_from_the_host_only(monkeypatch):
     for junk in ("", "main", "not-a-hash; x=1", "abc"):
         monkeypatch.setenv("RENDER_GIT_COMMIT", junk)
         assert _deployed_commit() is None
+
+
+# ------------------------------------------------------------------ v5.3 default project link
+def test_default_source_accepts_only_a_drive_folder_link():
+    from ngm3d import config
+    folder = f"https://drive.google.com/drive/folders/{syn.ALPHA_FOLDER_ID}?usp=drive_link"
+    assert config.default_source({"NGM_DEFAULT_SOURCE_URL": folder}) == folder
+    assert config.default_source({}) is None
+    assert config.default_source({"NGM_DEFAULT_SOURCE_URL": "https://example.com/folders/x"}) is None
+    assert config.default_source({"NGM_DEFAULT_SOURCE_URL": "https://drive.google.com/file/d/1Abcdefghijklmnopqrstuvwxyz/view"}) is None
+
+
+def test_default_source_is_given_to_signed_in_users_only(oauth, monkeypatch):
+    folder = f"https://drive.google.com/drive/folders/{syn.ALPHA_FOLDER_ID}"
+    monkeypatch.setenv("NGM_DEFAULT_SOURCE_URL", folder)
+    google = FakeGoogle()
+    srv, base, router = oauth(google)
+    b = Browser(base)
+    s = b.json("/api/session")[1]
+    assert s["default_source"] is None and s["default_source_set"] is True  # never handed to an anonymous page
+    _sign_in(b, google)
+    s = b.json("/api/session")[1]
+    assert s["authenticated"] and s["default_source"] == folder

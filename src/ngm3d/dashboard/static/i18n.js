@@ -487,6 +487,8 @@ window.NGM_I18N = {
     lith_report_note: "Цооног бүрд нэг баримтжуулалт: шинэ хувилбар (Rev), дараа нь сүүлд өөрчлөгдсөн файл; интервалын хуудсыг хураангуй / нэгж / бүтэц хуудаснаас илүүд үзнэ. Буруу интервал (To ≤ From) зурагдахгүй; завсрыг нөхөхгүй.",
     lith_choice_revision: "шинэ хувилбар", lith_choice_latest: "сүүлд өөрчлөгдсөн", lith_choice_most_intervals: "интервал олонтой",
     lith_choice_only: "цорын ганц файл", lith_toggle_code: "Дарж нуух / харуулах",
+    default_source_opening: "Төслийн өгөгдлийг нээж байна…",
+    default_source_sign_in: "Нэвтэрмэгц төслийн 3D загвар шууд нээгдэнэ.",
   },
   en: {
     app_title: "Geological 3D Dashboard",
@@ -974,5 +976,7 @@ window.NGM_I18N = {
     lith_report_note: "One log per drillhole: the latest revision (Rev), then the most recently modified file; the interval-log sheet is preferred over summary / unit / structure sheets. Invalid intervals (To ≤ From) are not drawn; gaps are never filled.",
     lith_choice_revision: "latest revision", lith_choice_latest: "most recently modified", lith_choice_most_intervals: "most intervals",
     lith_choice_only: "only file", lith_toggle_code: "Click to hide / show",
+    default_source_opening: "Opening the project data…",
+    default_source_sign_in: "Sign in and the project's 3D model opens directly.",
   },
 };

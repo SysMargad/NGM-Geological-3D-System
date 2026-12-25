@@ -57,6 +57,9 @@
      цооногууд (азимут оруулаагүй бол сонгосон амсруудыг дайрсан шугам; хавтгайд төсөөлсөн, хамгийн их зайг бичнэ) — бодит DEM-ийн профиль, амсар, замнал, гүний
      тэмдэг, баганууд. Баганыг дарахад 3D дээр мөн сонгогдоно. Элемент, тохиргоо солиход Drive-аас
      дахин уншихгүй.
+   - v5.3 **Линкгүй нээх**: Render-ийн тохиргоонд `NGM_DEFAULT_SOURCE_URL` (төслийн Drive фолдерын
+     линк) өгсөн бол нэвтэрмэгц 3D загвар шууд үүснэ — линк оруулах шаардлагагүй. Тохиргоогүй үед
+     `https://<самбар>/#source=<фолдерын линк>` хаягийг хадгалж (bookmark) нээхэд мөн адил.
    - v5.3 **Литологи (геологийн баримтжуулалт)**: цооног бүрийн геологийн баримтжуулалтын
      (Geological Log) Excel файлаас From / To / код / чулуулаг / тодорхойлолтыг уншиж, 3D замналын
      дагуу чулуулгийн өнгөт интервалаар харуулна (легендэд код бүр нэг удаа; «Литологи» сонголтоор
@@ -635,6 +638,10 @@ Each DEM / orthophoto step in *Discovery & Processing* also shows one outcome: `
 - **Deployment settings.**
   - `NGM_DEM_REPOSITORY_URLS`: the central DEM repository folder link(s). On Render it is entered in the
     dashboard (Environment). `/healthz → dem_repositories_configured` shows how many are set.
+  - `NGM_DEFAULT_SOURCE_URL` (v5.3, optional): a Google Drive folder link that the page opens right after
+    sign-in, without typing it (generated once per session; a model already in the session, or a link in the
+    address `#source=...`, takes precedence). Served to signed-in users only. Without the setting, a bookmark
+    `https://<dashboard>/#source=<folder link>` does the same for one person.
   - `NGM_RASTER_TERRAIN=0`: the v4.9 raster-free mode.
   - `NGM_GOOGLE_MAPS_ENABLED=1` + `NGM_GOOGLE_MAPS_API_KEY`: the optional map.
 - **Browser checks (synthetic):**

@@ -28,6 +28,9 @@ services:
         sync: false              # v5.0 (required for terrain): the central DEM repository folder link(s), comma
                                  # separated - read-only. The project's DEM / orthophoto are found there and in the
                                  # project folder itself. Without it, terrain comes from the project folder only.
+      - key: NGM_DEFAULT_SOURCE_URL
+        sync: false              # v5.3 optional: the project folder link opened after sign-in without typing it
+                                 # (a Google Drive folder link; signed-in users only). Never put it in the repository.
       - key: NGM_PROJECT_ALIASES
         sync: false              # optional: other spellings of a project name, "A = A2 | A3; B = B2" - discovery
                                  # hints only (coverage is still verified). Never written in the repository.

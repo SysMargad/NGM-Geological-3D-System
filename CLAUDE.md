@@ -143,6 +143,9 @@
   `openid email` only and is the access control (allowlist required, any-account refused); `App.connector_for` reads
   through `GoogleDriveConnector.from_env` (GOOGLE_SERVICE_ACCOUNT_JSON, read-only, a new connector per run). Default
   `user` (own token) unchanged. Tests: `tests/test_server.py` (shared reader).
+- v5.4.2: repository footprint candidates are re-ranked once the collar CRS is confirmed (`engine._ensure_repository`;
+  `scan_repositories(crs_epsg=...)` puts DEMs whose name states that EPSG first - an order, never proof). Tests:
+  `tests/test_dem_repository.py`.
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

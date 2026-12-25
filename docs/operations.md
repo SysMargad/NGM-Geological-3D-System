@@ -384,6 +384,12 @@ the account cannot open it), the rasters matched by name, the footprint candidat
 names used. "No DEM in the central repository matches" appears only after every repository was
 searched completely.
 
+Without a name match only `terrain.repository_spatial_candidates` DEMs are header-checked by footprint. v5.4.2:
+once the collar CRS is confirmed, DEMs whose name states that EPSG are checked first (an order, never proof -
+the collars must fall inside the DEM). With `NGM_DRIVE_ACCESS=service_account`, share the project's top folder
+(the one named after the project) with the service account so the project name can be read from the parent
+folders and the DEM is matched by name.
+
 | Raster status (v4.6) | Meaning / action |
 |---|---|
 | `AMBIGUOUS_PROJECT_MATCH` | DEMs named for different projects all match - choose one with *Use this DEM* |

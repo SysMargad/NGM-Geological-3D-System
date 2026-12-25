@@ -217,9 +217,13 @@ class RepositoryScan:
 
 
 def scan_repositories(connector, projects: list[dict[str, str]], stop: Callable[[], bool] | None = None,
-                      progress: Callable[[int, int], None] | None = None) -> RepositoryScan:
+                      progress: Callable[[int, int], None] | None = None,
+                      crs_epsg: int | None = None) -> RepositoryScan:
     """List the configured repositories (rasters + sidecars only) and keep the project's rasters.
-    A repository that cannot be opened is reported with the reason - never treated as empty."""
+    A repository that cannot be opened is reported with the reason - never treated as empty.
+    v5.4.2: `crs_epsg` = the CONFIRMED collar CRS. Without a name match, footprint candidates whose name states
+    that EPSG are checked first - an ordering hint only: a candidate is still used only when the collars fall
+    inside it (the name never proves the CRS or the coverage)."""
     from ..connectors.base import SourceAccessError
 
     cfg = tcfg()
@@ -265,9 +269,11 @@ def scan_repositories(connector, projects: list[dict[str, str]], stop: Callable[
                 if k:
                     similar[f.file_id] = k
             elev = [(f, None) for f, _ in others if f.file_id in similar or name_role(f)[0] in ("dem", "dsm")]
-            # ranking: similar name, shared words, then smaller files (header reads are small either way)
-            elev.sort(key=lambda fk: (fk[0].file_id not in similar, -_similarity(fk[0].name, projects),
-                                      fk[0].size or 0))
+            # ranking: similar name, the confirmed collar EPSG stated in the name (v5.4.2), shared words, then
+            # smaller files (header reads are small either way)
+            elev.sort(key=lambda fk: (fk[0].file_id not in similar,
+                                      bool(crs_epsg) and name_claims(fk[0].name).get("epsg") != crs_epsg,
+                                      -_similarity(fk[0].name, projects), fk[0].size or 0))
             chosen = elev[:max_spatial]
             rep["spatial_candidates"] = [f.name for f, _ in chosen]
             rep["similar_names"] = [f.name for f, _ in chosen if f.file_id in similar]
@@ -285,5 +291,5 @@ def scan_repositories(connector, projects: list[dict[str, str]], stop: Callable[
                 scan.files.append(f)
     groups = sorted({v["group"] for v in scan.info.values() if v["match"] == "name"})
     scan.report = {"configured": len(urls), "repositories": reps, "projects": projects,
-                   "match_groups": groups, "ambiguous": len(groups) > 1}
+                   "match_groups": groups, "ambiguous": len(groups) > 1, "crs_epsg": crs_epsg}
     return scan

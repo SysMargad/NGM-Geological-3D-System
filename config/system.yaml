@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 5.4.1
+engine_version: 5.4.2
 visualization_template: NGM-3D-v1
 
 project_name_detection:

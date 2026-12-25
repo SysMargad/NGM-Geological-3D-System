@@ -1156,7 +1156,7 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
            "terrain_listing": early_ctx["terrain_listing"], "crs_provider": crs_provider, "early": early,
            "ip_folders": list(plan.geophysics), "ip_files": [f for f in files if is_grid_file(f)],
            "ip_mode": plan.mode}
-    for k in ("repository", "repository_report", "repository_scanned"):  # the precheck's repository search
+    for k in ("repository", "repository_report", "repository_scanned", "repository_file_ids"):  # the precheck's repository search
         if k in early_ctx:
             ctx[k] = early_ctx[k]
     if not ctx["terrain_listed"]:
@@ -1275,8 +1275,7 @@ def _early_terrain(connector, t: dict[str, Any], ctx: dict[str, Any], step: _Pro
         _mark_terrain(step, terrain)
         return terrain
     try:
-        if repository_urls() and not ctx.get("repository_scanned"):
-            _scan_dem_repositories(connector, ctx, step, clock)
+        _ensure_repository(connector, ctx, step, clock, t["crs"])
         step.stages.hold("dem", "ortho")
         step("terrain_inspect")
         terrain = build_terrain(connector, ctx["terrain_files"], t["collars"], t["crs"], ctx["ov"].terrain_roles,
@@ -1518,8 +1517,7 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
             clock.start("terrain_search")
             if not ctx.get("terrain_listed"):
                 _list_terrain(connector, ctx, step, clock)
-            if repository_urls() and not ctx.get("repository_scanned"):
-                _scan_dem_repositories(connector, ctx, step, clock)
+            _ensure_repository(connector, ctx, step, clock, tables["crs"])
             step.stages.hold("dem", "ortho")
             step("terrain_inspect")
             terrain = build_terrain(connector, ctx["terrain_files"], tables["collars"], tables["crs"],
@@ -1609,7 +1607,24 @@ def _terrain_stages(connector, tables, ctx, built, result, step: _Progress, st: 
     return final
 
 
-def _scan_dem_repositories(connector, ctx: dict, step: _Progress, clock: StageClock) -> None:
+def _ensure_repository(connector, ctx: dict, step: _Progress, clock: StageClock, crs: dict | None) -> None:
+    """The repository search before a terrain build. v5.4.2: the precheck search runs before the collar CRS is
+    known; when it found no name match and left footprint candidates unchecked, it is repeated once the collar
+    CRS is CONFIRMED, so candidates whose name states that EPSG are checked first (an order, never proof)."""
+    if not repository_urls():
+        return
+    epsg = (crs or {}).get("epsg") if (crs or {}).get("status") in CONFIRMED_CRS else None
+    if not ctx.get("repository_scanned"):
+        _scan_dem_repositories(connector, ctx, step, clock, crs_epsg=epsg)
+        return
+    rep = ctx.get("repository_report") or {}
+    if epsg and not rep.get("match_groups") and rep.get("crs_epsg") != epsg and any(
+            r.get("footprint_candidates_not_checked") for r in rep.get("repositories") or []):
+        _scan_dem_repositories(connector, ctx, step, clock, crs_epsg=epsg)
+
+
+def _scan_dem_repositories(connector, ctx: dict, step: _Progress, clock: StageClock,
+                           crs_epsg: int | None = None) -> None:
     """v4.6: the configured central DEM repositories, searched for this project's rasters (stage D)."""
     root = ctx["root"]
     try:
@@ -1623,9 +1638,14 @@ def _scan_dem_repositories(connector, ctx: dict, step: _Progress, clock: StageCl
     projects = project_names(root.name, ancestors, tables, typed=getattr(req, "project_name", None))
     step("terrain_search", "DEM repository")
     scan = scan_repositories(connector, projects, stop=clock.expired,
-                             progress=lambda nf, nk: step("terrain_search", f"DEM repository · {nf} folders · {nk}"))
-    seen = {f.file_id for f in ctx["terrain_files"]}
-    ctx["terrain_files"] = ctx["terrain_files"] + [f for f in scan.files if f.file_id not in seen]
+                             progress=lambda nf, nk: step("terrain_search", f"DEM repository · {nf} folders · {nk}"),
+                             crs_epsg=crs_epsg)
+    previous = set(ctx.get("repository_file_ids") or ())  # a repeated search replaces the earlier candidates
+    kept = [f for f in ctx["terrain_files"] if f.file_id not in previous]
+    seen = {f.file_id for f in kept}
+    added = [f for f in scan.files if f.file_id not in seen]
+    ctx["terrain_files"] = kept + added
+    ctx["repository_file_ids"] = [f.file_id for f in added]
     ctx["repository"] = scan.info
     ctx["repository_report"] = scan.report
     ctx["repository_scanned"] = True

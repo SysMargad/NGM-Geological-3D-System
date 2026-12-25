@@ -131,6 +131,31 @@ def test_spatial_fallback_needs_collars_inside_in_a_confirmed_crs(repo_env):
     assert res.summary["terrain_status"] == "READY"
 
 
+def test_confirmed_collar_epsg_orders_footprint_candidates(repo_env, monkeypatch):
+    """v5.4.2: no name match (the project's parent folders unreadable to the reader) and more DEMs than footprint
+    slots: the precheck ranks the smallest first; once the collar CRS is confirmed the search is repeated and the
+    DEM whose name states that EPSG is checked first. It is used because the collars fall inside it, never
+    because of the name; the other zones' DEMs are never used."""
+    import ngm3d.terrain.repository as rp
+    base = rp.tcfg()
+    monkeypatch.setattr(rp, "tcfg", lambda: {**base, "repository_spatial_candidates": 2})
+    small = geotiff(surface()[:20, :20], x0=X0 + 90000, nodata=-9999.0)
+    near = "Survey_Block_UAVLiDAR_DEM_0p5m_EPSG32648_Baltic77.tif"
+    others = [f"Other_Block_{c}_UAVLiDAR_DEM_20m_EPSG3264{z}_Baltic77.tif" for c, z in (("A", 6), ("B", 7), ("C", 6))]
+    con = connector({near: DEM + b"\0" * 200000, **{n: small for n in others}})  # the project DEM is the largest
+    res = run(con)
+    st = rasters(res)
+    assert st[near]["repository_match"] == "spatial" and "terrain geometry" in st[near]["used_for"]
+    assert res.summary["terrain_status"] == "READY"
+    opened = [n for n in others if n in st]
+    assert len(opened) <= 1 and not any(st[n].get("used_for") for n in opened)  # 2 slots: the far DEM is not used
+    rep = res.terrain_report["repository"]
+    assert rep["crs_epsg"] == 32648 and rep["repositories"][0]["spatial_candidates"][0] == near
+    # without a confirmed EPSG the order is unchanged (smaller files first): the name alone proves nothing
+    scan = rp.scan_repositories(con, [], crs_epsg=None)
+    assert scan.report["repositories"][0]["spatial_candidates"][0] != near
+
+
 def test_unrelated_repository_dem_alone_is_never_used(repo_env):
     res = run(connector({"Fixture_Gamma_DEM.tif": FAR_DEM}))
     assert res.status == "MODEL_READY" and res.summary["terrain_status"] != "READY"

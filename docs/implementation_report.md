@@ -1,5 +1,21 @@
 # Implementation report
 
+## v5.4.2 — footprint candidates ordered by the confirmed collar EPSG (2026-12-25, engine 5.4.2)
+
+- *Observed.* With the shared reader the colleague's run showed TERRAIN_UNAVAILABLE. The service account could
+  read the linked folder but not its parent folders, so the project name (held two levels up) was not found and
+  no repository DEM matched by name. The footprint fallback then checked the smallest DEMs first (other survey
+  areas in other UTM zones, all correctly rejected) and never reached the project's own, much larger DEM.
+- *Change.* The precheck repository search runs before the collar CRS is known. When it found no name match and
+  left footprint candidates unchecked, the search is repeated once the collar CRS is CONFIRMED, and candidates
+  whose name states that EPSG are checked first (then shared words, then size). An order only: a candidate is
+  still used only when the collars fall inside it; the name never proves the CRS or the coverage, and nothing
+  happens without a confirmed collar CRS. The earlier candidates are replaced, not added.
+- *Operational fix used first.* Sharing the project's top folder with the service account makes the parent
+  names readable again (name match). The ordering change covers deployments where that is not possible.
+- Test: `tests/test_dem_repository.py::test_confirmed_collar_epsg_orders_footprint_candidates` (fails without
+  the change). **Not verified** on the real repository until the colleague's next signed-in run.
+
 ## v5.4.1 — IP search depth and the shared reader (2026-12-25, engine 5.4.1)
 
 - *IP search depth.* A colleague's first signed-in run listed the geophysics folder but offered no grid. In the real

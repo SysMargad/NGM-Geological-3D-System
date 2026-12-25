@@ -34,6 +34,7 @@ from ..connectors.drive_errors import FATAL_CODES, RESOLUTION, drive_link
 from ..models import SourceFile, SourceRoot
 from ..terrain.classify import (_has_keyword, _tokens, descend_folder, is_pointcloud, is_raster, is_sidecar,
                                 is_vector, keep_file)
+from ..geophysics.ip_grid import is_ip_folder
 from .scope import TIER_OTHER, TIER_PRIORITY, ScanScope
 
 DRILLING, TERRAIN, RAW, OTHER, SKIP, NEUTRAL = "drilling", "terrain", "raw", "other", "skip", "neutral"
@@ -101,6 +102,7 @@ class Plan:
     terrain: list[dict] = field(default_factory=list)  # {"id", "path", "role"}
     loose_files: list[SourceFile] = field(default_factory=list)  # relevant files in container folders
     other_topics: list[str] = field(default_factory=list)  # folder paths not entered (other topics)
+    geophysics: list[tuple[str, str]] = field(default_factory=list)  # v5.4: IP / geophysics folders (listed later)
     unscanned: list[str] = field(default_factory=list)  # neutral folders below the locate depth/limit
     skipped: int = 0  # administration folders
     folders_listed: int = 0
@@ -112,6 +114,7 @@ class Plan:
     def report(self) -> dict:
         return {"mode": self.mode, "drilling_folders": [p for _, p in self.drilling],
                 "terrain_folders": [t["path"] for t in self.terrain], "other_topics": self.other_topics[:200],
+                "geophysics_folders": [p for _, p in self.geophysics][:50],
                 "unscanned_folders": self.unscanned[:200], "administration_skipped": self.skipped,
                 "locate_folders_listed": self.folders_listed, "cues": self.cues,
                 "stopped_time_budget": self.stopped}
@@ -165,6 +168,9 @@ def locate(connector, root: SourceRoot, stop: Callable[[], bool] | None = None,
             if cues:  # this folder holds the drillhole data itself: read it as a whole
                 plan.drilling.append((fid, path))
                 plan.cues += cues
+                # v5.4: its geophysics sub-folders are not read with the drillhole data - noted for the IP grids
+                plan.geophysics += [(cid, f"{path}/{name}".strip("/")) for cid, name in folders
+                                    if folder_role(name) == OTHER and is_ip_folder(name)]
                 continue
             plan.loose_files += [f for f in files if keep_file(f) and is_terrain_file(f)]  # rasters of a container
             for cid, name in folders:
@@ -176,6 +182,8 @@ def locate(connector, root: SourceRoot, stop: Callable[[], bool] | None = None,
                     plan.terrain.append({"id": cid, "path": cpath, "role": role})
                 elif role == OTHER:
                     plan.other_topics.append(cpath)
+                    if is_ip_folder(name):
+                        plan.geophysics.append((cid, cpath))
                 elif role == SKIP:
                     plan.skipped += 1
                 elif depth + 1 < depth_max:

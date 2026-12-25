@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 5.3.0
+engine_version: 5.4.0
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -227,6 +227,27 @@ discovery:
                     ".tif", ".tiff", ".img", ".ecw", ".jp2", ".sid", ".vrt",
                     ".ovr", ".tfw", ".tifw", ".tiffw", ".prj", ".ige", ".rrd", ".rde", ".msk", ".wld", ".eww",
                     ".ers", ".xml", ".kml", ".kmz", ".geojson", ".gpkg", ".shp", ".las", ".laz"]
+
+# v5.4 IP 3D inversion grids (geophysics/ip_grid.py). Geophysics folders recognised by the discovery plan
+# (other-acquisition topics) are listed after the model is ready - bounded, model / 3D / inversion folders first,
+# raw / figure / GIS / section folders not entered. CSV files named like a 3D grid are offered; a grid is drawn
+# only when its extent lies at the drillholes (near_km). Loading streams ranged chunks (chunk_mb); nothing is
+# written; at most auto_load_max grids load by themselves.
+ip:
+  folder_keywords: ["geophysics", "geophysical", "геофизик", "ip", "resistivity", "chargeability",
+                    "induced polarization", "induced polarisation"]
+  priority_folder_keywords: ["3d", "model", "models", "inversion", "results", "deliverables", "validated"]
+  skip_folder_keywords: ["raw", "planning", "figures", "figure", "report", "reports", "gis", "vtk", "scripts",
+                         "sections", "photo", "photos", "2d", "2p5d"]
+  grid_file_pattern: "(^|[^a-z])3d([^a-z]|$).*grid|grid.*(^|[^a-z])3d([^a-z]|$)"
+  max_folders: 200
+  max_depth: 8
+  chunk_mb: 4
+  near_km: 3.0
+  auto_load_max: 2
+  max_cells: 2000000
+  max_loaded: 3       # grids held at once per session
+  max_points: 60000   # cells sent to the page for one property (the highest values; the rest counted)
 
 # Independent time budgets per processing stage (v4.4, engine.StageClock). A stage that reaches its
 # budget stops safely: what it produced is kept and the run is PARTIAL_SUCCESS with the stage named

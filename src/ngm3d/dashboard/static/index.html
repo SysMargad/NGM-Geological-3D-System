@@ -73,6 +73,20 @@
         <label><input id="cLabels" type="checkbox" checked><span data-i18n="labels">Drillhole labels</span></label>
         <label id="cLithWrap"><input id="cLith" type="checkbox" checked><span data-i18n="lith_toggle">Lithology (geological logs)</span></label>
       </div></div>
+    <div class="grp ip-grp" id="ipGrp" hidden><label data-i18n="ip_grp">IP 3D inversion grid</label>
+      <div class="checks"><label><input id="ipOn" type="checkbox" checked><span data-i18n="ip_show">Show IP cells</span></label></div>
+      <div class="seg" id="ipProp">
+        <button type="button" data-prop="eta" data-i18n="ip_eta">Chargeability η</button>
+        <button type="button" data-prop="rho" data-i18n="ip_rho">Resistivity ρ</button>
+      </div>
+      <label for="ipThr" class="small"><span data-i18n="ip_thr">Threshold</span> <b id="ipThrVal"></b></label>
+      <input id="ipThr" type="range" min="0" max="100" step="1" value="90">
+      <div id="ipThrNote" class="muted small"></div>
+      <label for="ipOpacity" class="small" data-i18n="ip_opacity">Opacity</label>
+      <input id="ipOpacity" type="range" min="10" max="100" step="5" value="60">
+      <div id="ipList" class="ip-list small"></div>
+      <div id="ipMsg" class="muted small" role="status"></div>
+    </div>
     <div class="grp gm-grp" id="gmGrp" hidden><label data-i18n="gm_grp">Map (Google Maps)</label>
       <div id="gmState" class="small" role="status"></div>
       <div class="seg" id="cMapType">
@@ -223,6 +237,7 @@
       <button type="button" data-tab="profile" data-i18n="t_profile">Depth Profile</button>
       <button type="button" data-tab="assay" data-i18n="t_assay">Assay bar graph</button>
       <button type="button" data-tab="lith" data-i18n="t_lith">Lithology</button>
+      <button type="button" data-tab="ip" data-i18n="t_ip">IP grid</button>
       <button type="button" data-tab="qaqc" data-i18n="t_qaqc">QA/QC Report</button>
       <button type="button" data-tab="source" data-i18n="t_source">Source Data Summary</button>
       <button type="button" data-tab="corr" data-i18n="t_corr">Correlation</button>
@@ -238,6 +253,7 @@
         <label id="aAzWrap"><span data-i18n="bar_plane_az">Section azimuth (°)</span> <input id="aAz" type="number" min="0" max="360" data-i18n-ph="bar_auto" placeholder="auto"></label>
       </div><div id="assayNote" class="small assay-note"></div><div id="chAssay" class="chart"></div></div>
     <div class="bpanel" id="p-lith"><div id="lithBody"></div><div class="split lith-split"><div id="chLith" class="chart"></div><div id="lithTables" class="lith-tables"></div></div></div>
+    <div class="bpanel" id="p-ip"><div id="ipBody"></div></div>
     <div class="bpanel" id="p-qaqc"><div id="qaqcBody"></div></div>
     <div class="bpanel" id="p-source"><div id="sourceBody"></div></div>
     <div class="bpanel" id="p-corr"><div id="chCorr" class="chart"></div></div>
@@ -257,6 +273,7 @@
 <script src="static/i18n.js"></script>
 <script src="static/assay_bars.js"></script>
 <script src="static/lithology.js"></script>
+<script src="static/ip_grid.js"></script>
 <script src="static/app.js"></script>
 </body>
 </html>

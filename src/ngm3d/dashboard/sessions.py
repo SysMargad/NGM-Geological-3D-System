@@ -71,6 +71,8 @@ class Session:
     # v4.9: the signed-in user confirmed that this project's location may be shown on Google Maps (a hash of
     # the model's source; a new project asks again) - memory only
     map_consent: str | None = field(default=None, repr=False)
+    # v5.4: IP 3D inversion grids of the loaded model (dashboard.ip_service.IpState; memory only)
+    ip: Any = field(default=None, repr=False)
     client_errors: int = 0  # v4.9: page error reports logged for this session (bounded)
     refresh_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     busy: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -88,6 +90,7 @@ class Session:
         self.resume = None
         self.early = None
         self.run_stages = None
+        self.ip = None
         self.map_consent = None
         self.request = None
         self.progress = {}

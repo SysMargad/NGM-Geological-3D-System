@@ -142,7 +142,8 @@ TRACES_JS = """(id) => { const g = document.getElementById(id); return (g && g.d
   bar_hover: String(t.hovertemplate || '').includes('customdata[10]'), mode: t.mode || '',
   profile: t.type === 'scatter' && t.mode === 'lines' && String(t.hovertemplate || '').includes('%{y:.1f} m'),
   selected: t.type === 'scatter3d' && t.marker && t.marker.symbol === 'circle-open' && (t.x || []).length === 1,
-  lith: String(t.legendgroup || '') === 'lith' })); }"""
+  lith: String(t.legendgroup || '') === 'lith', ip: String(t.legendgroup || '') === 'ip',
+  colorbar: t.marker && t.marker.colorbar && t.marker.colorbar.title ? String(t.marker.colorbar.title.text || '') : '' })); }"""
 DATA_PATHS = ("api/model", "api/terrain", "api/generate", "api/refresh", "api/continue", "api/crs", "api/job",
               "api/progress", "api/audit", "api/discovery", "api/qaqc", "api/manifest", "api/schema")
 
@@ -335,6 +336,87 @@ def v53_checks(page, shots: str | None) -> dict[str, Any]:
     return out
 
 
+def v54_checks(page, shots: str | None) -> dict[str, Any]:
+    """v5.4 IP 3D inversion grids: after the model the page lists the grids (server scan) and loads the one at the
+    drillholes by itself; the far grid is listed, not drawn; eta / rho switch, layer switch, relative frame, IP tab."""
+    import os
+    out: dict[str, Any] = {}
+    t0 = time.time()
+    try:
+        page.wait_for_function("() => (document.getElementById('viewport').data || []).some(t => t.legendgroup === 'ip')",
+                               timeout=180_000)
+    except Exception:  # reported below (no IP cells drawn)
+        pass
+    out["seconds_to_cells"] = round(time.time() - t0, 1)
+    info = page.evaluate("async () => (await fetch('api/ip', {cache: 'no-store'})).json()")
+    out["entries"] = [{k: e.get(k) for k in ("name", "state", "status")} | {"position": (e.get("position") or {}).get("status"),
+                       "cells": (e.get("report") or {}).get("cells")} for e in info.get("entries") or []]
+    out["loaded"] = info.get("loaded")
+    out["error"] = info.get("error")
+    tr3 = page.evaluate(TRACES_JS, "viewport")
+    out["ip_traces"] = sum(1 for t in tr3 if t["ip"])
+    out["ip_points"] = sum(t["n"] for t in tr3 if t["ip"])
+    out["colorbar_eta"] = next((t["colorbar"] for t in tr3 if t["ip"] and t["colorbar"]), "")
+    out["panel_rows"] = page.evaluate("() => document.getElementById('ipGrp').hidden ? -1 : "
+                                      "document.querySelectorAll('#ipList .ip-row').length")
+    if shots:
+        os.makedirs(shots, exist_ok=True)
+        page.screenshot(path=os.path.join(shots, "v54_3d_ip.png"))
+    page.click("#ipProp button[data-prop=rho]")
+    time.sleep(2.5)
+    tr3 = page.evaluate(TRACES_JS, "viewport")
+    out["ip_points_rho"] = sum(t["n"] for t in tr3 if t["ip"])
+    out["colorbar_rho"] = next((t["colorbar"] for t in tr3 if t["ip"] and t["colorbar"]), "")
+    page.click("#ipProp button[data-prop=eta]")
+    time.sleep(2.5)
+    page.uncheck("#ipOn")
+    time.sleep(1.2)
+    out["ip_traces_off"] = sum(1 for t in page.evaluate(TRACES_JS, "viewport") if t["ip"])
+    page.check("#ipOn")
+    time.sleep(1.2)
+    page.click("#cFrame button[data-frame=rel]")
+    time.sleep(1.5)
+    out["ip_traces_relative"] = sum(1 for t in page.evaluate(TRACES_JS, "viewport") if t["ip"])
+    page.click("#cFrame button[data-frame=abs]")
+    time.sleep(1.5)
+    out["ip_traces_back"] = sum(1 for t in page.evaluate(TRACES_JS, "viewport") if t["ip"])
+    page.click("#btabs button[data-tab=ip]")
+    time.sleep(1.0)
+    out["tab_rows"] = page.evaluate("() => { const t = document.querySelector('#ipBody table'); "
+                                    "return t ? t.querySelectorAll('tr').length - 1 : 0; }")
+    if shots:
+        page.screenshot(path=os.path.join(shots, "v54_ip_tab.png"))
+    page.click("#btabs button[data-tab=discovery]")
+    return out
+
+
+def v54_errors(v: dict[str, Any]) -> list[str]:
+    errs = []
+    ents = {e["name"]: e for e in v.get("entries") or []}
+    near, far = ents.get(wl.IP_NAME) or {}, ents.get(wl.IP_FAR_NAME) or {}
+    if near.get("state") != "loaded" or near.get("position") != "AT_DRILLHOLES":
+        errs.append(f"v5.4: the IP grid at the drillholes was not loaded by itself: {near} (error {v.get('error')})")
+    elif near.get("cells") != wl.ip_expected()["cells"]:
+        errs.append(f"v5.4: IP cells kept {near.get('cells')} (expected {wl.ip_expected()['cells']})")
+    if far.get("state") != "not_drawn" or far.get("position") != "AWAY_FROM_DRILLHOLES":
+        errs.append(f"v5.4: the far IP grid is not listed as not drawn: {far}")
+    if wl.IP_DECOY.rsplit("/", 1)[-1] in ents:
+        errs.append("v5.4: a 2D section CSV was offered as a 3D grid")
+    if not v.get("ip_traces") or not v.get("ip_points"):
+        errs.append(f"v5.4: no IP cells in the 3D view ({v.get('ip_traces')} traces)")
+    if v.get("panel_rows") != 2:
+        errs.append(f"v5.4: IP panel rows {v.get('panel_rows')} (2 grids listed expected)")
+    if "η" not in (v.get("colorbar_eta") or "") or "ρ" not in (v.get("colorbar_rho") or "") or not v.get("ip_points_rho"):
+        errs.append(f"v5.4: eta / rho switch: colourbars {v.get('colorbar_eta')!r} / {v.get('colorbar_rho')!r}, "
+                    f"rho cells {v.get('ip_points_rho')}")
+    if v.get("ip_traces_off") or v.get("ip_traces_relative") or not v.get("ip_traces_back"):
+        errs.append(f"v5.4: IP layer switch / relative frame: off {v.get('ip_traces_off')}, relative "
+                    f"{v.get('ip_traces_relative')}, back {v.get('ip_traces_back')}")
+    if v.get("tab_rows") != 2:
+        errs.append(f"v5.4: IP tab rows {v.get('tab_rows')}")
+    return errs
+
+
 def v53_errors(v: dict[str, Any]) -> list[str]:
     errs = []
     s = v.get("summary") or {}
@@ -498,6 +580,7 @@ def main() -> int:
                          "terrain_traces_drawn": drawn, "groups": [(g.get("id"), g.get("loaded")) for g in tr.get("groups") or []]}
             one_click["v52"] = v52_checks(page, a.screenshots)
             one_click["v53"] = v53_checks(page, a.screenshots)
+            one_click["v54"] = v54_checks(page, a.screenshots)
             loaded0 = sum(1 for g in tr.get("groups") or [] if g.get("loaded"))
             area_holes = page.evaluate(AREA_HOLES_JS)  # area name -> hole IDs, from the model payload
             areas = page.evaluate("() => Array.from(document.querySelectorAll('#cArea option')).map(o => o.value)")
@@ -642,6 +725,7 @@ def main() -> int:
             errors.append(f"v5.2: run status {summ.get('run_status')} / {summ.get('run_label')} (DEM + orthophoto are available)")
         errors.extend(v52_errors(oc.get("v52") or {}, seen))
         errors.extend(v53_errors(oc.get("v53") or {}))
+        errors.extend(v54_errors(oc.get("v54") or {}))
         pd = oc.get("primary_dem") or {}
         if pd.get("name") != wl.DEM_NAME or pd.get("decision") != "SELECTED":
             errors.append(f"the project DEM is not the selected primary DEM: {pd}")

@@ -27,7 +27,7 @@
     mode: "points", show: { valid: true, lod: false, qc: false, excl: false }, relative: false, secAz: 0, secHalf: 50,
     vm: prefs.vm || null, mapType: prefs.mapType === "hybrid" ? "hybrid" : "satellite", // v4.9 view mode / map type
     point: null, tab: "stats", plotKind: null, busy: false, poll: null, candidate: null, lastFailure: null,
-    showAll: false, labels: true, lith: true, lithOff: new Set(), view: "real", T: null, TR: null, AU: null, DS: null, origin: { x: 0, y: 0 },
+    showAll: false, labels: true, lith: true, lithOff: new Set(), ip: { info: null, blocks: {}, prop: "eta", thr: {}, opacity: 60, on: true, running: false, msg: "" }, view: "real", T: null, TR: null, AU: null, DS: null, origin: { x: 0, y: 0 },
     ter: { on: true, ov: true, ortho: true, hs: false, opacity: 100, res: 1, cutAxis: "n", cut: 50 },
     // v5.2 downhole assay bars: side (+1 right / -1 left of the 3D direction), 3D direction azimuth, bar axis,
     // full-length value (null = automatic) and length in metres (null = automatic), thickness, colour mode
@@ -682,6 +682,7 @@
     $("emptyState").hidden = true;
     renderAll();
     mapRefresh();
+    ipAfterModel(); // v5.4: IP grids (listed once per source; loaded when they lie at the drillholes)
   }
   function guard(stage, fn) {
     try { fn(); return true; }
@@ -714,6 +715,7 @@
       "terrainStatus", "primaryDem"].forEach((id) => { $(id).innerHTML = ""; });
     ["cArea", "cElement", "cInst", "cMethod"].forEach((id) => { $(id).innerHTML = ""; });
     $("emptyState").hidden = false;
+    S.ip = ipFresh(); renderIpPanel(); $("ipBody").innerHTML = "";
     renderMappingButton();
     renderEmpty();
     resetMap();
@@ -1503,6 +1505,7 @@
     const flatZ = holesGeo ? holesGeo.z[1] : 0;
     const terr = terrainTraces(patches, flatZ);
     traces.push(...terr.traces);
+    traces.push(...ip3D()); // v5.4 IP 3D inversion cells (absolute frame only)
     let geo = holesGeo;
     if (terr.ext.x.length) {
       const g0 = geo || { x: [Infinity, -Infinity], y: [Infinity, -Infinity], z: [Infinity, -Infinity] };
@@ -2396,6 +2399,7 @@
     else if (S.tab === "qaqc") renderQaqc();
     else if (S.tab === "source") renderSource();
     else if (S.tab === "lith") renderLith(F);
+    else if (S.tab === "ip") renderIpTab();
   }
   // v5.3 lithology tab: strip logs of the shown holes, legend, pXRF of the selected element by lithology and the
   // log report (which file and sheet were used for each hole and why; gaps, overlaps, invalid intervals)
@@ -2465,6 +2469,181 @@
     }
     html += `</table><div class="muted small">${esc(t("lith_report_note"))}</div>`;
     $("lithTables").innerHTML = html;
+  }
+
+
+  // ------------------------------------------------------------------ v5.4 IP 3D inversion grids
+  // The server lists the geophysics folders after the model is ready and loads the grids that lie at the
+  // drillholes (streamed, masks applied). The page asks for ONE property above a threshold (eta) or below it
+  // (rho: the conductive end) and draws the cell centres; nothing is interpolated. Absolute frame only.
+  const ipFresh = () => ({ info: null, blocks: {}, prop: "eta", thr: {}, opacity: 60, on: true, running: false, msg: "" });
+  const IPX = () => window.NGM_IP;
+  const ipBelow = () => S.ip.prop === "rho";
+  function ipStats(prop) { // statistics of the first loaded grid that has this property
+    const ents = ((S.ip.info || {}).entries || []).filter((e) => e.state === "loaded" && e.report);
+    for (const e of ents) { const st = e.report[prop === "rho" ? "lrho_stats" : "eta_stats"]; if (st) return { st, report: e.report }; }
+    return null;
+  }
+  function ipThreshold() {
+    if (S.ip.thr[S.ip.prop] != null) return S.ip.thr[S.ip.prop];
+    const s = ipStats(S.ip.prop);
+    return s ? IPX().defaultThreshold(s.report, S.ip.prop, ipBelow()) : null;
+  }
+  async function ipFetchInfo() {
+    try { S.ip.info = await getJSON("api/ip"); } catch (e) { S.ip.info = null; }
+    renderIpPanel();
+    return S.ip.info;
+  }
+  async function ipWait() { // a scan / load runs on the server: poll (bounded, about 15 minutes)
+    for (let k = 0; k < 600; k++) {
+      const info = await ipFetchInfo();
+      if (!info || (info.state !== "scanning" && info.state !== "loading")) return info;
+      await sleep(1500);
+    }
+    return S.ip.info;
+  }
+  async function ipAction(body) {
+    S.ip.msg = "";
+    const r = await apiPost("api/ip", body);
+    if (r.status === 202) { S.ip.info = r.data; renderIpPanel(); return ipWait(); }
+    if (r.status === 200) { S.ip.info = r.data; renderIpPanel(); return r.data; }
+    const code = (r.data || {}).error_code;
+    S.ip.msg = code === "BUSY" ? t("ip_busy") : ((r.data && r.data.message) || t("failed"));
+    renderIpPanel();
+    return null;
+  }
+  async function ipRefreshBlocks() {
+    const loaded = new Set((S.ip.info || {}).loaded || []);
+    for (const k of Object.keys(S.ip.blocks)) if (!loaded.has(k)) delete S.ip.blocks[k];
+    const thr = ipThreshold();
+    for (const k of loaded) {
+      try {
+        const q = `api/ip_grid?key=${encodeURIComponent(k)}&prop=${S.ip.prop}${thr != null ? `&vmin=${thr}` : ""}${ipBelow() ? "&below=1" : ""}`;
+        const b = await getGzJSON(q);
+        S.ip.blocks[k] = { b, d: IPX().decode(b) };
+      } catch (e) { delete S.ip.blocks[k]; }
+    }
+    // the cells lie below the ground: the first time they are drawn an opaque terrain becomes see-through (said so)
+    if (!S.ip.viewSet && Object.values(S.ip.blocks).some((x) => x.b.n > 0)) {
+      S.ip.viewSet = true;
+      if (S.view === "real" && S.ter.on) { S.view = "transparent"; S.ter.opacity = 45; $("tOpacity").value = 45; S.ip.msg = t("ip_view_transparent"); }
+    }
+    renderIpPanel();
+    if (S.P) update();
+  }
+  async function ipAfterModel() { // after a model is shown: list the grids once, load those at the drillholes
+    if (S.ip.running || S.busy) return;
+    S.ip.running = true;
+    try {
+      let info = await ipFetchInfo();
+      if (!info || info.state === "no_model") return;
+      if (info.state === "scanning" || info.state === "loading") info = await ipWait();
+      if (info && !info.scan && !(info.entries || []).length && (info.folders || []).length) {
+        info = await ipAction({ action: "scan" });
+        for (const key of info ? IPX().autoPick(info.entries, info.auto_load_max, info.loaded) : []) {
+          if (S.busy) break;
+          const r = await ipAction({ action: "load", key });
+          if (!r) break;
+          info = r;
+        }
+      }
+      await ipRefreshBlocks();
+    } finally { S.ip.running = false; }
+  }
+  const ipThrChanged = debounce(() => { ipRefreshBlocks(); }, 350);
+  function ipFmt(prop, v) { return prop === "rho" ? fmt(Math.pow(10, v)) : fmt(v); }
+  function renderIpPanel() {
+    const grp = $("ipGrp"); if (!grp) return;
+    const info = S.ip.info;
+    const show = !!(S.P && info && info.state !== "no_model" && ((info.entries || []).length || (info.folders || []).length || info.scan));
+    grp.hidden = !show;
+    document.querySelectorAll("#ipProp button").forEach((b) => b.classList.toggle("active", b.dataset.prop === S.ip.prop));
+    $("ipOn").checked = S.ip.on;
+    $("ipOpacity").value = S.ip.opacity;
+    const st = ipStats(S.ip.prop), thr = ipThreshold();
+    $("ipThr").disabled = !st;
+    if (st) {
+      const lo = st.st.min, hi = st.st.max;
+      $("ipThr").min = 0; $("ipThr").max = 100;
+      if (thr != null && hi > lo) $("ipThr").value = String(Math.round(100 * (thr - lo) / (hi - lo)));
+    }
+    $("ipThrVal").textContent = thr == null ? "" : `${ipBelow() ? "≤" : "≥"} ${ipFmt(S.ip.prop, thr)} ${S.ip.prop === "rho" ? "Ω·m" : "mV/V"}`;
+    $("ipThrNote").textContent = t(ipBelow() ? "ip_thr_note_rho" : "ip_thr_note_eta");
+    if (!info) { $("ipList").innerHTML = ""; $("ipMsg").textContent = ""; return; }
+    const working = info.state === "scanning" ? t("ip_scanning") : info.state === "loading" ? t("ip_loading") : "";
+    const rows = (info.entries || []).map((e) => {
+      const blk = S.ip.blocks[e.key];
+      const pos = e.position || {};
+      const btn = e.state === "loaded" ? `<button type="button" data-ipk="${esc(e.key)}" data-ipa="unload">${esc(t("ip_unload"))}</button>`
+        : e.state === "available" ? `<button type="button" data-ipk="${esc(e.key)}" data-ipa="load"${info.state === "scanning" || info.state === "loading" ? " disabled" : ""}>${esc(t("ip_load"))}</button>` : "";
+      const drawn = blk ? ` · ${esc(t("ip_drawn"))} ${esc(blk.b.n)}${blk.b.left_out ? ` (+${esc(blk.b.left_out)} ${esc(t("ip_left_out"))})` : ""}` : "";
+      return `<div class="ip-row ${esc(e.state)}" title="${esc(e.folder || "")}"><div><b>${esc(e.name)}</b> <span class="muted">${esc(e.size_mb)} MB</span></div>`
+        + `<div class="muted">${esc(tr("ip_state_" + e.state, e.state))} · ${esc(tr("ip_pos_" + (pos.status || "NOT_CHECKED"), pos.status || ""))}`
+        + `${pos.distance_km != null && pos.distance_km > 0 ? ` (${esc(pos.distance_km)} km)` : ""}${info.working === e.key ? ` · ${esc(working)}` : ""}${drawn}</div>`
+        + `${e.reason ? `<div class="muted">${esc(e.reason)}</div>` : ""}${btn}</div>`;
+    }).join("");
+    const none = info.scan && !(info.entries || []).length ? `<div class="muted">${esc(t("ip_none"))}</div>` : "";
+    $("ipList").innerHTML = rows + none;
+    const err = info.error ? `${tr("ip_err_" + info.error.code, info.error.message || info.error.code)}` : "";
+    $("ipMsg").textContent = [working && !info.working ? working : "", S.ip.msg, err, S.relative && Object.keys(S.ip.blocks).length ? t("ip_abs_only") : ""].filter(Boolean).join(" · ");
+  }
+  const IP_SCALES = { // sequential, one hue family: light (low) -> dark (high); rho reversed so conductive is dark
+    eta: [[0, "#fde7c8"], [0.35, "#f9b16e"], [0.7, "#e2603a"], [1, "#9b1d1d"]],
+    rho: [[0, "#123c69"], [0.35, "#2f6fa8"], [0.7, "#7fb2d9"], [1, "#dcecf7"]],
+  };
+  function ip3D() {
+    if (!S.ip.on || S.relative) return [];
+    const keys = Object.keys(S.ip.blocks).filter((k) => S.ip.blocks[k].b.n > 0 && S.ip.blocks[k].b.prop === S.ip.prop);
+    if (!keys.length) return [];
+    let lo = Infinity, hi = -Infinity;
+    for (const k of keys) { const r = IPX().range(S.ip.blocks[k].d.v); lo = Math.min(lo, r[0]); hi = Math.max(hi, r[1]); }
+    const prop = S.ip.prop, unit = prop === "rho" ? "Ω·m" : "mV/V";
+    return keys.map((k, idx) => {
+      const { b, d } = S.ip.blocks[k];
+      const n = b.n, x = new Array(n), y = new Array(n), cd = new Array(n);
+      for (let i = 0; i < n; i++) {
+        x[i] = lx(d.e[i]); y[i] = ly(d.n[i]);
+        cd[i] = [Math.round(d.e[i]), Math.round(d.n[i]), d.depth ? fmt(d.depth[i]) : "—", ipFmt(prop, d.v[i])];
+      }
+      const ticks = prop === "rho" ? (() => { const vals = []; for (let e = Math.ceil(lo); e <= Math.floor(hi); e++) vals.push(e); return vals.length >= 2 ? { tickvals: vals, ticktext: vals.map((e) => fmt(Math.pow(10, e))) } : {}; })() : {};
+      return { type: "scatter3d", mode: "markers", name: esc(b.name || "IP"), legendgroup: "ip", showlegend: false,
+        x, y, z: Array.from(d.z), customdata: cd,
+        marker: { symbol: "square", size: 3.2, color: Array.from(d.v), colorscale: IP_SCALES[prop], cmin: lo, cmax: hi, opacity: S.ip.opacity / 100,
+          showscale: idx === 0, colorbar: Object.assign({ title: { text: prop === "rho" ? `ρ (${unit})` : `η (${unit})`, font: { color: C.ink2, size: 11 } },
+            x: 0.9, xanchor: "left", len: 0.45, y: 0.5, thickness: 12, outlinewidth: 0, tickfont: { color: C.ink2, size: 10 } }, ticks) },
+        hovertemplate: `<b>${esc(b.name || "IP")}</b><br>E %{customdata[0]} · N %{customdata[1]}<br>${esc(t("elevation"))} %{z:.1f} m · ${esc(t("ip_depth"))} %{customdata[2]} m`
+          + `<br><b>${prop === "rho" ? "ρ" : "η"} %{customdata[3]} ${unit}</b><extra></extra>` };
+    });
+  }
+  function renderIpTab() {
+    const box = $("ipBody"), info = S.ip.info;
+    if (!info || info.state === "no_model") { box.innerHTML = `<div class="notice">${esc(t("ip_none"))}</div>`; return; }
+    const sc = info.scan || {};
+    let html = `<div class="small">${esc(t("ip_note"))}</div>`;
+    html += `<div class="small"><b>${esc(t("ip_folders"))}:</b> ${esc((info.folders || []).join(", ") || t("ip_no_folder"))}`
+      + `${sc.folders_listed != null ? ` · ${esc(t("ip_folders_listed"))} ${esc(sc.folders_listed)}` : ""}`
+      + `${(sc.skipped || []).length ? ` · ${esc(t("ip_skipped"))} ${esc(sc.skipped.length)}` : ""}`
+      + `${(sc.unscanned || []).length ? ` · ${esc(t("ip_unscanned"))} ${esc(sc.unscanned.length)}` : ""}`
+      + `${sc.stopped ? ` · ${esc(t("ip_stopped"))}` : ""}</div>`;
+    if (info.plan_mode === "drilling_root" && !(info.folders || []).length) html += `<div class="notice">${esc(t("ip_drilling_root"))}</div>`;
+    const num = (v) => `<td class="n">${v == null ? "—" : esc(Number.isInteger(v) ? v.toLocaleString("en-US") : fmt(v))}</td>`;
+    html += `<table class="grid"><tr><th>${esc(t("ip_file"))}</th><th>${esc(t("ip_state"))}</th><th>${esc(t("ip_position"))}</th><th>MB</th>`
+      + `<th>${esc(t("ip_rows"))}</th><th>${esc(t("ip_kept"))}</th><th>${esc(t("ip_out_lateral"))}</th><th>${esc(t("ip_below_doi"))}</th><th>${esc(t("ip_no_value"))}</th>`
+      + `<th>${esc(t("ip_off_grid"))}</th><th>${esc(t("ip_spacing"))}</th><th>η P50 / P90 / max</th><th>ρ P10 / P50 (Ω·m)</th><th>${esc(t("ip_masks"))}</th><th>s</th></tr>`;
+    for (const e of info.entries || []) {
+      const r = e.report || {}, es = r.eta_stats, rs = r.lrho_stats, pos = e.position || {};
+      const warn = e.state === "not_drawn" || r.off_grid ? " class=\"warn\"" : "";
+      html += `<tr${warn}><td title="${esc(e.folder || "")}">${esc(e.name)}</td><td>${esc(tr("ip_state_" + e.state, e.state))}${e.reason ? `<br><span class="muted">${esc(e.reason)}</span>` : ""}</td>`
+        + `<td>${esc(tr("ip_pos_" + (pos.status || "NOT_CHECKED"), pos.status || ""))}${pos.distance_km != null ? ` (${esc(pos.distance_km)} km)` : ""}</td>`
+        + `${num(e.size_mb)}${num(r.rows)}${num(r.cells)}${num(r.outside_lateral)}${num(r.below_doi)}${num(r.no_value)}${num(r.off_grid)}`
+        + `<td>${esc((r.spacing || e.spacing || []).filter((v) => v != null).join(" × ") || "—")}</td>`
+        + `<td class="n">${es ? esc(`${fmt(es.p50)} / ${fmt(es.p90)} / ${fmt(es.max)}`) : "—"}</td>`
+        + `<td class="n">${rs ? esc(`${fmt(Math.pow(10, rs.min))}–${fmt(Math.pow(10, rs.p50))}`) : "—"}</td>`
+        + `<td>${esc((r.masks || []).join(", ") || (e.report ? t("ip_no_masks") : "—"))}</td>${num(r.seconds)}</tr>`;
+    }
+    html += `</table>`;
+    if ((sc.skipped || []).length) html += `<details class="small"><summary>${esc(t("ip_skipped"))}</summary>${sc.skipped.map((p) => `<div>${esc(p)}</div>`).join("")}</details>`;
+    box.innerHTML = html;
   }
 
   function renderAll() { if (!S.P) return; guard("viewport", renderViewport); guard("bottom", renderBottom); guard("map", mapUpdate); }
@@ -3034,6 +3213,20 @@
       const c = Number(b.dataset.lc);
       if (S.lithOff.has(c)) S.lithOff.delete(c); else S.lithOff.add(c);
       update();
+    };
+    $("ipOn").onchange = (e) => { S.ip.on = e.target.checked; update(); };
+    $("ipOpacity").oninput = (e) => { S.ip.opacity = +e.target.value; update(); };
+    document.querySelectorAll("#ipProp button").forEach((b) => { b.onclick = () => { S.ip.prop = b.dataset.prop; renderIpPanel(); ipRefreshBlocks(); }; });
+    $("ipThr").oninput = (e) => {
+      const st = ipStats(S.ip.prop); if (!st) return;
+      S.ip.thr[S.ip.prop] = st.st.min + (st.st.max - st.st.min) * (+e.target.value) / 100;
+      renderIpPanel(); ipThrChanged();
+    };
+    $("ipList").onclick = async (e) => {
+      const b = e.target.closest("button[data-ipk]"); if (!b || S.ip.running) return;
+      S.ip.running = true; b.disabled = true;
+      try { await ipAction({ action: b.dataset.ipa, key: b.dataset.ipk }); await ipRefreshBlocks(); if (S.tab === "ip") renderIpTab(); }
+      finally { S.ip.running = false; }
     };
     document.querySelectorAll("#cView button[data-view]").forEach((b) => {
       b.onclick = () => {

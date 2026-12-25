@@ -1,5 +1,37 @@
 # Implementation report
 
+## v5.4 — IP 3D inversion grids (2026-12-25, engine 5.4.0)
+
+**Request.** Show the IP 3D inversion grids (CSV) in the 3D dashboard.
+
+**What the grids look like (read-only inspection of names and headers, nothing copied).** The geophysics folder holds
+an IP & resistivity tree with raw data, planning, figures, GIS, reports, 2D sections and, under a results folder, one
+3D model folder per survey area with a cell table named like `<area>_3D_<run>_grid_25x25x5m.csv` (15–57 MB each).
+Columns: easting, northing, depth, elevation, log10 resistivity, chargeability (mV/V), a lateral mask, depth of
+investigation for IP / DC and inside-DOI flags, body flags. The fixture (`tests/fixtures/workload.py` `ip_grid_csv`)
+mirrors this shape with a surface-following mesh, masks and one invented chargeable body, plus a far grid and a 2D
+section as decoys.
+
+**Changes.**
+- *Discovery.* `Plan.geophysics` (folders matched by `ip.folder_keywords`, still not entered by the model run).
+- *Reader* (`geophysics/ip_grid.py`): bounded scan, ranged inspection, streamed masked load (counts for every row
+  not kept), position check against the drillhole collars, page block with threshold and cap.
+- *Server* (`dashboard/ip_service.py`, `GET/POST /api/ip`, `GET /api/ip_grid`): background scan / load holding the
+  session lock and a job slot after memory admission; cancel; nothing written; no IDs sent.
+- *Page.* `static/ip_grid.js`; sidebar IP panel (η / ρ, threshold, opacity, load / remove), square-marker cells with
+  their own colour bar, the terrain made semi-transparent the first time cells appear (said so), **IP grid** tab.
+  Grids at the drillholes load by themselves after the model (at most 2, one at a time).
+
+**Verified (synthetic data only).** `tests/test_v54_ip.py` (15 tests: planning, bounded scan, 2D folders skipped,
+ranged inspection, streamed load counts equal to the fixture's independent computation, masks absent, rho in ohm m,
+cancel, position check, threshold / cap / below, the model run reads no IP file, server scan → load → grid → unload
+→ clear, page module in Node, page wiring and i18n). Local Edge bench (`v54_checks`): the near grid loaded by itself
+(21,738 cells kept, 2,269 drawn at P90), the far grid listed as not drawn, the 2D section not offered, η / ρ switch,
+layer switch, relative frame hides the cells, IP tab rows.
+
+**Not verified.** No signed-in run on the real Drive folders: the real grids' sizes, load times on Render and their
+position against the real collars are not confirmed. Real-data success is not claimed.
+
 ## v5.3 — Lithology from the geological logs (2026-12-25, engine 5.3.0)
 
 **Request.** Show the lithologies of the drillholes' geological logs in the 3D dashboard.

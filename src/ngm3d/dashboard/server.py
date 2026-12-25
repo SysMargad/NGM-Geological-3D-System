@@ -27,6 +27,9 @@ Routes
   GET  /api/map               v4.9 WGS84 collar positions + surface traces of the loaded model (pyproj; no Google call)
   POST /api/map-consent       v4.9 the user confirms the project location may be shown on Google Maps {given}
   POST /api/client-error      v4.9 the page reports which step of loading / drawing failed (codes only, logged)
+  GET  /api/ip                v5.4 IP 3D inversion grids of the loaded model: entries, checks, load state
+  POST /api/ip                v5.4 {action: scan | load | unload, key}: list / stream one grid (background, admitted)
+  GET  /api/ip_grid           v5.4 ?key=&prop=eta|rho&vmin=&below=1 -> the cells of one loaded grid to draw (gzip JSON)
 """
 
 from __future__ import annotations
@@ -59,6 +62,7 @@ from ..engine import (RESOLUTIONS, STAGES, ModelResult, ProcessRequest, area_reu
                       continue_update,
                       files_waiting, process, public_diagnostic, sanitize_mapping, terrain_update)
 from ..util import release_memory, scrub_secrets
+from . import ip_service
 from .auth import DRIVE_READONLY, WRITE_SCOPES, AuthError, AuthSettings, ConfigError, GoogleOAuth, iap_identity
 from .sessions import Session, SessionLimitError, SessionStore
 
@@ -542,6 +546,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/auth/callback":
                 return self._callback({k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()})
             if path.startswith("/api/"):
+                self._query = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
                 return self._api_get(path[len("/api/"):])
             return self._json(404, {"error": "not found"})
         except AuthError as exc:
@@ -590,6 +595,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(410, {"error": "The job result has expired.", "error_code": "JOB_EXPIRED"})
             return self._json(200, {"id": job.get("id"), "state": "done", "http_status": job.get("http_status"),
                                     "result": job.get("result")})
+        if name == "ip":  # v5.4
+            return self._json(200, ip_service.public(s))
+        if name == "ip_grid":
+            code, out = ip_service.grid_gz(s, getattr(self, "_query", {}) or {})
+            return self._send(code, out, "application/gzip") if isinstance(out, bytes) else self._json(code, out)
         m = s.model
         if name == "schema":
             return self._json(200, (m.schema if m else None) or {"needs_confirmation": False, "items": []})
@@ -850,6 +860,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._run_job(s, dict(s.request), refresh=True, background=body.get("async") is True)
             if path == "/api/drive-test":
                 return self._drive_test(body, s)
+            if path == "/api/ip":  # v5.4 IP 3D inversion grids
+                code, out = ip_service.start(self.app, s, body)
+                return self._json(code, out)
             if path == "/api/terrain":
                 if not s.model or not s.model.ok:
                     return self._json(409, {"ok": False, "error_code": "NOTHING_LOADED",

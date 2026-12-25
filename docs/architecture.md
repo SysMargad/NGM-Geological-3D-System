@@ -184,6 +184,15 @@ The page draws downhole assay bars from the model already in the browser (`stati
 scale; one batched trace in 3D, one bar trace in the 2D section): changing the element or a bar setting
 makes no request.
 
+## IP 3D inversion grids (v5.4)
+`discovery/targeted.locate` records geophysics folders (`Plan.geophysics`) without entering them; the engine hands
+them, the source root and any listed grid files to the session as `ModelResult.ip_seed` (memory only, never sent).
+`dashboard/ip_service.py` keeps a per-session `IpState` (reset when the source changes, cleared with the session):
+`scan` (bounded listing + two ranged reads per file), `load` (streamed ranges, masks, compact arrays; session lock,
+job slot, memory admission, background thread) and `grid_gz` (one property above / below a threshold, capped).
+`geophysics/ip_grid.py` is the reader; `static/ip_grid.js` (pure, Node-tested) decodes the cells for `app.js`
+(`ip3D`, IP panel, IP tab). The model run itself never reads an IP file.
+
 ## Lithology (v5.3)
 Geology tables (From / To + lithology code or rock name) are normalised with the other interval tables
 (`normalization/intervals.py`). `normalization/lithology.py` keeps one log per hole in `engine._finish`

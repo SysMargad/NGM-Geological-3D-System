@@ -80,6 +80,7 @@ from .validation.completeness import completeness
 from .validation.qaqc import apply_qaqc
 from .validation.report import refresh_terrain as refresh_terrain_report
 from .validation.report import render_report
+from .geophysics.ip_grid import is_grid_file
 from .normalization.lithology import lithology_status, select_lithology
 from .visualization.model import audit_records, build_payload, encode_payload
 from .visualization.model import model_config as build_model_config
@@ -199,6 +200,8 @@ class ModelResult:
     run_stages: dict[str, Any] = field(default_factory=dict)  # v5.2: the eight stages' states (coordinator)
     # packed context for terrain retry / another area (session memory only; never sent or logged)
     retained: dict[str, Any] | None = field(default=None, repr=False)
+    # v5.4: where IP grids may be (folder IDs / files; session memory only, never sent or logged)
+    ip_seed: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
     def ok(self) -> bool:
@@ -1150,7 +1153,9 @@ def _process(connector: SourceConnector, req: ProcessRequest, step: _Progress, s
                                      for f in manifest_files] + [sorted(req.holes or []), ov.raw]),
            "incomplete": incomplete, "plan": plan.report(), "terrain_roots": terrain_roots,
            "terrain_files": early_ctx["terrain_files"], "terrain_listed": early_ctx["terrain_listed"],
-           "terrain_listing": early_ctx["terrain_listing"], "crs_provider": crs_provider, "early": early}
+           "terrain_listing": early_ctx["terrain_listing"], "crs_provider": crs_provider, "early": early,
+           "ip_folders": list(plan.geophysics), "ip_files": [f for f in files if is_grid_file(f)],
+           "ip_mode": plan.mode}
     for k in ("repository", "repository_report", "repository_scanned"):  # the precheck's repository search
         if k in early_ctx:
             ctx[k] = early_ctx[k]
@@ -2311,7 +2316,10 @@ def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
                        schema=schema, payload=payload, payload_gz=payload_gz, model_config=cfg, report_md=report_md,
                        audit=audit_records(built["audit"]), geo_context=_geo_context(built),
                        terrain_report=json.loads(json.dumps(terrain.report(), default=str)), terrain_gz=terrain_gz,
-                       discovery=discovery, base_tables=base)
+                       discovery=discovery, base_tables=base,
+                       ip_seed={"root": ctx.get("root"), "folders": list(ctx.get("ip_folders") or []),
+                                "files": list(ctx.get("ip_files") or []),
+                                "mode": ctx.get("ip_mode") or (ctx.get("plan") or {}).get("mode")})
 
 
 def _model_sentence(summary: dict[str, Any]) -> str:

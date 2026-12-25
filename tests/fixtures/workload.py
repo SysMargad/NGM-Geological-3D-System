@@ -187,7 +187,7 @@ def log_holes(n_holes: int = 75) -> list[str]:
 
 
 def project_files(n_holes: int = 75, files_per_hole: int = 2, rows_per_file: int = 102,
-                  csv_copies: int = 10, logs: bool = True) -> dict[str, bytes]:
+                  csv_copies: int = 10, logs: bool = True, ip: bool = True) -> dict[str, bytes]:
     """~160 table files: collar, survey, two pXRF workbooks per hole and some CSV copies of workbooks
     (equivalent exports, read once). 75 x 2 x 102 = 15,300 readings x 56 elements."""
     rng = np.random.RandomState(26)
@@ -224,7 +224,84 @@ def project_files(n_holes: int = 75, files_per_hole: int = 2, rows_per_file: int
             else:
                 files[f"{d}/{h}_Geological_Log.xlsx"] = geology_log(h, eoh, 100 + i, "A" if i % 2 == 0 else "B")
             files[f"{d}/{h}_Geological_Log.pdf"] = b"%PDF-1.4 synthetic"
+    if ip:  # v5.4: IP 3D inversion grids in a geophysics folder
+        files.update(ip_files())
     return files
+
+
+# ----------------------------------------------------------------------------- v5.4 IP 3D inversion grids
+IP_DIR = "06. Geophysics/IP & Resistivity/Results/03_3D/Fixture North/model"
+IP_NAME = "Fixture_North_3D_A_grid_25x25x5m.csv"
+IP_FAR_DIR = "06. Geophysics/IP & Resistivity/Results/03_3D/Fixture Far/model"
+IP_FAR_NAME = "Fixture_Far_3D_A_grid_25x25x5m.csv"
+IP_DECOY = "06. Geophysics/IP & Resistivity/Results/02_2D/Fixture_L1_section_grid_A_B_DOI_targets.csv"
+IP_HEADER = ("E_utm,N_utm,depth_m,elev_m,log10_rho,eta_mVV,in_lateral_mask,DOI_ip_m,DOI_dc_m,inside_DOI_ip,"
+             "inside_DOI_dc,body_main,body_separated")
+IP_HALF_M = 600.0  # half width of the grid around the first collar group
+IP_DEPTHS = 24  # 5 m cells: 0-115 m below surface
+IP_BODY = (CLUSTERS[0][0] + 150.0, CLUSTERS[0][1] - 100.0, 60.0)  # chargeable body centre (E, N, depth)
+
+
+def ip_grid_csv(cx: float | None = None, cy: float | None = None, half: float = IP_HALF_M,
+                depths: int = IP_DEPTHS) -> bytes:
+    """A surface-following 3D inversion grid (25 x 25 m plan cells, 5 m depth cells) shaped like a real export:
+    lateral mask (a circle), depth of investigation shallower towards the edge, one chargeable / conductive
+    body. Elevation = synthetic surface - depth, so elevations are NOT on a regular vertical mesh."""
+    cx = CLUSTERS[0][0] if cx is None else cx
+    cy = CLUSTERS[0][1] if cy is None else cy
+    xs = np.arange(cx - half, cx + half + 1, 25.0)
+    ys = np.arange(cy - half, cy + half + 1, 25.0)
+    dz = np.arange(depths) * 5.0 + 2.5
+    E, N, D = np.meshgrid(xs, ys, dz, indexing="ij")
+    E, N, D = E.ravel(), N.ravel(), D.ravel()
+    r = np.hypot(E - cx, N - cy)
+    lateral = r <= half * 0.9
+    doi = 110.0 - 60.0 * np.clip(r / half, 0, 1)
+    z = surface_z(E, N) - D
+    bx, by, bd = IP_BODY
+    body = np.exp(-(((E - bx) / 120.0) ** 2 + ((N - by) / 90.0) ** 2 + ((D - bd) / 25.0) ** 2))
+    eta = 4.0 + 2.0 * np.sin(E / 300.0) ** 2 + 26.0 * body
+    lrho = 2.6 + 0.3 * np.cos(N / 400.0) - 1.1 * body
+    lines = [IP_HEADER]
+    tf = np.array(["False", "True"])
+    lines += (pd_fmt(E) + "," + pd_fmt(N) + "," + pd_fmt(D) + "," + pd_fmt(z, 2) + "," + pd_fmt(lrho, 4) + ","
+              + pd_fmt(eta, 3) + "," + tf[lateral.astype(int)] + "," + pd_fmt(doi, 1) + "," + pd_fmt(doi + 20, 1)
+              + "," + tf[(D <= doi).astype(int)] + "," + tf[(D <= doi + 20).astype(int)] + ","
+              + tf[(body > 0.5).astype(int)] + "," + tf[(body > 0.7).astype(int)]).tolist()
+    return ("\n".join(lines) + "\n").encode()
+
+
+def pd_fmt(a: np.ndarray, decimals: int = 1) -> np.ndarray:
+    return np.char.mod(f"%.{decimals}f", a)
+
+
+def ip_files() -> dict[str, bytes]:
+    """The geophysics folder: one 3D grid at the drillholes, one far away (another area), a 2D section (decoy)."""
+    far = ip_grid_csv(CLUSTERS[0][0] + 40000.0, CLUSTERS[0][1] + 40000.0, half=100.0, depths=4)
+    decoy = (IP_HEADER + "\n" + "602000.0,5103500.0,2.5,1290.00,2.5000,5.000,True,80.0,100.0,True,True,False,False\n"
+             ).encode()
+    return {f"{IP_DIR}/{IP_NAME}": _ip_main(), f"{IP_FAR_DIR}/{IP_FAR_NAME}": far, IP_DECOY: decoy}
+
+
+_IP_CACHE: dict[str, bytes] = {}
+
+
+def _ip_main() -> bytes:
+    if "main" not in _IP_CACHE:
+        _IP_CACHE["main"] = ip_grid_csv()
+    return _IP_CACHE["main"]
+
+
+def ip_expected() -> dict[str, int]:
+    """Cell counts of the main grid computed independently of the reader (for the tests)."""
+    xs = np.arange(-IP_HALF_M, IP_HALF_M + 1, 25.0)
+    E, N, D = np.meshgrid(xs, xs, np.arange(IP_DEPTHS) * 5.0 + 2.5, indexing="ij")
+    r = np.hypot(E, N).ravel()
+    D = D.ravel()
+    lateral = r <= IP_HALF_M * 0.9
+    inside = lateral & (D <= 110.0 - 60.0 * np.clip(r / IP_HALF_M, 0, 1))
+    return {"rows": int(r.size), "outside_lateral": int((~lateral).sum()), "below_doi": int((lateral & ~inside).sum()),
+            "cells": int(inside.sum())}
 
 
 # ----------------------------------------------------------------------------- DEM

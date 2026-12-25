@@ -133,6 +133,12 @@
   `config/visualization.yaml` `lithology`; page `static/lithology.js` (pure, Node-tested): 3D intervals (one trace per
   code), 2D band, reading hover, Lithology tab (strip logs, pXRF by lithology, log report). Tests:
   `tests/test_v53_lithology.py`; bench `v53_checks`.
+- v5.4 IP 3D inversion grids: `geophysics/ip_grid.py` (bounded scan of the geophysics folders noted by the plan -
+  `Plan.geophysics`, never entered by the model run; two ranged reads per file; streamed masked load - lateral mask +
+  DOI, every other row counted; position check against the collars, never a guessed CRS; capped page block),
+  `dashboard/ip_service.py` (`/api/ip` scan / load / unload in the background with the session lock, a job slot and
+  memory admission; `/api/ip_grid`), page `static/ip_grid.js` (pure, Node-tested), IP panel + IP tab. Config `ip` in
+  `config/system.yaml`. Tests: `tests/test_v54_ip.py`; bench `v54_checks`.
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

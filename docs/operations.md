@@ -70,6 +70,16 @@
      тайлбарт тухайн гүний чулуулаг харагдана. **Литологи** таб: цооногийн литологийн багана,
      легенд, сонгосон элементийн pXRF статистик чулуулгаар (LOD-оос доош болон утгагүйг тусад нь
      тоолно), цооног бүрд ашигласан файл, хуудас, завсар, давхцал, орлуулсан файлын тайлан.
+   - v5.4 **IP 3D инверсийн тор**: загвар бэлэн болмогц самбар төслийн геофизикийн фолдерыг
+     (Geophysics / IP / Resistivity) хайж, нэрэндээ «3D … grid» гэсэн CSV торуудыг жагсаана (raw,
+     зураг, GIS, 2D огтлолын фолдерт орохгүй). Цооногуудын дэргэд байгаа торыг (≤ 3 км) өөрөө ачаална
+     (хамгийн ихдээ 2); холын торыг жагсааж, «зурагдахгүй» гэж шалтгаантай нь харуулна — координатын
+     системийг таамаглахгүй. Зөвхөн хажуугийн маск ба DOI доторх нүдийг авна. Зүүн талын **IP 3D
+     инверсийн тор** хэсэгт: цэнэглэгдэх чанар η (босгоос дээш, анхдагч P90) эсвэл цахилгаан
+     эсэргүүцэл ρ (босгоос доош — дамжуулах хэсэг), босго, тунгалаг бус байдал, тор бүрийг
+     ачаалах/хасах. Нүднүүд газрын доор байдаг тул анх зурагдахад газрын гадарга хагас тунгалаг
+     болно. **IP тор** таб: уншсан мөр, авсан нүд, маскаас гадна / DOI-оос доош / утгагүй нүд, нүдний
+     хэмжээ, η ба ρ-ийн статистик. Файлыг Drive-аас хэсэгчлэн уншина; юу ч хадгалахгүй.
 6. **Өгөгдлийн бүрдэл** таб: илэрсэн цооног бүр, юу олдсон (координат, өндөр, азимут, налуу, EOH,
    survey, pXRF), 3D-д орсон эсэх, ороогүй бол шалтгаан. «Илэрсэн бүх цооногийг харуулах» нь
    шүүлтүүрийг үл харгалзан бүгдийг харуулна. Амсрын өндөргүй цооног үнэмлэхүй 3D-д тасархай
@@ -99,6 +109,8 @@ pXRF нь хээрийн скрининг хэмжилт — лаборатор�
 | Master Project Google Drive URL + **Generate 3D Model** (click once) | Lists the project tree live, discovers collar / pXRF / survey files and the project's DEM / orthophoto (project folder + central DEM repository), and continues by itself — tables, model, terrain, orthophoto — in bounded batches until the model is complete (v5.0). v5.2 progress: the eight stages as the server runs them (project discovery · coordinate and collar validation · DEM · orthophoto · drillhole geometry · pXRF · unified 3D model · final validation), each with its state (pending / running / completed / partial / blocked / failed / skipped), current operation, files, batch and duration; DEM and orthophoto run together; the final state appears only when every scheduled step has ended |
 | **Assay bars** (v5.2, default display mode) | One horizontal bar per reading, starting at its measured position, length = concentration. Side, 3D direction (azimuth), linear / log, full length in ppm and metres (auto or manual), thickness, colour by concentration or fixed, one scale for all holes or per hole, anomaly markers, baseline; numeric scale and counts (bars, below LOD, no value). Below-LOD and missing values are never zero-length bars and nothing is interpolated |
 | **Lithology** (v5.3) | Lithology intervals of the geological logs drawn along the 3D trajectories in the rock colours (one legend entry per code; the **Lithology** switch turns the layer on / off). One log per drillhole: the latest revision (Rev2 over Rev1), then the most recently modified file; inside the workbook the interval-log sheet is preferred over summary / unit / structure / RQD sheets. Invalid intervals (To ≤ From) are not drawn, gaps are never filled, overlaps and depths beyond EOH are reported. The 2D assay section shows a lithology band along the trajectory and every reading's hover names the lithology at its depth |
+| **IP 3D inversion grid** (v5.4) | After the model is ready the page lists the project's geophysics folders (Geophysics / IP / Resistivity; raw, figure, GIS and 2D-section folders are not entered) and the CSV files named like a 3D grid. A grid whose extent lies at the drillholes (within 3 km of the collars) loads by itself (at most 2); a grid elsewhere is listed as not drawn with the distance - no coordinate system is assumed. Only cells inside the lateral mask and the depth of investigation are kept. Sidebar: chargeability η (cells at or above a threshold, default P90) or resistivity ρ (at or below - the conductive end), threshold, opacity, load / remove per grid. The cells lie underground: the first time they are drawn an opaque terrain becomes semi-transparent (said so) |
+| **IP grid** tab (v5.4) | Per grid: state and position check, rows read, cells kept, outside the lateral mask, below the DOI, without a value, off the plan grid, cell size, η and ρ statistics, masks used, seconds; the folders listed and not entered |
 | **Lithology** tab (v5.3) | Strip logs of the shown holes, legend, pXRF of the selected element by lithology (logged thickness, holes, readings, median / mean / P90 / max of valid values; below-LOD and missing counted separately) and the log report: the file and sheet used for each hole, why, the intervals, gaps, overlaps, invalid intervals, superseded files and other sheets |
 | **Assay bar graph** tab (v5.2) | 2D section: one hole along its collar azimuth, or the selected holes on a chosen azimuth - by default the line through their collars (projected; the largest distance from the plane is stated); actual DEM profile (cell size shown; none when no DEM covers the line), collar, projected trajectory, depth ticks and bars. A bar picked here is selected in 3D and back. Element or setting changes never re-read Google Drive |
 | Early collar CRS question (only when the source does not state it) | Asked once at the start. The DEM headers say inside which DEM the collars fall in its CRS: that EPSG is offered and pre-filled as evidence (a numeric check, not proof - confirm it against the survey documentation). The confirmed code is applied by the same run |
@@ -502,6 +514,31 @@ Each DEM / orthophoto step in *Discovery & Processing* also shows one outcome: `
   `kind=google_maps` and a code (e.g. `AUTH_FAILURE`, `IMPORT_FAILED`, `OVER_QUERY_LIMIT`).
 - **Browser checks**: `python -m tests.bench.maps_browser --channel msedge` (local, synthetic, Google Maps
   replaced by a stub — no key, nothing sent to Google).
+
+## IP 3D inversion grids (v5.4)
+
+- **Where they are found.** The discovery plan notes geophysics folders (`config/system.yaml` → `ip.folder_keywords`)
+  among the other-acquisition topics without entering them; with a drilling folder as the link its geophysics
+  sub-folders are noted too. Linking only a drilling folder that has no geophysics sibling means IP is not
+  searched (the IP tab says so) - link the project / acquisition folder.
+- **Scan** (`geophysics/ip_grid.py` `scan`, after the model, `POST /api/ip {action: scan}`): breadth-first, at most
+  `max_folders` folders and `max_depth` levels, folders named like model / 3D / inversion first, `skip_folder_keywords`
+  (raw, figures, GIS, VTK, scripts, sections, 2D) not entered; files matching `grid_file_pattern` (3D + grid, CSV).
+  Each file is inspected with two ranged reads (64 KB head + tail): columns (aliases for E / N / elevation /
+  depth / eta / rho / log10 rho / lateral and DOI masks), the spacing in the file name, an approximate extent.
+- **Position check.** A grid is drawn only when its plan extent lies within `near_km` of the collars of the holes in
+  absolute 3D (`AT_DRILLHOLES`); farther → `AWAY_FROM_DRILLHOLES` (listed, distance stated, not drawn); no collars →
+  `POSITION_UNKNOWN`. The check is repeated with the exact extent after loading. A grid with depth but no elevation
+  (`NO_ELEVATION`) is never placed on a guessed surface.
+- **Load** (`POST /api/ip {action: load, key}`): the session lock and a job slot are held, memory is admitted from an
+  estimate (30 MB + 0.4 x file MB), the file is streamed in `chunk_mb` ranges (never fetched whole) and cells inside the
+  lateral mask and the DOI with a position and a value are kept: plan indices uint16, elevation / eta / log10 rho /
+  depth float32 (a 57 MB grid keeps a few MB). Every other row is counted (outside lateral, below DOI, no value,
+  off the plan grid). A surface-following mesh is fine: elevation is kept per cell, never resampled. Cancel stops it.
+- **Drawing** (`GET /api/ip_grid?key=&prop=eta|rho&vmin=&below=1`): one property above (eta) or below (rho) the
+  threshold, at most `max_points` cells (the most extreme kept, the rest counted); the page draws square markers with
+  their own colour bar in the absolute frame only. At most `max_loaded` grids per session; released with the session.
+- **Never**: written anywhere, IDs sent to the page (entries are `g1`, `g2`...), names in logs (counts and seconds only).
 
 ## Lithology from the geological logs (v5.3)
 

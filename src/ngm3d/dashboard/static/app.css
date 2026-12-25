@@ -345,3 +345,12 @@ table.gm-elev td, table.gm-elev th { font-size: 11px; padding: 2px 6px; }
 .vp-lith button { background: none; border: 0; padding: 1px 2px; color: var(--ink); font: inherit; cursor: pointer; white-space: nowrap; }
 .vp-lith button.off { opacity: .45; text-decoration: line-through; }
 .viewport-wrap.vm-map .vp-lith, .viewport-wrap.vm-g3d .vp-lith { display: none; }
+
+/* v5.4 IP 3D inversion grids */
+.ip-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; max-height: 260px; overflow: auto; }
+.ip-row { border: 1px solid var(--line, rgba(255,255,255,.12)); border-radius: 6px; padding: 5px 7px; }
+.ip-row b { word-break: break-all; }
+.ip-row.not_drawn { opacity: .7; }
+.ip-row button { margin-top: 4px; }
+.ip-grp input[type="range"] { width: 100%; }
+#p-ip { overflow: auto; }

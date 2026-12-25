@@ -27,7 +27,7 @@
     mode: "points", show: { valid: true, lod: false, qc: false, excl: false }, relative: false, secAz: 0, secHalf: 50,
     vm: prefs.vm || null, mapType: prefs.mapType === "hybrid" ? "hybrid" : "satellite", // v4.9 view mode / map type
     point: null, tab: "stats", plotKind: null, busy: false, poll: null, candidate: null, lastFailure: null,
-    showAll: false, labels: true, view: "real", T: null, TR: null, AU: null, DS: null, origin: { x: 0, y: 0 },
+    showAll: false, labels: true, lith: true, lithOff: new Set(), view: "real", T: null, TR: null, AU: null, DS: null, origin: { x: 0, y: 0 },
     ter: { on: true, ov: true, ortho: true, hs: false, opacity: 100, res: 1, cutAxis: "n", cut: 50 },
     // v5.2 downhole assay bars: side (+1 right / -1 left of the 3D direction), 3D direction azimuth, bar axis,
     // full-length value (null = automatic) and length in metres (null = automatic), thickness, colour mode
@@ -672,7 +672,7 @@
       const pending = (((S.session || {}).model || {}).summary || {}).terrain_status === "PENDING"; // still being read
       const [AU, DS, TR, T] = await Promise.all([getJSON("api/audit").catch(() => null), getJSON("api/discovery").catch(() => null),
         getJSON("api/terrain_report").catch(() => null), pending || !(((S.session || {}).model || {}).summary || {}).terrain_patches ? null : getGzJSON("api/terrain").catch(() => null)]);
-      Object.assign(S, { cfg, P, qa, manifest, schema, AU, DS, TR, T, point: null, focus: [], slotMap: new Map(), _traceIdx: null });
+      Object.assign(S, { cfg, P, qa, manifest, schema, AU, DS, TR, T, point: null, focus: [], slotMap: new Map(), _traceIdx: null, _lithIdx: null });
       S.origin = localOrigin(P);
     } finally { showProgress(false); }
     S.renderErrorShown = false;
@@ -742,6 +742,8 @@
     // realistic terrain by default when a real (non-flat) terrain patch exists, else drillholes only
     S.view = S.T && (S.T.patches || []).some((p) => !p.flat) ? "real" : (S.T && (S.T.patches || []).length ? "top" : "holes");
     S.relative = false; S.showAll = false; $("cShowAll").checked = false;
+    S.lith = !!lithData(); S.lithOff = new Set(); $("cLith").checked = S.lith; $("cLith").disabled = !lithData();
+    $("cLithWrap").title = lithData() ? "" : t("lith_none");
     S.ter.opacity = 100; $("tOpacity").value = 100;
     S.mode = d.display_mode || "bars";
     S.assay.hole = null; S.point = null;
@@ -902,6 +904,84 @@
     return [lerp(tr.e), lerp(tr.n), lerp(zz)];
   }
 
+  // ------------------------------------------------------------------ v5.3 lithology of the geological logs
+  // One log per hole, chosen on the server (the interval-log sheet of the latest revision; every choice is in the
+  // lithology report). Drawn as coloured intervals along the trajectories - one trace per lithology code, never one
+  // per interval - in the 2D section and in the lithology tab. A depth outside the logged intervals has no
+  // lithology: gaps are never filled. static/lithology.js holds the interval logic (Node-tested).
+  function lithData() {
+    const L = S.P && S.P.lithology;
+    return L && Array.isArray(L.codes) && L.codes.length && L.intervals && L.intervals.hole ? L : null;
+  }
+  function lithIndex() {
+    const L = lithData(); if (!L) return null;
+    if (!S._lithIdx || S._lithIdx.P !== S.P) S._lithIdx = { P: S.P, map: window.NGM_LITH.indexByHole(L.intervals) };
+    return S._lithIdx.map;
+  }
+  const safeColor = (c) => (/^#[0-9a-fA-F]{6}$/.test(c || "") ? c : C.ink2);
+  function lithLabel(c) {
+    const e = lithData().codes[c] || {}, nm = (e.names || [])[0];
+    return nm && nm.toUpperCase() !== String(e.key).toUpperCase() ? `${e.key} · ${nm}` : String(e.key);
+  }
+  function wrapHover(s, w) { // escaped, broken into lines of about w characters
+    const out = []; let line = "";
+    for (const word of String(s).split(/\s+/)) {
+      if (!word) continue;
+      if (line && line.length + word.length + 1 > w) { out.push(line); line = word; } else line = line ? `${line} ${word}` : word;
+    }
+    if (line) out.push(line);
+    return out.map(esc).join("<br>");
+  }
+  function lithAt(i) { // the lithology at reading i: "—" when its hole has no log, "not logged" in a gap
+    const L = lithData(); if (!L) return "—";
+    const R = S.P.readings, ix = lithIndex();
+    const k = window.NGM_LITH.atDepth(ix, L.intervals, R.hole[i], window.NGM_LITH.readingDepth(R, i));
+    return k >= 0 ? lithLabel(L.intervals.code[k]) : ix.has(R.hole[i]) ? t("lith_not_logged") : "—";
+  }
+  function lithCustomFn() { // per interval, computed once per drawing
+    const L = lithData(), I = L.intervals, memo = new Map();
+    return (k) => {
+      if (k == null) return null;
+      if (!memo.has(k)) {
+        const e = L.codes[I.code[k]] || {};
+        memo.set(k, [esc((S.P.holes[I.hole[k]] || {}).id || ""), `${fmt(I.from[k])}–${fmt(I.to[k])} m (${fmt(I.to[k] - I.from[k])} m)`,
+          esc(e.key), esc((e.names || []).join(" / ") || ""), I.desc[k] ? wrapHover(I.desc[k], 70) : esc(t("lith_no_desc"))]);
+      }
+      return memo.get(k);
+    };
+  }
+  function lithHover() {
+    return `<b>%{customdata[0]}</b> · %{customdata[1]}<br><b>%{customdata[2]}</b> %{customdata[3]}<br>%{customdata[4]}<extra>${esc(t("lith_layer"))}</extra>`;
+  }
+  function lith3D(tmap) {
+    const L = lithData(); if (!S.lith || !L) return [];
+    const LI = window.NGM_LITH, cdOf = lithCustomFn();
+    const segs = LI.segments(L.intervals, L.codes.length, (h) => holeVisible(h) && tmap.has(h),
+      (h, a, b) => { const tr = tmap.get(h); return LI.pointsAlong(tr.depth, (d) => posAt(tr, d), a, b); });
+    const width = S.mode === "traces" ? 5 : 9;
+    // the legend is the page's own chip list (#vpLith, a code can be hidden there): a plotly legend group of
+    // many codes would cover the 3D view
+    return segs.filter((g) => !S.lithOff.has(g.code)).map((g) => ({ type: "scatter3d", mode: "lines", name: esc(lithLabel(g.code)),
+      legendgroup: "lith", x: g.x.map((v) => (v == null ? null : lx(v))), y: g.y.map((v) => (v == null ? null : ly(v))), z: g.z,
+      customdata: g.k.map(cdOf), line: { color: safeColor(L.codes[g.code].color), width }, hovertemplate: lithHover(), showlegend: false }));
+  }
+  function renderLithLegend() { // the 3D view's lithology legend: one chip per code of the shown holes
+    const box = $("vpLith"), L = lithData();
+    const on = !!(L && S.lith && S.mode !== "section");
+    box.hidden = !on;
+    if (!on) { box.innerHTML = ""; return; }
+    const I = L.intervals, present = new Set();
+    for (let k = 0; k < I.hole.length; k++) if (holeVisible(I.hole[k])) present.add(I.code[k]);
+    const codes = L.codes.map((_, c) => c).filter((c) => present.has(c));
+    box.innerHTML = `<b>${esc(t("lith_layer"))}</b>` + codes.map((c) => `<button type="button" data-lc="${c}"${S.lithOff.has(c) ? " class=\"off\"" : ""}`
+      + ` aria-pressed="${!S.lithOff.has(c)}" title="${esc(t("lith_toggle_code"))}"><i class="lith-sw" style="background:${safeColor(L.codes[c].color)}"></i>`
+      + `${esc(lithLabel(c))}</button>`).join("") + (codes.length ? "" : ` <span class="muted">${esc(t("lith_no_shown"))}</span>`);
+  }
+  function lithSwatches(codes) {
+    const L = lithData();
+    return codes.map((c) => `<span class="lith-key"><i class="lith-sw" style="background:${safeColor(L.codes[c].color)}"></i>${esc(lithLabel(c))}</span>`).join(" ");
+  }
+
   // ------------------------------------------------------------------ terrain (real DEM + orthophoto only)
   // Large projected coordinates lose precision in WebGL: the scene is drawn relative to a local
   // origin and the axes are labelled with the true coordinates.
@@ -1028,8 +1108,9 @@
   function pointCustom(i) {
     const R = S.P.readings, H = S.P.holes;
     const v = (S.P.values[S.element] || [])[i];
+    const lith = lithData() ? `<br>${esc(t("lith_short"))}: ${esc(lithAt(i))}` : "";
     return [i, H[R.hole[i]].id, R.depth[i], v == null ? "<LOD / n.a." : fmt(v),
-      `${S.P.instruments[R.inst[i]] || ""} · ${S.P.methods[R.method[i]] || ""}`];
+      `${S.P.instruments[R.inst[i]] || ""} · ${S.P.methods[R.method[i]] || ""}${lith}`];
   }
   const HOVER = "<b>%{customdata[1]}</b> @ %{customdata[2]} m<br>" + "%{customdata[3]} ppm<br>%{customdata[4]}<extra></extra>";
 
@@ -1056,14 +1137,14 @@
     const src = `${P.sources[R.src[i]] || ""}${R.sheet[i] ? ` [${R.sheet[i]}]` : ""}${R.row[i] != null ? ` · ${t("bar_row")} ${R.row[i]}` : ""}`;
     return [i, h.id, R.depth[i], v == null ? "<LOD / n.a." : fmt(v), `${P.instruments[R.inst[i]] || ""} · ${P.methods[R.method[i]] || ""}`,
       R.from[i] != null && R.to[i] != null ? `${R.from[i]}–${R.to[i]} m` : "—", z == null ? "—" : `${fmt(z)} m`, S.element, orig,
-      P.statuses[R.status[i]] || "", src];
+      P.statuses[R.status[i]] || "", src, esc(lithAt(i))];
   }
   function barHover() {
     return `<b>%{customdata[1]}</b> · %{customdata[7]}<br>${esc(t("bar_depth"))} %{customdata[2]} m (${esc(t("bar_from_to"))} %{customdata[5]})<br>`
       + `${esc(S.relative ? t("bar_rel_z") : t("elevation"))} %{customdata[6]}<br><b>%{customdata[3]} ppm</b> · ${esc(t("bar_original"))} %{customdata[8]}<br>`
-      + `%{customdata[4]}<br>QA/QC: %{customdata[9]}<br>%{customdata[10]}<extra></extra>`;
+      + `%{customdata[4]}<br>${esc(t("lith_short"))}: %{customdata[11]}<br>QA/QC: %{customdata[9]}<br>%{customdata[10]}<extra></extra>`;
   }
-  const isReadingCd = (cd) => Array.isArray(cd) && typeof cd[0] === "number" && (cd.length === 5 || cd.length === 11);
+  const isReadingCd = (cd) => Array.isArray(cd) && typeof cd[0] === "number" && (cd.length === 5 || cd.length === 12);
   // the bar scale of the readings drawn (static/assay_bars.js): fraction of the full bar length per reading
   function barScale(idx, vals) {
     const R = S.P.readings;
@@ -1266,6 +1347,17 @@
       } else demNote = t("bar_no_profile");
     }
     traces.push({ type: "scatter", mode: "lines", x: tx, y: ty, line: { color: C.trace, width: 2 }, name: t("bar_trajectory"), hoverinfo: "skip", showlegend: false });
+    let lithNote = "";
+    if (S.lith && lithData()) { // v5.3 lithology band along the projected trajectories (bars are drawn over it)
+      const Ld = lithData(), LI = window.NGM_LITH, cdOf = lithCustomFn();
+      const segs = LI.segments(Ld.intervals, Ld.codes.length, (h) => hset.has(h) && tmap.has(h), (h, a, b) => {
+        const tr = tmap.get(h);
+        return LI.pointsAlong(tr.depth, (d) => { const p = posAt(tr, d); return p && p[0] != null && p[2] != null ? [U(p[0], p[1]), p[2], 0] : null; }, a, b);
+      }).filter((g) => !S.lithOff.has(g.code));
+      for (const g of segs) traces.push({ type: "scatter", mode: "lines", x: g.x, y: g.y, customdata: g.k.map(cdOf), name: esc(lithLabel(g.code)), legendgroup: "lith",
+        line: { color: safeColor(Ld.codes[g.code].color), width: 9 }, hovertemplate: lithHover(), showlegend: false });
+      lithNote = segs.length ? `<br><span class="small">${esc(t("lith_layer"))}: ${lithSwatches(segs.map((g) => g.code))}</span>` : `<br><span class="small muted">${esc(t("lith_none_here"))}</span>`;
+    }
     if (S.bar.base && bb.length) { // the bars' zero line: through the bar origins of each hole
       const zx = [], zy = [];
       for (const h of hs) {
@@ -1296,7 +1388,7 @@
     }
     const n = barCounts(hs, F, bs);
     const proj = wmax > 0.5 ? `${t("bar_projected")} ≤ ${fmt(wmax)} m` : t("bar_in_plane");
-    $("assayNote").innerHTML = `${barLegendHtml(bs, L, n)}<br>${esc(`${t("bar_plane")} az ${fmt(az)}° (${azSrc}) · ${proj}${demNote ? ` · ${demNote}` : ""}`)}`;
+    $("assayNote").innerHTML = `${barLegendHtml(bs, L, n)}<br>${esc(`${t("bar_plane")} az ${fmt(az)}° (${azSrc}) · ${proj}${demNote ? ` · ${demNote}` : ""}`)}${lithNote}`;
     const title = `${one ? h0.id : `${hs.length} ${t("bar_holes_n")}`} · ${S.element} · ${S.bar.axis === "log" ? "log" : t("linear")} · ${fmt(L)} m = ${bs.legend && !bs.perHole ? `${fmt(bs.legend.hi)} ppm` : t("bar_hole_max")}`;
     const layout = { paper_bgcolor: C.navy, plot_bgcolor: C.navy, font: { color: C.ink }, margin: { l: 70, r: 20, t: 36, b: 46 }, barmode: "overlay", bargap: 0,
       title: { text: esc(title), font: { size: 13, color: C.ink2 } }, showlegend: false, uirevision: `${(P.dataset || {}).processed_at}/${hs.join(",")}/${az}`,
@@ -1343,6 +1435,7 @@
     }
     traces.push({ type: "scatter3d", mode: "lines", x: tx, y: ty, z: tz, customdata: tc, name: t("drillholes"),
       line: { color: C.trace, width: 3 }, hoverinfo: "skip", showlegend: false });
+    traces.push(...lith3D(tmap)); // v5.3 lithology intervals along the trajectories
     const cx = [], cy = [], cz = [], ct = [], cc = [], ccol = [], dsym = [];
     P.holes.forEach((h, i) => {
       if (!holeVisible(i)) return;
@@ -1618,6 +1711,7 @@
     $("vSize").textContent = S.size; $("vVe").textContent = `${S.ve}×`; $("vOpacity").textContent = `${S.ter.opacity}%`;
     $("vpWrap").classList.toggle("relative-mode", S.relative);
     if (S.mode === "section") renderSection(); else render3D();
+    renderLithLegend();
   }
 
   // ------------------------------------------------------------------ hole summary + terrain status (sidebar)
@@ -2301,7 +2395,78 @@
     else if (S.tab === "plan") renderPlan(F);
     else if (S.tab === "qaqc") renderQaqc();
     else if (S.tab === "source") renderSource();
+    else if (S.tab === "lith") renderLith(F);
   }
+  // v5.3 lithology tab: strip logs of the shown holes, legend, pXRF of the selected element by lithology and the
+  // log report (which file and sheet were used for each hole and why; gaps, overlaps, invalid intervals)
+  function renderLith(F) {
+    const P = S.P, box = $("lithBody"), L = lithData();
+    const st = ((((S.session || {}).model || {}).summary || {}).statuses || {}).lithology;
+    let head = "";
+    if (st) head += `<div class="small"><b>${esc(t("lith_status"))}:</b> ${esc(t(`lith_st_${st.status}`))} (${esc(st.status)})`
+      + `${st.holes != null ? ` · ${esc(t("lith_holes_logged"))} ${esc(st.holes)} · ${esc(t("lith_intervals"))} ${esc(st.intervals)}` : ""}`
+      + `${st.reason ? `<br>${esc(st.reason)}` : ""}</div>`;
+    if (!L) {
+      Plotly.purge("chLith");
+      $("lithTables").innerHTML = "";
+      box.innerHTML = head + `<div class="notice">${esc(t("lith_none"))}</div>`;
+      return;
+    }
+    const I = L.intervals, cdOf = lithCustomFn();
+    // strip logs: one bar per interval, one trace per code (legend), depth downwards
+    const shown = new Set(P.holes.map((_, i) => i).filter(holeVisible));
+    const order = [...lithIndex().keys()].filter((h) => shown.has(h)).sort((a, b) => P.holes[a].id.localeCompare(P.holes[b].id)).slice(0, 60);
+    const oset = new Set(order), per = L.codes.map(() => ({ x: [], y: [], base: [], cd: [] }));
+    for (let k = 0; k < I.hole.length; k++) {
+      if (!oset.has(I.hole[k])) continue;
+      const g = per[I.code[k]]; if (!g) continue;
+      g.x.push(P.holes[I.hole[k]].id); g.base.push(I.from[k]); g.y.push(I.to[k] - I.from[k]); g.cd.push(cdOf(k));
+    }
+    const bars = per.map((g, c) => ({ type: "bar", x: g.x, y: g.y, base: g.base, customdata: g.cd, name: esc(lithLabel(c)), legendgroup: "lith",
+      marker: { color: safeColor(L.codes[c].color), line: { width: 0 } }, hovertemplate: lithHover(), width: 0.6 })).filter((b) => b.x.length);
+    if (bars.length) {
+      Plotly.react("chLith", bars, chartLayout({ title: { text: `${t("lith_strip")}${order.length < lithIndex().size ? ` (${order.length})` : ""}`, font: { size: 12 } },
+        barmode: "overlay", showlegend: true, legend: { font: { size: 10 } },
+        xaxis: { type: "category", color: C.ink2, categoryorder: "array", categoryarray: order.map((h) => P.holes[h].id) },
+        yaxis: { autorange: "reversed", gridcolor: C.grid, color: C.ink2, title: { text: t("lith_depth") } } }), CFG2D);
+    } else Plotly.purge("chLith");
+    head += bars.length ? "" : `<div class="notice">${esc(t("lith_no_shown"))}</div>`;
+    box.innerHTML = head;
+    // legend + pXRF by lithology (the readings of the current view; the grade filter applies to values only)
+    const vals = P.values[S.element] || [], lodAll = new Set(P.lod[S.element] || []), vset = new Set(F.valid);
+    const base = F.all.filter((i) => (vals[i] == null ? true : vset.has(i)));
+    const s = window.NGM_LITH.statsByLithology(I, lithIndex(), P.readings, base, base.filter((i) => vals[i] != null),
+      base.filter((i) => vals[i] == null && lodAll.has(i)), vals, L.codes.length);
+    const byCode = new Map(s.rows.map((r) => [r.code, r]));
+    const num = (v) => `<td class="n">${v == null ? "—" : esc(fmt(v))}</td>`;
+    let html = `<table class="grid"><tr><th></th><th>${esc(t("lith_code"))}</th><th>${esc(t("lith_names"))}</th><th>${esc(t("lith_thick"))}</th><th>${esc(t("lith_holes"))}</th>`
+      + `<th>${esc(t("lith_readings"))}</th><th>${esc(S.element)} n</th><th>LOD</th><th>${esc(t("lith_missing"))}</th><th>Median</th><th>Mean</th><th>P90</th><th>Max</th></tr>`;
+    L.codes.forEach((e, c) => {
+      const r = byCode.get(c) || {};
+      html += `<tr><td><i class="lith-sw" style="background:${safeColor(e.color)}"></i></td><td>${esc(e.key)}</td><td>${esc((e.names || []).join(" / "))}</td>`
+        + `${num(e.thickness_m)}<td class="n">${esc(e.holes)}</td><td class="n">${esc(r.readings || 0)}</td><td class="n">${esc(r.valid || 0)}</td>`
+        + `<td class="n">${esc(r.lod || 0)}</td><td class="n">${esc(r.missing || 0)}</td>${num(r.median)}${num(r.mean)}${num(r.p90)}${num(r.max)}</tr>`;
+    });
+    html += `</table><div class="muted small">${esc(`${t("lith_stats_note")} ${t("lith_no_log_n")}: ${s.no_log} · ${t("lith_not_logged_n")}: ${s.not_logged}`)}</div>`;
+    // the log report
+    const choice = (c) => t(`lith_choice_${c}`);
+    const baseName = (p) => String(p || "").split(/[\\/]/).pop();
+    html += `<h4>${esc(t("lith_report"))}</h4><table class="grid"><tr><th>${esc(t("lith_hole"))}</th><th>${esc(t("lith_file"))}</th><th>${esc(t("lith_sheet"))}</th>`
+      + `<th>${esc(t("lith_intervals"))}</th><th>${esc(t("lith_range"))}</th><th>${esc(t("lith_gaps"))}</th><th>${esc(t("lith_overlaps"))}</th><th>${esc(t("lith_invalid"))}</th>`
+      + `<th>${esc(t("lith_beyond"))}</th><th>${esc(t("lith_choice"))}</th><th>${esc(t("lith_superseded"))}</th><th>${esc(t("lith_other_sheets"))}</th></tr>`;
+    for (const r of L.report || []) {
+      const warn = r.invalid || r.overlaps || r.beyond_eoh_m ? " class=\"warn\"" : "";
+      html += `<tr${warn}><td>${esc(r.hole)}</td><td title="${esc(r.file)}">${esc(baseName(r.file))}</td><td>${esc(r.sheet || "")}</td>`
+        + `<td class="n">${esc(r.intervals)}</td><td class="n">${esc(`${fmt(r.from_m)}–${fmt(r.to_m)} m`)}${r.eoh_m != null ? ` <span class="muted">(EOH ${esc(fmt(r.eoh_m))})</span>` : ""}</td>`
+        + `<td class="n">${esc(r.gaps)}${r.gaps ? ` (${esc(fmt(r.gap_m))} m)` : ""}</td><td class="n">${esc(r.overlaps)}</td><td class="n">${esc(r.invalid)}</td>`
+        + `<td class="n">${r.beyond_eoh_m ? esc(`${fmt(r.beyond_eoh_m)} m`) : "0"}</td><td>${esc(choice(r.choice))}</td>`
+        + `<td title="${esc((r.superseded || []).join("\n"))}">${esc((r.superseded || []).map(baseName).join(", ") || "—")}</td>`
+        + `<td>${esc((r.other_sheets || []).join(", ") || "—")}</td></tr>`;
+    }
+    html += `</table><div class="muted small">${esc(t("lith_report_note"))}</div>`;
+    $("lithTables").innerHTML = html;
+  }
+
   function renderAll() { if (!S.P) return; guard("viewport", renderViewport); guard("bottom", renderBottom); guard("map", mapUpdate); }
   const update = debounce(renderAll, 120);
 
@@ -2863,6 +3028,13 @@
     document.querySelectorAll("#cFrame button").forEach((b) => { b.onclick = () => { S.relative = b.dataset.frame === "rel"; renderAll(); }; });
     $("cShowAll").onchange = (e) => { S.showAll = e.target.checked; renderHoleList(); update(); };
     $("cLabels").onchange = (e) => { S.labels = e.target.checked; update(); };
+    $("cLith").onchange = (e) => { S.lith = e.target.checked; update(); };
+    $("vpLith").onclick = (e) => { // a code chip hides / shows that lithology in 3D and in the 2D section
+      const b = e.target.closest("button[data-lc]"); if (!b) return;
+      const c = Number(b.dataset.lc);
+      if (S.lithOff.has(c)) S.lithOff.delete(c); else S.lithOff.add(c);
+      update();
+    };
     document.querySelectorAll("#cView button[data-view]").forEach((b) => {
       b.onclick = () => {
         S.view = b.dataset.view;

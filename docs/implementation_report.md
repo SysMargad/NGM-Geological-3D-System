@@ -1,5 +1,50 @@
 # Implementation report
 
+## v5.3 — Lithology from the geological logs (2026-12-25, engine 5.3.0)
+
+**Request.** Show the lithologies of the drillholes' geological logs in the 3D dashboard.
+
+**What the logs look like (read-only inspection, nothing copied).** Each drillhole folder has a geological
+logging sub-folder with one or more Excel logs per hole (some with revisions such as `_Rev1` / `_Rev2`, some
+with a second copy), PDF scans and text versions. The workbooks hold a title block above the header, an
+interval sheet (From / To / length / core box / code / rock / unit / intensity columns named like element
+symbols / description / remarks) and side sheets (summary, units, structures with a lithology-code column,
+runs with RQD and the rock at mid-run, a rock list). Two layouts were seen; the synthetic fixture
+(`tests/fixtures/workload.py` `geology_log`) mirrors both with fictitious holes and invented geology.
+
+**Changes.**
+- *Discovery.* `Lith_Code` alias (code, lith code, rock code, чулуулгийн код...) kept apart from `Lithology`;
+  `Comment` takes description columns. A table with From / To / code is a geology table; logs are never pXRF
+  tables (checked with the element-like intensity columns).
+- *Selection and validation* (`normalization/lithology.py`). The side sheets above are also geology-shaped
+  (From / To + rock), so the engine keeps one table per workbook (the interval log) and one workbook per hole
+  (revision in the file name, then modification time, then most intervals) and reports every choice, the
+  superseded files and the other sheets. Invalid intervals are not drawn; gaps, overlaps and depths beyond EOH
+  are reported (issues `LITHOLOGY_INVALID_INTERVAL` / `LITHOLOGY_OVERLAP` / `LITHOLOGY_BEYOND_EOH`).
+- *Engine.* `_finish` selects the logs, extends a trace to the deepest logged interval when EOH is unknown, adds
+  `summary.lithology` / `statuses.lithology` and the geometry stage's lithology counts; the payload carries
+  `lithology` (legend, intervals, report).
+- *Page.* `static/lithology.js` (pure, Node-tested). **Lithology** layer switch; 3D intervals along the traces,
+  one trace per code with a legend entry and hover (hole, from–to, code, rock, description); a lithology band in
+  the 2D assay section; the lithology at each reading's depth in its hover; **Lithology** tab with strip logs,
+  legend, pXRF of the selected element by lithology and the log report. Text goes through `esc()`; colours are
+  checked as hex. mn + en texts.
+- *Config.* `config/visualization.yaml` `lithology` (colour rules for generic rock names and codes, fallback
+  colours, description length).
+
+**Tests.** `tests/test_v53_lithology.py`: both layouts classified, sheet choice (interval log over units / runs
+/ structures), revision choice (Rev2 over Rev1, "revision" not "most rows"), modification-time choice, revision
+parsing ignoring folder names, gap / overlap / invalid / beyond-EOH reports, statuses, colours, payload block,
+page lookup / one group per code / statistics with LOD and missing counted separately, i18n keys, engine end to
+end (pXRF counts unchanged, one log per logged hole, traces reach the deepest interval). The browser bench
+checks the 3D intervals, the layer switch, the hover, the 2D band, the lithology tab and that none of it
+requests data (`v53_checks`).
+
+**Not verified.** No signed-in run on the real project has been made with v5.3: whether every real log
+workbook is read within the run's time budget, and how the real codes are coloured, is still to be checked.
+Real logs whose interval sheet has a header the aliases do not know appear as an unknown table in the schema
+mapping, not as lithology.
+
 ## v5.2 — Eight processing stages, ECW status, orthophoto at Generate, downhole assay bars (2026-12-09, engine 5.2.0)
 
 **Request.** One Drive URL and one *Generate* should give the complete model: DEM terrain with the RGB

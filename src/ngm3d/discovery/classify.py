@@ -102,7 +102,7 @@ def classify_table(table: RawTable) -> str:
             # measured values without a recognised reference column: a schema-mapping question
             # (which column is the hole / sample / depth) - never guessed, never silently dropped
             not_pxrf = "no_sample_or_depth_reference"
-        elif not evidence and (has("Lithology") or _kw(text, "geology")):
+        elif not evidence and (has("Lithology") or has("Lith_Code") or _kw(text, "geology")):
             not_pxrf = "geology_log_without_pxrf_evidence"
         elif not evidence and _kw(text, "sampling"):
             not_pxrf = "sampling_sheet_without_pxrf_evidence"
@@ -118,6 +118,9 @@ def classify_table(table: RawTable) -> str:
 
     if has("From_m") and has("To_m") and has("Lithology"):
         scores["geology"] = 6 + 3 * _kw(text, "geology") - 2 * (n_el >= 3)
+    elif has("From_m") and has("To_m") and has("Lith_Code"):
+        # v5.3: a log with a lithology CODE column only counts as geology when its name says so
+        scores["geology"] = 2 + 3 * _kw(text, "geology") - 2 * (n_el >= 3)
     if has("From_m") and has("To_m") and (has("RQD") or has("Recovery")):
         scores["geotech"] = 6 + 3 * _kw(text, "geotech") - 2 * (n_el >= 3)
 

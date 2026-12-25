@@ -84,7 +84,11 @@ columns:
     strong: [area, prospect, license, licence, project area, tenement, талбай]
     weak: [project]
   Lithology:
-    strong: [lithology, lith, rock type, rock, lith code, rock code, чулуулаг, чулуулгийн төрөл, geology]
+    strong: [lithology, lith, rock type, rock, rock name, lithology name, чулуулаг, чулуулгийн төрөл,
+             чулуулгийн нэр, geology]
+    weak: []
+  Lith_Code:   # v5.3 lithology code of a geological log (SOIL, RHY, GD...): used for geology tables only
+    strong: [code, lith code, litho code, lithocode, lithology code, rock code, чулуулгийн код, код]
     weak: []
   CRS:
     strong: [crs, coordinate system, projection, datum, epsg, srs, координатын систем, проекц]
@@ -93,7 +97,7 @@ columns:
     strong: [duration, test duration, live time, elapsed time, elapsedtime, real time]
     weak: []
   Comment:
-    strong: [comment, comments, remark, remarks, note, notes, тайлбар]
+    strong: [comment, comments, remark, remarks, note, notes, тайлбар, description, descriptions, тодорхойлолт]
     weak: []
   RQD:
     strong: [rqd, rqd pct, rqd percent]

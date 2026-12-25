@@ -141,7 +141,8 @@ TRACES_JS = """(id) => { const g = document.getElementById(id); return (g && g.d
   type: t.type, name: String(t.name || ''), n: (t.x || []).filter(v => v != null).length,
   bar_hover: String(t.hovertemplate || '').includes('customdata[10]'), mode: t.mode || '',
   profile: t.type === 'scatter' && t.mode === 'lines' && String(t.hovertemplate || '').includes('%{y:.1f} m'),
-  selected: t.type === 'scatter3d' && t.marker && t.marker.symbol === 'circle-open' && (t.x || []).length === 1 })); }"""
+  selected: t.type === 'scatter3d' && t.marker && t.marker.symbol === 'circle-open' && (t.x || []).length === 1,
+  lith: String(t.legendgroup || '') === 'lith' })); }"""
 DATA_PATHS = ("api/model", "api/terrain", "api/generate", "api/refresh", "api/continue", "api/crs", "api/job",
               "api/progress", "api/audit", "api/discovery", "api/qaqc", "api/manifest", "api/schema")
 
@@ -256,6 +257,113 @@ def v52_errors(v: dict[str, Any], seen: dict[str, Any]) -> list[str]:
                     f"{v.get('bars_2d_multi')}")
     if seen.get("ui_stage_items") != 8:
         errs.append(f"v5.2: the progress list showed {seen.get('ui_stage_items')} stages while running")
+    return errs
+
+
+def v53_checks(page, shots: str | None) -> dict[str, Any]:
+    """v5.3 lithology: coloured log intervals along the 3D traces (one trace per code), the layer switch, the band in
+    the 2D section, the lithology at a reading in the bar hover, the lithology tab - and no data request for any of it."""
+    import os
+    out: dict[str, Any] = {}
+    reqs: list[str] = []
+    listener = lambda r: reqs.append(r.url)  # noqa: E731
+    page.on("request", listener)
+    page.click("#btabs button[data-tab=discovery]")
+    time.sleep(1.0)
+    tr3 = page.evaluate(TRACES_JS, "viewport")
+    out["lith_traces_3d"] = sum(1 for t in tr3 if t["lith"])
+    out["lith_points_3d"] = sum(t["n"] for t in tr3 if t["lith"])
+    out["vp_legend_chips"] = page.evaluate("() => document.getElementById('vpLith').hidden ? 0 : "
+                                           "document.querySelectorAll('#vpLith button[data-lc]').length")
+    out["plotly_legend_lith"] = page.evaluate("() => { const g = document.getElementById('viewport'); "
+                                              "return (g.data || []).filter(t => t.legendgroup === 'lith' && t.showlegend !== false).length; }")
+    page.click("#vpLith button[data-lc]")  # one code hidden from the chip list, then shown again
+    time.sleep(1.2)
+    out["lith_traces_3d_one_hidden"] = sum(1 for t in page.evaluate(TRACES_JS, "viewport") if t["lith"])
+    page.click("#vpLith button[data-lc]")
+    time.sleep(1.2)
+    out["lith_enabled"] = page.evaluate("() => !document.getElementById('cLith').disabled && document.getElementById('cLith').checked")
+    out["reading_hover_lith"] = page.evaluate("""() => { const g = document.getElementById('viewport');
+      const t = (g.data || []).find(x => String(x.hovertemplate || '').includes('customdata[11]'));
+      if (!t) return null; const cd = (t.customdata || []).filter(Boolean);
+      return cd.length ? cd.filter(c => c[11] && c[11] !== '—').length : 0; }""")
+    if shots:
+        os.makedirs(shots, exist_ok=True)
+        page.screenshot(path=os.path.join(shots, "v53_3d_lithology.png"))
+    page.uncheck("#cLith")
+    time.sleep(1.5)
+    out["lith_traces_3d_off"] = sum(1 for t in page.evaluate(TRACES_JS, "viewport") if t["lith"])
+    page.check("#cLith")
+    time.sleep(1.5)
+    # the lithology tab: strip logs, legend + pXRF by lithology, the log report
+    page.click("#btabs button[data-tab=lith]")
+    page.wait_for_function("() => { const g = document.getElementById('chLith'); return g && g.data && g.data.length; }",
+                           timeout=60_000)
+    out["strip_traces"] = sum(1 for t in page.evaluate(TRACES_JS, "chLith") if t["lith"])
+    out["report_rows"] = page.evaluate("() => { const t = document.querySelectorAll('#lithTables table'); "
+                                       "return t.length > 1 ? t[1].querySelectorAll('tr').length - 1 : 0; }")
+    out["legend_rows"] = page.evaluate("() => { const t = document.querySelector('#lithTables table'); "
+                                       "return t ? t.querySelectorAll('tr').length - 1 : 0; }")
+    first = page.evaluate("() => { const t = document.querySelectorAll('#lithTables table'); "
+                          "const r = t.length > 1 ? t[1].querySelector('tr:nth-child(2) td') : null; return r ? r.textContent : null; }")
+    if shots:
+        page.screenshot(path=os.path.join(shots, "v53_lith_tab.png"))
+    opts = page.evaluate("() => Array.from(document.querySelectorAll('#cElement option')).map(o => o.value)")
+    el0 = page.input_value("#cElement")
+    for el in [x for x in opts if x != el0][:2] + [el0]:  # statistics by lithology follow the element
+        page.select_option("#cElement", el)
+        time.sleep(0.8)
+    # 2D section of a logged hole: lithology band under the bars
+    page.click("#btabs button[data-tab=assay]")
+    page.select_option("#aMode", "single")
+    time.sleep(0.8)
+    if first:
+        val = page.evaluate("(name) => { const o = Array.from(document.querySelectorAll('#aHole option')).find(x => x.textContent === name);"
+                            " return o ? o.value : null; }", first)
+        if val is not None:
+            page.select_option("#aHole", val)
+            time.sleep(1.5)
+    a2 = page.evaluate(TRACES_JS, "chAssay")
+    out["lith_traces_2d"] = sum(1 for t in a2 if t["lith"])
+    out["bars_2d_logged_hole"] = sum(t["n"] for t in a2 if t["type"] == "bar")
+    if shots:
+        page.screenshot(path=os.path.join(shots, "v53_2d_lithology.png"))
+    page.remove_listener("request", listener)
+    out["data_requests"] = sorted({u.split("?")[0] for u in reqs if any(p in u for p in DATA_PATHS if p != "api/progress")})
+    out["summary"] = ((session(page).get("model") or {}).get("summary") or {}).get("lithology")
+    page.click("#btabs button[data-tab=discovery]")
+    return out
+
+
+def v53_errors(v: dict[str, Any]) -> list[str]:
+    errs = []
+    s = v.get("summary") or {}
+    if s.get("status") not in ("LITHOLOGY_READY", "LITHOLOGY_PARTIAL") or not s.get("holes"):
+        errs.append(f"v5.3: lithology status {s}")
+        return errs
+    if not v.get("lith_enabled"):
+        errs.append("v5.3: the lithology layer is not switched on although logs were read")
+    n3 = v.get("lith_traces_3d") or 0
+    if not n3 or not v.get("lith_points_3d"):
+        errs.append(f"v5.3: no lithology intervals in the 3D view ({n3} traces)")
+    if n3 > (v.get("legend_rows") or 0):
+        errs.append(f"v5.3: {n3} lithology traces for {v.get('legend_rows')} codes (one trace per code expected)")
+    if v.get("vp_legend_chips") != n3 or v.get("plotly_legend_lith"):
+        errs.append(f"v5.3: 3D lithology legend chips {v.get('vp_legend_chips')} for {n3} traces "
+                    f"(plotly legend entries {v.get('plotly_legend_lith')})")
+    if n3 and v.get("lith_traces_3d_one_hidden") != n3 - 1:
+        errs.append(f"v5.3: hiding one code left {v.get('lith_traces_3d_one_hidden')} of {n3} traces")
+    if v.get("lith_traces_3d_off"):
+        errs.append("v5.3: switching the lithology layer off left intervals in the 3D view")
+    if not v.get("reading_hover_lith"):
+        errs.append("v5.3: no reading's hover names its lithology")
+    if not v.get("strip_traces") or v.get("report_rows") != s.get("holes"):
+        errs.append(f"v5.3: lithology tab strip traces {v.get('strip_traces')}, report rows {v.get('report_rows')} "
+                    f"for {s.get('holes')} logged holes")
+    if not v.get("lith_traces_2d"):
+        errs.append("v5.3: the 2D section of a logged hole has no lithology band")
+    if v.get("data_requests"):
+        errs.append(f"v5.3: lithology display requested data: {v['data_requests']}")
     return errs
 
 
@@ -389,6 +497,7 @@ def main() -> int:
                          "selection": [x.get("name") for x in tr.get("selection") or []],
                          "terrain_traces_drawn": drawn, "groups": [(g.get("id"), g.get("loaded")) for g in tr.get("groups") or []]}
             one_click["v52"] = v52_checks(page, a.screenshots)
+            one_click["v53"] = v53_checks(page, a.screenshots)
             loaded0 = sum(1 for g in tr.get("groups") or [] if g.get("loaded"))
             area_holes = page.evaluate(AREA_HOLES_JS)  # area name -> hole IDs, from the model payload
             areas = page.evaluate("() => Array.from(document.querySelectorAll('#cArea option')).map(o => o.value)")
@@ -532,6 +641,7 @@ def main() -> int:
         if summ.get("run_status") != "COMPLETE_SUCCESS":
             errors.append(f"v5.2: run status {summ.get('run_status')} / {summ.get('run_label')} (DEM + orthophoto are available)")
         errors.extend(v52_errors(oc.get("v52") or {}, seen))
+        errors.extend(v53_errors(oc.get("v53") or {}))
         pd = oc.get("primary_dem") or {}
         if pd.get("name") != wl.DEM_NAME or pd.get("decision") != "SELECTED":
             errors.append(f"the project DEM is not the selected primary DEM: {pd}")

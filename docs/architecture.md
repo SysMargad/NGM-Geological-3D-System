@@ -184,6 +184,17 @@ The page draws downhole assay bars from the model already in the browser (`stati
 scale; one batched trace in 3D, one bar trace in the 2D section): changing the element or a bar setting
 makes no request.
 
+## Lithology (v5.3)
+Geology tables (From / To + lithology code or rock name) are normalised with the other interval tables
+(`normalization/intervals.py`). `normalization/lithology.py` keeps one log per hole in `engine._finish`
+(`select_lithology`: interval-log sheet per workbook, latest revision / modification per hole; gaps, overlaps,
+invalid intervals and depths beyond EOH reported) and builds the payload block (`lithology_block`: legend
+entries sorted by logged thickness with configured colours, compact interval arrays of the modelled holes, the
+per-hole report). The lithology is recomputed from the session's packed geology rows on every rebuild (terrain,
+Continue, CRS), never stored. The page draws it from the model already in the browser (`static/lithology.js`:
+lookup by depth, one line group per code, pXRF statistics by lithology): 3D intervals along the traces, a band
+in the 2D section, the lithology in each reading's hover and the lithology tab - no request.
+
 ## Terrain (project DEM + orthophoto; on by default again in v5.0)
 `NGM_RASTER_TERRAIN=0` gives the v4.9 raster-free mode (no raster listed or read, status `DISABLED`).
 Only real rasters found in the project or the central DEM repository are used; nothing is invented.

@@ -33,3 +33,40 @@ performance:
   max_rendered_points: 250000
 
 display_modes: [bars, points, traces, spheres, anomaly, section, collars]
+
+# v5.3 lithology colours (geological logs). Rules are tried in order against the logged rock NAME first,
+# then the CODE (case-insensitive regular expressions); the first match gives the colour. A code no rule
+# matches gets the next colour of `fallback` in a fixed order (by logged thickness), never a random hue.
+# Generic rock names only - no project codes. Colours follow common map conventions (felsic intrusive pink,
+# intermediate green-grey, volcanic orange, carbonate blue, skarn green, cover tan, breccia / fault grey).
+lithology:
+  rules:
+    - {match: "soil|cover|overburden|alluvi|colluvi|sand-gravel|gravel|regolith|^sl$|^gl$|^ob$|^cov$", color: "#C8B48A"}
+    - {match: "clay|^cl$|^cly$", color: "#A8916B"}
+    - {match: "granodiorit|^gd$|^grd$", color: "#E07A7A"}
+    - {match: "monzo", color: "#D9A0A0"}
+    - {match: "granite|^gr$|^gt$", color: "#F2A7B8"}
+    - {match: "gabbro|^gb$|^gbd$", color: "#3F7F55"}
+    - {match: "diorite|^dio$|^di$|^dr$", color: "#8DB38B"}
+    - {match: "syenite|^sy$", color: "#C98BB9"}
+    - {match: "porphyr|^pp$|^por$|^qfp$", color: "#D9825B"}
+    - {match: "rhyodacit|^rd$|^rdc$", color: "#E8A55A"}
+    - {match: "rhyolit|^rhy$|^ry$", color: "#F6C76E"}
+    - {match: "dacit|^dac$|^dc$", color: "#E2B27C"}
+    - {match: "andesit|^and$|^an$", color: "#B79AD6"}
+    - {match: "basalt|dolerit|diabas|^bas$|^bs$|^dol$", color: "#5D7397"}
+    - {match: "tuff|volcaniclast|pyroclast|ignimbrit|^tf$|^tuf$", color: "#C7B67A"}
+    - {match: "skarn|^sk$|^skn$", color: "#4FA36B"}
+    - {match: "marble|limestone|dolomit|carbonat|^ls$|^mb$|^lst$", color: "#8CC2E3"}
+    - {match: "hornfels|^hf$|^hfs$", color: "#7E8C6A"}
+    - {match: "quartzite|^qzt$", color: "#E9E3C8"}
+    - {match: "vein|quartz|^qv$|^qz$|^vn$", color: "#F1F1F1"}
+    - {match: "sandstone|^ss$|^sst$", color: "#E3CF7D"}
+    - {match: "siltstone|mudstone|shale|argillit|^ms$|^slt$|^sh$|^mst$", color: "#9C9384"}
+    - {match: "conglomerat|^cg$|^cgl$", color: "#B98F5E"}
+    - {match: "schist|gneiss|^sch$|^gn$", color: "#8E7FA8"}
+    - {match: "breccia|fault|gouge|cataclas|^bx$|^flt$|^fz$", color: "#9E9E9E"}
+    - {match: "no core|no recovery|void|cavity|^nc$|^nr$", color: "#3A3F47"}
+  fallback: ["#4C9AC9", "#E37B40", "#8E6CC6", "#57A773", "#D45D79", "#C9A227", "#3BAFA8", "#B5651D",
+             "#7F8FA6", "#A4C639"]
+  max_description_chars: 400   # interval descriptions longer than this are shortened with a visible "…"

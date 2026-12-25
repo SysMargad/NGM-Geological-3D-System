@@ -329,3 +329,19 @@ table.gm-elev td, table.gm-elev th { font-size: 11px; padding: 2px 6px; }
 #p-assay.active { display: flex; flex-direction: column; }
 #chAssay { flex: 1; min-height: 320px; }
 .layout.assay-open { grid-template-rows: minmax(200px, 1fr) minmax(140px, 58vh); }
+
+/* v5.3 lithology */
+.lith-sw { display: inline-block; width: 12px; height: 12px; border-radius: 2px; vertical-align: -2px; margin-right: 4px; border: 1px solid rgba(0,0,0,.35); }
+.lith-key { white-space: nowrap; margin-right: 8px; }
+.lith-split { height: auto; grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.3fr); }
+.lith-split > div { min-height: 300px; }
+.lith-tables { overflow: auto; max-height: 520px; }
+.lith-tables h4 { margin: 10px 0 4px; font-size: 12px; }
+.grid tr.warn td { background: rgba(232, 165, 90, .12); }
+.vp-lith { position: absolute; top: 8px; left: 8px; z-index: 5; max-width: 46%; display: flex; flex-wrap: wrap; align-items: center;
+  gap: 2px 6px; padding: 4px 8px; border-radius: 4px; background: rgba(13, 27, 42, .82); font-size: 11px; color: var(--ink); }
+.vp-lith[hidden] { display: none; }
+.vp-lith b { margin-right: 4px; color: var(--ink-2); font-weight: 600; }
+.vp-lith button { background: none; border: 0; padding: 1px 2px; color: var(--ink); font: inherit; cursor: pointer; white-space: nowrap; }
+.vp-lith button.off { opacity: .45; text-decoration: line-through; }
+.viewport-wrap.vm-map .vp-lith, .viewport-wrap.vm-g3d .vp-lith { display: none; }

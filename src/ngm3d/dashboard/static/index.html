@@ -71,6 +71,7 @@
       <div class="checks">
         <label><input id="cShowAll" type="checkbox"><span data-i18n="show_all">Show all discovered drillholes</span></label>
         <label><input id="cLabels" type="checkbox" checked><span data-i18n="labels">Drillhole labels</span></label>
+        <label id="cLithWrap"><input id="cLith" type="checkbox" checked><span data-i18n="lith_toggle">Lithology (geological logs)</span></label>
       </div></div>
     <div class="grp gm-grp" id="gmGrp" hidden><label data-i18n="gm_grp">Map (Google Maps)</label>
       <div id="gmState" class="small" role="status"></div>
@@ -190,6 +191,7 @@
     </div>
     <div class="vp-title" id="vpTitle"></div>
     <div id="viewport"></div>
+    <div class="vp-lith" id="vpLith" hidden></div>
     <div id="gmPane" class="gm-pane" hidden>
       <div id="gmCanvas" class="gm-canvas"></div>
       <div id="gmNotice" class="gm-notice" hidden></div>
@@ -220,6 +222,7 @@
       <button type="button" data-tab="stats" data-i18n="t_stats">Statistics</button>
       <button type="button" data-tab="profile" data-i18n="t_profile">Depth Profile</button>
       <button type="button" data-tab="assay" data-i18n="t_assay">Assay bar graph</button>
+      <button type="button" data-tab="lith" data-i18n="t_lith">Lithology</button>
       <button type="button" data-tab="qaqc" data-i18n="t_qaqc">QA/QC Report</button>
       <button type="button" data-tab="source" data-i18n="t_source">Source Data Summary</button>
       <button type="button" data-tab="corr" data-i18n="t_corr">Correlation</button>
@@ -234,6 +237,7 @@
         <select id="aHole" aria-label="drillhole"></select>
         <label id="aAzWrap"><span data-i18n="bar_plane_az">Section azimuth (°)</span> <input id="aAz" type="number" min="0" max="360" data-i18n-ph="bar_auto" placeholder="auto"></label>
       </div><div id="assayNote" class="small assay-note"></div><div id="chAssay" class="chart"></div></div>
+    <div class="bpanel" id="p-lith"><div id="lithBody"></div><div class="split lith-split"><div id="chLith" class="chart"></div><div id="lithTables" class="lith-tables"></div></div></div>
     <div class="bpanel" id="p-qaqc"><div id="qaqcBody"></div></div>
     <div class="bpanel" id="p-source"><div id="sourceBody"></div></div>
     <div class="bpanel" id="p-corr"><div id="chCorr" class="chart"></div></div>
@@ -252,6 +256,7 @@
 <script src="vendor/plotly.min.js"></script>
 <script src="static/i18n.js"></script>
 <script src="static/assay_bars.js"></script>
+<script src="static/lithology.js"></script>
 <script src="static/app.js"></script>
 </body>
 </html>

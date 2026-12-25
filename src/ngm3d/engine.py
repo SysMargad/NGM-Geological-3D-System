@@ -80,6 +80,7 @@ from .validation.completeness import completeness
 from .validation.qaqc import apply_qaqc
 from .validation.report import refresh_terrain as refresh_terrain_report
 from .validation.report import render_report
+from .normalization.lithology import lithology_status, select_lithology
 from .visualization.model import audit_records, build_payload, encode_payload
 from .visualization.model import model_config as build_model_config
 from .visualization.stats import element_statistics
@@ -1426,7 +1427,9 @@ def _refresh_collars_geometry(step: _Progress, final: ModelResult) -> None:
     if step.stages.state("geometry") not in ("PARTIAL", "BLOCKED", "COMPLETED"):
         return
     rel, ab = s.get("holes_relative_only") or 0, s.get("holes_absolute_3d") or 0
-    info = {"holes_absolute_3d": ab, "holes_relative_only": rel, "collars_dem_derived": s.get("collars_dem_derived")}
+    lit = s.get("lithology") or {}
+    info = {"holes_absolute_3d": ab, "holes_relative_only": rel, "collars_dem_derived": s.get("collars_dem_derived"),
+            "lithology_holes": lit.get("holes"), "lithology_intervals": lit.get("intervals")}
     if rel:
         step.mark("geometry", "PARTIAL", f"{rel} hole(s) without a collar elevation (relative depth preview only); "
                                          f"{ab} in absolute 3D", **info)
@@ -2241,6 +2244,7 @@ def _assemble(ctx: dict[str, Any], built: dict[str, Any]) -> ModelResult:
             "pxrf_values": built["values"], "pxrf_duplicates": built["duplicates"], "traces": built["traces"],
             "pxrf_statistics": built["stats"], "completeness": built["completeness"], "audit": built["audit"],
             "geology": built["geology"], "geotech": built["geotech"],
+            "lithology": built.get("lithology"), "lithology_report": built.get("lithology_report") or [],
             "assay_readings": built["assay_readings"], "assay_values": built["assay_values"]}
     payload = payload_gz = cfg = None
     if status == "MODEL_READY":
@@ -2449,6 +2453,7 @@ def _statuses(status: str, summary: dict[str, Any], terrain: TerrainResult, unav
                                        "NO_PLACED_READINGS" if ready else status),
                             "readings": placed, "elements": n_el,
                             "reason": "" if placed else "no pXRF reading is placed along a trajectory in absolute 3D"},
+            "lithology": summary.get("lithology") or {"status": "NOT_FOUND", "holes": 0, "intervals": 0},
             "unified": {"status": unified, "reason": unavailable or no_ortho or "",
                         "texture": "ORTHOPHOTO" if terrain.status in ("READY", "PARTIAL") and not no_ortho else
                                    "ELEVATION_COLOURS" if terrain.status in ("READY", "PARTIAL") else None},
@@ -2877,7 +2882,15 @@ def _finish(t: dict[str, Any], terrain: TerrainResult, ctx: dict[str, Any]) -> d
                              Area_Source=collars["Hole_ID"].map(lambda h: areas.get(h, ("", ""))[1]))
     located["Area"] = located["Hole_ID"].map(lambda h: areas.get(h, ("", ""))[0] if h else "")
 
+    # v5.3 lithology: one geological log per hole (interval-log sheet, latest revision), validated
+    eoh = {h: float(d) for h, d in zip(collars["Hole_ID"], collars["Total_Depth"])
+           if isinstance(h, str) and d is not None and d == d and float(d) > 0} if "Total_Depth" in collars else {}
+    lith, lith_report, lith_issues = select_lithology(geology, {f.file_id: f.modified_time for f in files}, eoh)
+    issues += lith_issues
     max_depth = located.groupby("Hole_ID")["Depth_m"].max().to_dict() if len(located) else {}
+    if len(lith):
+        for h, d in lith.groupby("Hole_ID")["To_m"].max().items():
+            max_depth[h] = max(float(d), float(max_depth.get(h) or 0.0))
     traces = trace_polylines(trajs, max_depth)
     comp = completeness(collars, surveys, located, trajs, areas)
     stats = element_statistics(qa.values, located)
@@ -2931,6 +2944,7 @@ def _finish(t: dict[str, Any], terrain: TerrainResult, ctx: dict[str, Any]) -> d
     return {"collar": collars, "survey": surveys, "readings": located, "values": qa.values,
             "duplicates": qa.duplicates, "traces": traces, "completeness": comp, "stats": stats,
             "geology": geology, "geotech": geotech, "assay_readings": assay_r, "assay_values": t["assay_v"],
+            "lithology": lith, "lithology_report": lith_report,
             "audit": audit, "terrain": terrain, "areas": areas, "crs": t["crs"],
             "dip_convention": {"convention": convention, "status": conv_status},
             "issues": issues, "unit_hints": unit_hints(located, qa.values), "planned_tables": t["planned"],
@@ -3024,7 +3038,17 @@ def _summary(built: dict, disc: DiscoveryResult, files: list[SourceFile]) -> dic
         "elements": sorted(v["Element"].unique().tolist()) if len(v) else [],
         "survey_holes": int(built["survey"]["Hole_ID"].nunique()) if len(built["survey"]) else 0,
         "areas": sorted({a for a, _ in built["areas"].values()}),
+        # v5.3: geological logs drawn along the traces (holes in the model with a log, intervals, codes)
+        "lithology": lithology_status(built.get("lithology_report") or [], _model_holes(built)),
     }
+
+
+def _model_holes(built: dict) -> set[str]:
+    """Holes drawn in the 3D model (absolute or relative preview) - the ones a log can be drawn on."""
+    a = built.get("audit")
+    if a is None or not len(a):
+        return set()
+    return set(a.loc[a["Included_Absolute_3D"] | a["Relative_Preview_Only"], "Hole_ID"])
 
 
 # ----------------------------------------------------------------------------- schema mapping

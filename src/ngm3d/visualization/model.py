@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from .. import TEMPLATE_ID, config
+from ..normalization.lithology import lithology_block
 from ..parsers.values import unit_factor
 
 PAYLOAD_SCHEMA = 1
@@ -168,6 +169,9 @@ def build_payload(tables: dict[str, pd.DataFrame], meta: dict[str, Any]) -> dict
                               "unit_factors": [unit_factor(u) for u in units]})
 
     stats_records = json.loads(stats.to_json(orient="records")) if len(stats) else []
+    # v5.3 lithology of the geological logs: legend + compact intervals of the holes in the model
+    lith_block = lithology_block(tables.get("lithology"), list(tables.get("lithology_report") or []), hidx,
+                                 config.visualization().get("lithology") or {})
     return {
         "template": TEMPLATE_ID,
         "schema": PAYLOAD_SCHEMA,
@@ -181,6 +185,7 @@ def build_payload(tables: dict[str, pd.DataFrame], meta: dict[str, Any]) -> dict
         "values": value_block,
         "lod": lod_block,
         "units": unit_block,
+        "lithology": lith_block,
         "stats": stats_records,
         "completeness": json.loads(comp.to_json(orient="records")) if len(comp) else [],
         "audit": audit_records(audit),

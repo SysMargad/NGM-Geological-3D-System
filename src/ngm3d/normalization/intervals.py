@@ -62,7 +62,7 @@ def normalize_surveys(tables: list[RawTable], parser: SampleIdParser) -> tuple[p
 def normalize_intervals(tables: list[RawTable], parser: SampleIdParser, kind: str) -> pd.DataFrame:
     """Geology / geotech intervals, kept as-is (not mixed with pXRF)."""
     rows = []
-    value_cols = {"geology": ["Lithology", "Comment"], "geotech": ["RQD", "Recovery", "Comment"]}[kind]
+    value_cols = {"geology": ["Lithology", "Lith_Code", "Comment"], "geotech": ["RQD", "Recovery", "Comment"]}[kind]
     for t in tables:
         f = t.frame
         hcol, fcol, tcol = t.std_col("Hole_ID"), t.std_col("From_m"), t.std_col("To_m")
@@ -78,7 +78,7 @@ def normalize_intervals(tables: list[RawTable], parser: SampleIdParser, kind: st
             for vc in value_cols:
                 src = t.std_col(vc)
                 v = f[src].iloc[i] if src else None
-                row[vc] = None if v is None else str(v).strip()
+                row[vc] = None if v is None or (isinstance(v, float) and v != v) else (str(v).strip() or None)
             row.update({"Source_File_ID": t.source.file_id, "Source_File_Name": t.source.full_path,
                         "Source_Sheet": t.sheet, "Source_Row": int(f["__row__"].iloc[i])})
             rows.append(row)

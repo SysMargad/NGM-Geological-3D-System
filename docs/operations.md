@@ -57,6 +57,16 @@
      цооногууд (азимут оруулаагүй бол сонгосон амсруудыг дайрсан шугам; хавтгайд төсөөлсөн, хамгийн их зайг бичнэ) — бодит DEM-ийн профиль, амсар, замнал, гүний
      тэмдэг, баганууд. Баганыг дарахад 3D дээр мөн сонгогдоно. Элемент, тохиргоо солиход Drive-аас
      дахин уншихгүй.
+   - v5.3 **Литологи (геологийн баримтжуулалт)**: цооног бүрийн геологийн баримтжуулалтын
+     (Geological Log) Excel файлаас From / To / код / чулуулаг / тодорхойлолтыг уншиж, 3D замналын
+     дагуу чулуулгийн өнгөт интервалаар харуулна (легендэд код бүр нэг удаа; «Литологи» сонголтоор
+     асааж/унтраана). Цооног бүрд нэг файл: шинэ хувилбар (Rev2 > Rev1), дараа нь сүүлд өөрчлөгдсөн
+     файл; файл дотроо интервалын хуудсыг (Interval log) хураангуй / нэгж / бүтэц / RQD хуудаснаас
+     илүүд үзнэ. Буруу интервал (To ≤ From) зурагдахгүй, завсрыг нөхөхгүй, давхцал болон EOH-оос
+     гүн интервалыг тайлагнана. Агуулгын баганан графикт замналын дагуу литологийн тууз, хэмжилтийн
+     тайлбарт тухайн гүний чулуулаг харагдана. **Литологи** таб: цооногийн литологийн багана,
+     легенд, сонгосон элементийн pXRF статистик чулуулгаар (LOD-оос доош болон утгагүйг тусад нь
+     тоолно), цооног бүрд ашигласан файл, хуудас, завсар, давхцал, орлуулсан файлын тайлан.
 6. **Өгөгдлийн бүрдэл** таб: илэрсэн цооног бүр, юу олдсон (координат, өндөр, азимут, налуу, EOH,
    survey, pXRF), 3D-д орсон эсэх, ороогүй бол шалтгаан. «Илэрсэн бүх цооногийг харуулах» нь
    шүүлтүүрийг үл харгалзан бүгдийг харуулна. Амсрын өндөргүй цооног үнэмлэхүй 3D-д тасархай
@@ -85,6 +95,8 @@ pXRF нь хээрийн скрининг хэмжилт — лаборатор�
 |---|---|
 | Master Project Google Drive URL + **Generate 3D Model** (click once) | Lists the project tree live, discovers collar / pXRF / survey files and the project's DEM / orthophoto (project folder + central DEM repository), and continues by itself — tables, model, terrain, orthophoto — in bounded batches until the model is complete (v5.0). v5.2 progress: the eight stages as the server runs them (project discovery · coordinate and collar validation · DEM · orthophoto · drillhole geometry · pXRF · unified 3D model · final validation), each with its state (pending / running / completed / partial / blocked / failed / skipped), current operation, files, batch and duration; DEM and orthophoto run together; the final state appears only when every scheduled step has ended |
 | **Assay bars** (v5.2, default display mode) | One horizontal bar per reading, starting at its measured position, length = concentration. Side, 3D direction (azimuth), linear / log, full length in ppm and metres (auto or manual), thickness, colour by concentration or fixed, one scale for all holes or per hole, anomaly markers, baseline; numeric scale and counts (bars, below LOD, no value). Below-LOD and missing values are never zero-length bars and nothing is interpolated |
+| **Lithology** (v5.3) | Lithology intervals of the geological logs drawn along the 3D trajectories in the rock colours (one legend entry per code; the **Lithology** switch turns the layer on / off). One log per drillhole: the latest revision (Rev2 over Rev1), then the most recently modified file; inside the workbook the interval-log sheet is preferred over summary / unit / structure / RQD sheets. Invalid intervals (To ≤ From) are not drawn, gaps are never filled, overlaps and depths beyond EOH are reported. The 2D assay section shows a lithology band along the trajectory and every reading's hover names the lithology at its depth |
+| **Lithology** tab (v5.3) | Strip logs of the shown holes, legend, pXRF of the selected element by lithology (logged thickness, holes, readings, median / mean / P90 / max of valid values; below-LOD and missing counted separately) and the log report: the file and sheet used for each hole, why, the intervals, gaps, overlaps, invalid intervals, superseded files and other sheets |
 | **Assay bar graph** tab (v5.2) | 2D section: one hole along its collar azimuth, or the selected holes on a chosen azimuth - by default the line through their collars (projected; the largest distance from the plane is stated); actual DEM profile (cell size shown; none when no DEM covers the line), collar, projected trajectory, depth ticks and bars. A bar picked here is selected in 3D and back. Element or setting changes never re-read Google Drive |
 | Early collar CRS question (only when the source does not state it) | Asked once at the start. The DEM headers say inside which DEM the collars fall in its CRS: that EPSG is offered and pre-filled as evidence (a numeric check, not proof - confirm it against the survey documentation). The confirmed code is applied by the same run |
 | Area filter | Selecting an area loads its finer terrain automatically when it is not loaded yet |
@@ -487,6 +499,27 @@ Each DEM / orthophoto step in *Discovery & Processing* also shows one outcome: `
   `kind=google_maps` and a code (e.g. `AUTH_FAILURE`, `IMPORT_FAILED`, `OVER_QUERY_LIMIT`).
 - **Browser checks**: `python -m tests.bench.maps_browser --channel msedge` (local, synthetic, Google Maps
   replaced by a stub — no key, nothing sent to Google).
+
+## Lithology from the geological logs (v5.3)
+
+- **Source tables.** A sheet with From / To and a lithology code or rock name is a geology table
+  (`discovery/classify.py`; header spellings in `config/schema_aliases.yaml` → `Lith_Code`, `Lithology`,
+  `Comment`). Intensity columns named like element symbols (Cl, Mo, Li...) never make a log a pXRF table.
+  Logs inside drillhole folders are read with the other drilling tables (folder keyword `logging`).
+- **One log per hole** (`normalization/lithology.py` `select_lithology`): per workbook the interval-log
+  sheet (sheet name and code / description columns; summary, unit, structure, run / RQD and code-list sheets
+  rank lower); per hole the latest revision in the file name (`_Rev2`, `_v3`; folder names are ignored), then
+  the most recently modified file, then the most intervals. The model summary (`summary.lithology`,
+  `statuses.lithology`) and the page's log report state the choice and the superseded files.
+- **Validation.** `To ≤ From` → `LITHOLOGY_INVALID_INTERVAL` (not drawn); overlaps → `LITHOLOGY_OVERLAP`;
+  intervals deeper than the collar EOH → `LITHOLOGY_BEYOND_EOH`; gaps are counted with their length and stay
+  gaps. Traces are drawn to the deepest logged interval when no EOH is given.
+- **Statuses.** `LITHOLOGY_READY` (every drawn log is clean), `LITHOLOGY_PARTIAL` (log issues), `NOT_DRAWN`
+  (logs name no hole of the model), `NOT_FOUND` (no log table read). Holes without a log and logs without a
+  hole in the model are counted in the reason.
+- **Colours** (`config/visualization.yaml` → `lithology`): ordered rules on the rock name, then the code;
+  unmatched codes take the fallback colours in a fixed order (by logged thickness). Descriptions longer than
+  `max_description_chars` are shortened with a visible "…".
 
 ## Eight stages, ECW and assay bars (v5.2)
 

@@ -127,6 +127,12 @@
   preferred (`SUPERSEDED_BY_COG`); never convert on Render (`docs/ecw_conversion.md`). Assay bars:
   `static/assay_bars.js` (pure, Node-tested), one batched 3D trace, 2D section tab with the DEM profile; element
   changes never request. Tests: `tests/test_v52.py`.
+- v5.3 lithology: `normalization/lithology.py` (`select_lithology`: one log per hole - interval-log sheet per workbook,
+  latest revision in the FILE name, then modification time; invalid intervals never drawn, gaps never filled, overlaps /
+  beyond-EOH reported; `lithology_block` payload, `lithology_status`), alias `Lith_Code`, colours in
+  `config/visualization.yaml` `lithology`; page `static/lithology.js` (pure, Node-tested): 3D intervals (one trace per
+  code), 2D band, reading hover, Lithology tab (strip logs, pXRF by lithology, log report). Tests:
+  `tests/test_v53_lithology.py`; bench `v53_checks`.
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands

@@ -103,8 +103,91 @@ def _rows(hole: str, depths, rng, start_index: int) -> list[list]:
     return rows
 
 
+# ----------------------------------------------------------------------------- v5.3 geological logs
+LITH_UNITS = [("GD", "Granodiorite"), ("DIO", "Diorite"), ("SK", "Skarn"), ("RHY", "Rhyolite"),
+              ("LS", "Limestone (marbleised)"), ("BX", "Breccia")]
+
+
+def log_intervals(hole: str, eoh: float, seed: int) -> list[tuple[float, float, str, str, int]]:
+    """Synthetic interval log (From, To, code, rock, unit): cover, then 2-4 rock units, split into core-box
+    rows of ~3.5 m at the unit contacts. Deterministic per hole; invented, not real geology."""
+    rng = np.random.RandomState(seed)
+    cover = round(float(rng.uniform(4, 12)), 1)
+    n_units = int(rng.randint(2, 5))
+    cuts = sorted(round(float(x), 1) for x in rng.uniform(cover + 10, eoh - 10, n_units - 1))
+    bounds = [0.0, cover] + cuts + [float(eoh)]
+    units = [("SL", "Sand (cover)")] + [LITH_UNITS[int(k)] for k in rng.choice(len(LITH_UNITS), n_units)]
+    out = []
+    for u, ((a, b), (code, rock)) in enumerate(zip(zip(bounds[:-1], bounds[1:]), units), start=1):
+        d = a
+        while d < b - 1e-6:
+            e = min(b, round(d + 3.5, 2))
+            out.append((round(d, 2), round(e, 2), code, rock, u))
+            d = e
+    return out
+
+
+def geology_log(hole: str, eoh: float, seed: int, layout: str = "A",
+                intervals: list | None = None) -> bytes:
+    """A geological log workbook shaped like real transcribed logs: a title block above the header, an
+    "Interval log" sheet with intensity columns whose names look like element symbols (Cl, Mo, Li), and
+    sibling From/To sheets (lithological units, drilling runs, structures) that are NOT the interval log."""
+    iv = intervals if intervals is not None else log_intervals(hole, eoh, seed)
+    rng = np.random.RandomState(seed + 1)
+    units: dict[int, list] = {}
+    for a, b, code, rock, u in iv:
+        units.setdefault(u, [a, b, code, rock])[1] = b
+    summary = [[f"Geological core log - {hole} - SYNTHETIC FIXTURE, not real data"], [],
+               ["Hole information"], ["Drill hole", hole], ["Total depth (m)", eoh], ["Core size", "HQ"]]
+    if layout == "A":
+        log = [[f"Geological core log - {hole} (synthetic)"],
+               ["From (m)", "To (m)", "Length (m)", "Core box", "Code", "Lithology", "Unit", "Silica (sil)",
+                "Chlorite (chl)", "Pyrite (py)", "Molybdenite (mo)", "Description (transcribed from the field log)",
+                "Remarks / to check"]]
+        for k, (a, b, code, rock, u) in enumerate(iv):
+            log.append([a, b, round(b - a, 2), k + 1, code, rock, u, int(rng.randint(0, 3)), int(rng.randint(0, 3)),
+                        int(rng.randint(0, 3)), int(rng.randint(0, 2)),
+                        f"{rock}, fractured; synthetic description {k + 1}." if k % 3 == 0 else None, None])
+        log.append([None, None, None, None, "Total"])
+        sheets = {"Summary": summary, "Interval log": log,
+                  "Units": [["Unit", "From (m)", "To (m)", "Length (m)", "Code", "Lithology", "Intervals",
+                             "Description"]] + [[u, a, b, round(b - a, 2), c, r, 1, f"unit {u}"]
+                                                for u, (a, b, c, r) in units.items()],
+                  "Structures": [["From (m)", "To (m)", "Feature", "Angle (°)", "Lithology code", "Remarks"]]
+                  + [[round(float(x), 1), None, "Fault", 45, iv[0][2], "fault"] for x in rng.uniform(5, eoh, 6)]}
+    else:
+        log = [[f"{hole} - geological interval log (synthetic)"], ["Intervals = core boxes split at contacts."],
+               [None] * 9 + ["Lith", "Lith", "Alt", "Alt", "Min", "Min", "Min", None],
+               ["From (m)", "To (m)", "Thick (m)", "Code", "Field code", "Rock", "Unit", "Box (mid)", "Sheet", "Wth",
+                "Ox", "Sil", "Chl", "Py", "Mo", "Li", "Description (logger notes)"]]
+        for k, (a, b, code, rock, u) in enumerate(iv):
+            log.append([f"{a:.2f}", f"{b:.2f}", f"{b - a:.2f}", code, code.title(), rock, u, k + 1, 1 + k // 20,
+                        *[int(x) for x in rng.randint(0, 3, 7)], f"{rock} with Qz-Ca micro-veins (synthetic)."])
+        log.append([None, "Total", f"{eoh:.2f}"])
+        runs = [["Run", "From (m)", "To (m)", "RQD (cm)", "RQD %", "Rock (mid-run)"]]
+        d, r = 0.0, 1
+        while d < eoh:
+            e = min(eoh, d + 3.0)
+            mid = next((c for a, b, c, _r, _u in iv if a <= (d + e) / 2 <= b), iv[-1][2])
+            runs.append([r, round(d, 2), round(e, 2), 150, "50%", mid])
+            d, r = e, r + 1
+        sheets = {"Summary": summary, "Interval log": log,
+                  "Units": [["Unit", "From (m)", "To (m)", "Thick (m)", "Code", "Field code", "Rock", "Summary"]]
+                  + [[u, a, b, round(b - a, 2), c, c.title(), rr, "unit"] for u, (a, b, c, rr) in units.items()],
+                  "Runs": runs,
+                  "Rocks": [["Code", "Rock", "Units", "Thickness (m)"]]
+                  + [[c, rr, 1, round(b - a, 2)] for u, (a, b, c, rr) in units.items()]}
+    return xlsx(sheets)
+
+
+def log_holes(n_holes: int = 75) -> list[str]:
+    """Holes with a geological log in the workload: every fourth hole, in all three areas (logs exist for
+    part of a project)."""
+    return [h for i, h in enumerate(holes(n_holes)) if i % 4 == 0]
+
+
 def project_files(n_holes: int = 75, files_per_hole: int = 2, rows_per_file: int = 102,
-                  csv_copies: int = 10) -> dict[str, bytes]:
+                  csv_copies: int = 10, logs: bool = True) -> dict[str, bytes]:
     """~160 table files: collar, survey, two pXRF workbooks per hole and some CSV copies of workbooks
     (equivalent exports, read once). 75 x 2 x 102 = 15,300 readings x 56 elements."""
     rng = np.random.RandomState(26)
@@ -131,6 +214,16 @@ def project_files(n_holes: int = 75, files_per_hole: int = 2, rows_per_file: int
             if copies < csv_copies and k == 0 and i % 7 == 0:
                 files[f"{area}/{h}/10. pXRF/{name}.csv"] = csv_bytes(rows)
                 copies += 1
+        if logs and i % 4 == 0:  # v5.3: geological logs (two layouts; one hole with an older revision too)
+            eoh = hs[h][5]
+            d = f"{area}/{h}/04. Geological Logging"
+            if i == 8:
+                old = [(a, b, "DIO", "Diorite", 1) for a, b, *_ in log_intervals(h, eoh, 100 + i)[:5]]
+                files[f"{d}/{h}_Geological_Log_Rev1.xlsx"] = geology_log(h, eoh, 100 + i, "A", intervals=old)
+                files[f"{d}/{h}_Geological_Log_Rev2.xlsx"] = geology_log(h, eoh, 100 + i, "A")
+            else:
+                files[f"{d}/{h}_Geological_Log.xlsx"] = geology_log(h, eoh, 100 + i, "A" if i % 2 == 0 else "B")
+            files[f"{d}/{h}_Geological_Log.pdf"] = b"%PDF-1.4 synthetic"
     return files
 
 

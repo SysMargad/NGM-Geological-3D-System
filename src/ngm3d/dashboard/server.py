@@ -339,6 +339,10 @@ class App:
         return None
 
     def connector_for(self, s: Session) -> SourceConnector:
+        if self.cfg.auth.shared_reader:  # v5.4: the signed-in (allowlisted) user reads through the service account
+            if not s.user:
+                raise AuthError("NOT_SIGNED_IN", "Sign in with Google to open the project.", 401)
+            return self.connector_factory(s)
         if self.mode == "oauth":
             if not s.auth:
                 if s.user:
@@ -352,6 +356,11 @@ class App:
         """Step 1 of the connection test: the sign-in's token and scopes, as Google granted them at
         sign-in (no token value is shown, logged or sent anywhere)."""
         short = lambda scopes: sorted(x.rsplit("/", 1)[-1] for x in scopes)  # noqa: E731
+        if self.mode == "service_account" or self.cfg.auth.shared_reader:
+            scopes = config.system()["google_drive"]["scopes"]
+            ok = scopes == [DRIVE_READONLY]
+            return {"key": "token", "status": "OK" if ok else "FAILED", "scopes": short(scopes),
+                    "detail": f"service account (shared reader for signed-in users); scopes {', '.join(short(scopes))}"}
         if self.mode == "oauth":
             auth = s.auth or {}
             scopes = set(auth.get("scope") or [])
@@ -537,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "maps": {"configured": bool(cfg.maps.get("key")),
                                                  "enabled": bool(cfg.maps.get("enabled")),
                                                  "map_id": bool(cfg.maps.get("map_id"))},
+                                        "drive_access": "service_account" if (self.app.mode == "service_account"
+                                                                              or cfg.auth.shared_reader) else "user",
                                         "raster_terrain": config.raster_terrain(),
                                         "legacy_raster_terrain": config.raster_terrain(),
                                         "auto_continue": config.auto_settings()["enabled"],
@@ -633,6 +644,9 @@ class Handler(BaseHTTPRequestHandler):
     def _session_info(self, s: Session | None) -> dict[str, Any]:
         app = self.app
         return {"auth_mode": app.mode, "authenticated": bool(s and s.authenticated),
+                # v5.4: whose Drive access reads the data - each user's own or the shared service account
+                "drive_access": "service_account" if app.mode == "service_account" or app.cfg.auth.shared_reader
+                else ("user" if app.mode == "oauth" else None),
                 "user": s.user if s and s.authenticated else None,
                 "demo": app.mode == "demo", "demo_sources": app.demo_sources if app.mode == "demo" else [],
                 "busy": bool(s and s.busy.locked()), "model": self._model_info(s),
@@ -1594,6 +1608,12 @@ def make_server(host: str = "127.0.0.1", port: int = 8050, env: Mapping[str, str
             shared_sa = GoogleDriveConnector.from_env(env=env)
             connector_factory = lambda s: shared_sa  # noqa: E731
             probe_factory = lambda s: GoogleDriveConnector.from_env(env=env)  # noqa: E731
+        elif cfg.auth.shared_reader:  # v5.4: one read-only service account for every signed-in (allowlisted) user
+            from ..connectors.gdrive import GoogleDriveConnector
+
+            GoogleDriveConnector.from_env(env=env)  # a bad or missing key stops the start, never a user's run
+            connector_factory = lambda s: GoogleDriveConnector.from_env(env=env)  # noqa: E731 - per-run counters
+            probe_factory = connector_factory
         else:
             from ..connectors.gdrive import GoogleDriveConnector
 

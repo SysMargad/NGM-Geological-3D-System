@@ -52,6 +52,30 @@ revoked at sign-out. When it expires the user signs in again; the loaded model s
 enough). If access fails, the dashboard says so and explains this — it never asks to make a
 folder public.
 
+## Shared reader (v5.4)
+
+`NGM_AUTH_MODE=oauth` + `NGM_DRIVE_ACCESS=service_account`: Google sign-in and the allowlist
+(`NGM_ALLOWED_EMAILS` / `NGM_ALLOWED_DOMAINS`) remain the access control, but the sign-in asks for the
+e-mail only (`openid email`, no Drive scope, no refresh token) and Drive is read with one read-only
+service account. Every allowed user then sees what is shared with that account — also people without
+access to the Drive folders themselves. `NGM_ALLOW_ANY_GOOGLE_ACCOUNT` is refused in this mode.
+
+1. Google Cloud Console (the project of the OAuth client) → **IAM & Admin → Service Accounts →
+   Create service account** (a name such as `ngm-dashboard-reader`; no project roles are needed).
+2. The account → **Keys → Add key → Create new key → JSON**. The file downloads once; keep it out of
+   the repository and of chats. (An organisation policy `iam.disableServiceAccountKeyCreation` can block
+   this — an organisation administrator decides.)
+3. **APIs & Services → Library → Google Drive API** must be enabled (it is, for the OAuth sign-in).
+4. Google Drive: share the project folder and the central DEM repository folder with the service
+   account's e-mail (`...@<project>.iam.gserviceaccount.com`) as **Viewer** (shared drive: Manage
+   members → Viewer). A Workspace policy that blocks sharing outside the organisation can refuse this.
+5. Render → Environment: `GOOGLE_SERVICE_ACCOUNT_JSON` = the whole JSON file content,
+   `NGM_DRIVE_ACCESS` = `service_account` → Save. `/healthz` → `drive_access: "service_account"`.
+
+Because no Drive scope is requested, the OAuth consent screen no longer needs Google's restricted-scope
+verification: with an **External** app, people outside the company can be admitted (Testing → test users,
+or published with the non-sensitive `openid email` scopes only).
+
 ## Mode `service_account` — behind Identity-Aware Proxy
 
 1. Create a service account **without any project roles**. Create a JSON key and store it in

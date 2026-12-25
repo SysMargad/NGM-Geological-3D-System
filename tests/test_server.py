@@ -352,7 +352,7 @@ def test_security_and_cache_headers(start):
     assert code == 200 and health["ok"] is True and health["template"] == "NGM-3D-v1"
     assert set(health) == {"ok", "template", "engine_version", "terrain", "terrain_in_process", "server", "sessions",
                            "dem_repositories_configured", "memory", "maps", "raster_terrain",
-                           "legacy_raster_terrain", "auto_continue"}  # nothing else (v4.7: process start, policy,
+                           "legacy_raster_terrain", "auto_continue", "drive_access"}  # nothing else (v4.7: process start, policy,
     # link count; v4.8: memory budget and use - numbers and state codes only; v4.9: map configured - never the key)
     assert health["maps"] == {"configured": False, "enabled": False, "map_id": False}
     assert all(v is None or isinstance(v, (int, float)) or k in ("state", "source", "budget_source")
@@ -689,3 +689,50 @@ def test_default_source_is_given_to_signed_in_users_only(oauth, monkeypatch):
     _sign_in(b, google)
     s = b.json("/api/session")[1]
     assert s["authenticated"] and s["default_source"] == folder
+
+
+# ------------------------------------------------------------------ v5.4 shared reader (service account behind sign-in)
+SHARED = {"NGM_DRIVE_ACCESS": "service_account", "GOOGLE_SERVICE_ACCOUNT_JSON": "{\"type\": \"service_account\"}"}
+
+
+def test_shared_reader_needs_the_key_and_named_users():
+    from ngm3d.dashboard.auth import AuthSettings
+
+    env = {**OAUTH_ENV, "NGM_DRIVE_ACCESS": "service_account"}
+    with pytest.raises(ConfigError, match="GOOGLE_SERVICE_ACCOUNT_JSON"):
+        AuthSettings.from_env(env).validate(env)
+    env = {**OAUTH_ENV, **SHARED, "NGM_ALLOW_ANY_GOOGLE_ACCOUNT": "true"}
+    with pytest.raises(ConfigError, match="NGM_ALLOWED_EMAILS"):
+        AuthSettings.from_env(env).validate(env)
+    env = {**OAUTH_ENV, "NGM_DRIVE_ACCESS": "everyone"}
+    with pytest.raises(ConfigError, match="NGM_DRIVE_ACCESS"):
+        AuthSettings.from_env(env).validate(env)
+    env = {**OAUTH_ENV, **SHARED}
+    AuthSettings.from_env(env).validate(env)  # valid
+
+
+def test_shared_reader_signs_in_with_email_only_and_reads_through_the_service_account(oauth):
+    google = FakeGoogle(scope="openid email")  # no Drive scope requested or granted
+    srv, base, router = oauth(google, SHARED)
+    b = Browser(base)
+    code, hdrs, _ = b.req("/auth/login")
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(hdrs["Location"]).query))
+    assert q["scope"].split() == ["openid", "email"] and q["access_type"] == "online" and q["prompt"] == "select_account"
+    q, loc = _sign_in(b, google)
+    code, s = b.json("/api/session")
+    assert s["authenticated"] and s["drive_access"] == "service_account"
+    code, r = b.post("/api/process", {"source_url": syn.ALPHA_URL})
+    assert code == 200 and r["ok"], r
+    assert b.json("/healthz")[1]["drive_access"] == "service_account"
+
+
+def test_shared_reader_still_refuses_accounts_off_the_allowlist(oauth):
+    google = FakeGoogle(email="someone@elsewhere.com", scope="openid email")
+    srv, base, router = oauth(google, SHARED)
+    b = Browser(base)
+    _sign_in(b, google)
+    code, s = b.json("/api/session")
+    assert not s["authenticated"]
+    assert google.revoked()
+    code, r = b.post("/api/process", {"source_url": syn.ALPHA_URL})
+    assert code == 401

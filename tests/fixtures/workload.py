@@ -230,11 +230,13 @@ def project_files(n_holes: int = 75, files_per_hole: int = 2, rows_per_file: int
 
 
 # ----------------------------------------------------------------------------- v5.4 IP 3D inversion grids
-IP_DIR = "06. Geophysics/IP & Resistivity/Results/03_3D/Fixture North/model"
+IP_BASE = ("06. Geophysics/6.2 IP & Resistivity/03. Validated Data & Deliverables/Fixture_IP_Inversion_Results_v1"
+           "/Fixture_IP_Inversion_Results/03_Areas")
+IP_DIR = f"{IP_BASE}/Fixture North/03_3D/North A/model"  # nine levels below the geophysics folder
 IP_NAME = "Fixture_North_3D_A_grid_25x25x5m.csv"
-IP_FAR_DIR = "06. Geophysics/IP & Resistivity/Results/03_3D/Fixture Far/model"
+IP_FAR_DIR = f"{IP_BASE}/Fixture Far/03_3D/Far A/model"
 IP_FAR_NAME = "Fixture_Far_3D_A_grid_25x25x5m.csv"
-IP_DECOY = "06. Geophysics/IP & Resistivity/Results/02_2D/Fixture_L1_section_grid_A_B_DOI_targets.csv"
+IP_DECOY = f"{IP_BASE}/Fixture North/02_2D/Fixture_L1_section_grid_A_B_DOI_targets.csv"
 IP_HEADER = ("E_utm,N_utm,depth_m,elev_m,log10_rho,eta_mVV,in_lateral_mask,DOI_ip_m,DOI_dc_m,inside_DOI_ip,"
              "inside_DOI_dc,body_main,body_separated")
 IP_HALF_M = 600.0  # half width of the grid around the first collar group

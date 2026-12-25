@@ -31,6 +31,11 @@ services:
       - key: NGM_DEFAULT_SOURCE_URL
         sync: false              # v5.3 optional: the project folder link opened after sign-in without typing it
                                  # (a Google Drive folder link; signed-in users only). Never put it in the repository.
+      - key: NGM_DRIVE_ACCESS
+        sync: false              # v5.4 optional: "service_account" = signed-in (allowlisted) users read Drive through the
+                                 # read-only service account below (no Drive access of their own needed); default "user"
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false              # v5.4 with NGM_DRIVE_ACCESS=service_account: the service account key (JSON) - a secret
       - key: NGM_PROJECT_ALIASES
         sync: false              # optional: other spellings of a project name, "A = A2 | A3; B = B2" - discovery
                                  # hints only (coverage is still verified). Never written in the repository.

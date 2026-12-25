@@ -2582,8 +2582,11 @@
         + `${pos.distance_km != null && pos.distance_km > 0 ? ` (${esc(pos.distance_km)} km)` : ""}${info.working === e.key ? ` · ${esc(working)}` : ""}${drawn}</div>`
         + `${e.reason ? `<div class="muted">${esc(e.reason)}</div>` : ""}${btn}</div>`;
     }).join("");
+    const sc = info.scan || {}, left = (sc.unscanned || []).length;
     const none = info.scan && !(info.entries || []).length ? `<div class="muted">${esc(t("ip_none"))}</div>` : "";
-    $("ipList").innerHTML = rows + none;
+    const limit = left || sc.stopped ? `<div class="notice small">${esc(`${t("ip_search_limit")} ${left}`)}</div>` : "";
+    const issues = (sc.issues || []).length ? `<div class="notice small">${esc(`${t("ip_folder_issues")} ${sc.issues.length}`)}</div>` : "";
+    $("ipList").innerHTML = rows + none + limit + issues;
     const err = info.error ? `${tr("ip_err_" + info.error.code, info.error.message || info.error.code)}` : "";
     $("ipMsg").textContent = [working && !info.working ? working : "", S.ip.msg, err, S.relative && Object.keys(S.ip.blocks).length ? t("ip_abs_only") : ""].filter(Boolean).join(" · ");
   }

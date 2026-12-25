@@ -57,7 +57,7 @@ def cfg() -> dict[str, Any]:
                                          "scripts", "sections", "photo", "photos", "2d", "2p5d"])
     c.setdefault("grid_file_pattern", r"(^|[^a-z])3d([^a-z]|$).*grid|grid.*(^|[^a-z])3d([^a-z]|$)")
     c.setdefault("max_folders", 200)
-    c.setdefault("max_depth", 8)
+    c.setdefault("max_depth", 14)
     c.setdefault("chunk_mb", 4)
     c.setdefault("near_km", 3.0)
     c.setdefault("auto_load_max", 2)

@@ -5,6 +5,10 @@ Auth modes (NGM_AUTH_MODE):
                    PKCE, state and nonce). The dashboard reads Drive with the user's own
                    read-only token, so a user only sees folders their Google account can open.
                    Only e-mails/domains on the allowlist may use the dashboard.
+                   v5.4 NGM_DRIVE_ACCESS=service_account: the sign-in (allowlist) is the access
+                   control and asks for the e-mail only; Drive is read with the approved read-only
+                   service account (GOOGLE_SERVICE_ACCOUNT_JSON), so every allowed user sees the
+                   folders shared with that account - without Drive access of their own.
   service_account  Drive is read with an approved read-only service account. Allowed only
                    behind platform access control (NGM_ACCESS_GATE = iap | codespaces).
   demo             Synthetic test fixtures only (no Google access, no real data).
@@ -68,6 +72,7 @@ class AuthSettings:
     access_gate: str | None = None  # iap | codespaces (service_account mode)
     iap_audience: str | None = None
     codespace_user: str | None = None
+    drive_access: str = "user"  # v5.4 oauth mode: user (own token) | service_account (shared reader)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "AuthSettings":
@@ -83,7 +88,13 @@ class AuthSettings:
             access_gate=(env.get("NGM_ACCESS_GATE") or "").strip().lower() or None,
             iap_audience=(env.get("NGM_IAP_AUDIENCE") or "").strip() or None,
             codespace_user=(env.get("GITHUB_USER") or "").strip() or None,
+            drive_access=(env.get("NGM_DRIVE_ACCESS") or "user").strip().lower() or "user",
         )
+
+    @property
+    def shared_reader(self) -> bool:
+        """v5.4: signed-in users read Drive through the service account (not their own token)."""
+        return self.mode == "oauth" and self.drive_access == "service_account"
 
     @property
     def https(self) -> bool:
@@ -104,6 +115,18 @@ class AuthSettings:
             if not (self.allowed_domains or self.allowed_emails or self.allow_any_account):
                 raise ConfigError("Set NGM_ALLOWED_DOMAINS and/or NGM_ALLOWED_EMAILS (who may use the dashboard). "
                                   "NGM_ALLOW_ANY_GOOGLE_ACCOUNT=true opens it to every Google account.")
+            if self.drive_access not in ("user", "service_account"):
+                raise ConfigError("NGM_DRIVE_ACCESS must be 'user' (each user's own Drive access) or "
+                                  "'service_account' (signed-in users read Drive through the service account)")
+            if self.shared_reader:
+                if self.allow_any_account:
+                    raise ConfigError("NGM_DRIVE_ACCESS=service_account shows the service account's folders to every "
+                                      "signed-in user: name them with NGM_ALLOWED_EMAILS / NGM_ALLOWED_DOMAINS, not "
+                                      "NGM_ALLOW_ANY_GOOGLE_ACCOUNT")
+                cred = config.system()["google_drive"]["credentials_env"]
+                if not (env.get(cred) or "").strip():
+                    raise ConfigError(f"NGM_DRIVE_ACCESS=service_account needs the read-only service account key in "
+                                      f"{cred} (a secret; content never shown)")
         if self.mode == "service_account":
             if self.access_gate == "iap":
                 if not self.iap_audience:
@@ -179,6 +202,8 @@ class GoogleOAuth:
         # Google issues one only with access_type=offline and the consent prompt.
         self.offline = (bool(config.system().get("server", {}).get("oauth_refresh_tokens", True))
                         if offline is None else offline)
+        if settings.shared_reader:  # v5.4: the sign-in only identifies the user - no Drive scope, no refresh token
+            self.offline = False
 
     @property
     def redirect_uri(self) -> str:
@@ -189,13 +214,18 @@ class GoogleOAuth:
         gd = config.system()["google_drive"]
         return list(gd.get("oauth_identity_scopes", ["openid", "email"])) + list(gd["scopes"])
 
+    @staticmethod
+    def identity_scopes() -> list[str]:
+        return list(config.system()["google_drive"].get("oauth_identity_scopes", ["openid", "email"]))
+
     def begin(self) -> tuple[str, dict[str, Any]]:
         verifier = _b64url(secrets.token_bytes(48))
         pending = {"state": secrets.token_urlsafe(24), "nonce": secrets.token_urlsafe(24), "verifier": verifier,
                    "created": self.clock()}
+        scopes = self.identity_scopes() if self.s.shared_reader else self.scopes()
         params = {
             "client_id": self.s.client_id, "redirect_uri": self.redirect_uri, "response_type": "code",
-            "scope": " ".join(self.scopes()), "state": pending["state"], "nonce": pending["nonce"],
+            "scope": " ".join(scopes), "state": pending["state"], "nonce": pending["nonce"],
             "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
             "code_challenge_method": "S256", "access_type": "offline" if self.offline else "online",
             "include_granted_scopes": "false", "prompt": "consent select_account" if self.offline else "select_account",
@@ -221,7 +251,7 @@ class GoogleOAuth:
         if status != 200 or not tok.get("access_token"):
             raise AuthError("OAUTH_TOKEN", f"Google did not issue a token (HTTP {status}). Try again.", 502)
         granted = set(str(tok.get("scope") or "").split())
-        if DRIVE_READONLY not in granted:
+        if DRIVE_READONLY not in granted and not self.s.shared_reader:
             self.revoke(tok["access_token"])
             raise AuthError("DRIVE_SCOPE_NOT_GRANTED", "Read-only Google Drive access was not granted. Sign in again "
                             "and allow 'See and download your Google Drive files'.", 403)

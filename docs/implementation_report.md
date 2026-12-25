@@ -1,5 +1,17 @@
 # Implementation report
 
+## v5.4.1 — IP search depth and the shared reader (2026-12-25, engine 5.4.1)
+
+- *IP search depth.* A colleague's first signed-in run listed the geophysics folder but offered no grid. In the real
+  delivery the model folder sits nine levels below the geophysics folder (deliverables / results / a nested results
+  copy / areas / area / 3D / sub-area / model), and the scan stopped at eight. `ip.max_depth` is now 14; the fixture
+  nests its grids as deep; the panel says when the search stopped at a limit or a folder could not be opened.
+- *Shared reader* (`NGM_DRIVE_ACCESS=service_account`, oauth mode): the user asked that a signed-in colleague without
+  access to the Drive folders still sees the terrain and all data. Sign-in (allowlist) stays the access control and
+  asks for the e-mail only; Drive is read with the read-only service account (`GOOGLE_SERVICE_ACCOUNT_JSON`). Off by
+  default. Setup in `docs/google_auth_setup.md`; the service account, its key and the Drive sharing are the owner's
+  steps. Not verified on Render (no key configured).
+
 ## v5.4 — IP 3D inversion grids (2026-12-25, engine 5.4.0)
 
 **Request.** Show the IP 3D inversion grids (CSV) in the 3D dashboard.

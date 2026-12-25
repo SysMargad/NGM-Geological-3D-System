@@ -675,6 +675,10 @@ Each DEM / orthophoto step in *Discovery & Processing* also shows one outcome: `
 - **Deployment settings.**
   - `NGM_DEM_REPOSITORY_URLS`: the central DEM repository folder link(s). On Render it is entered in the
     dashboard (Environment). `/healthz → dem_repositories_configured` shows how many are set.
+  - `NGM_DRIVE_ACCESS=service_account` + `GOOGLE_SERVICE_ACCOUNT_JSON` (v5.4, optional): signed-in users on the
+    allowlist read Drive through one read-only service account, so a colleague without access to the Drive
+    folders still sees the model, terrain and IP grids; the sign-in asks for the e-mail only. Share the project
+    and DEM repository folders with the service account (Viewer). Setup: `docs/google_auth_setup.md` (Shared reader).
   - `NGM_DEFAULT_SOURCE_URL` (v5.3, optional): a Google Drive folder link that the page opens right after
     sign-in, without typing it (generated once per session; a model already in the session, or a link in the
     address `#source=...`, takes precedence). Served to signed-in users only. Without the setting, a bookmark

@@ -54,6 +54,8 @@ exist only in Render, never in the repository):
 | `NGM_ALLOWED_DOMAINS` | company e-mail domain(s), comma separated | config |
 | `NGM_ALLOWED_EMAILS` | optional individual accounts, comma separated (may be left empty if domains are set) | config |
 | `NGM_PUBLIC_URL` | **not needed** — Render's `RENDER_EXTERNAL_URL` is used; set only for a custom domain | config |
+| `NGM_DRIVE_ACCESS` | v5.4 optional — `service_account`: signed-in users on the allowlist read Drive through the read-only service account (they need no Drive access of their own; sign-in asks for the e-mail only). Default `user` (each user's own access). See [google_auth_setup.md](google_auth_setup.md#shared-reader-v54) | config |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | with `NGM_DRIVE_ACCESS=service_account`: the service account key (JSON) | **secret** |
 | `NGM_DEFAULT_SOURCE_URL` | v5.3 optional — a Google Drive folder link opened right after sign-in without typing it (signed-in users only) | config |
 | `NGM_DEM_REPOSITORY_URLS` | **v5.0: needed for terrain** — the central DEM repository folder link(s), comma separated (read-only). `/healthz → dem_repositories_configured` shows how many are set | config |
 | `NGM_PROJECT_ALIASES` | optional: other spellings of project names, `A = A2 \| A3; B = B2` (discovery hints only; coverage is still verified) | config |

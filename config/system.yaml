@@ -2,7 +2,7 @@
 # Nothing in this file is specific to one project or dataset.
 
 engine_name: NGM Geological 3D System
-engine_version: 5.4.0
+engine_version: 5.4.1
 visualization_template: NGM-3D-v1
 
 project_name_detection:
@@ -241,7 +241,7 @@ ip:
                          "sections", "photo", "photos", "2d", "2p5d"]
   grid_file_pattern: "(^|[^a-z])3d([^a-z]|$).*grid|grid.*(^|[^a-z])3d([^a-z]|$)"
   max_folders: 200
-  max_depth: 8
+  max_depth: 14      # a delivery nests the model folder about nine levels below the geophysics folder
   chunk_mb: 4
   near_km: 3.0
   auto_load_max: 2

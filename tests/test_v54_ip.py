@@ -74,6 +74,9 @@ def test_scan_finds_3d_grids_skips_2d_sections_and_is_bounded(monkeypatch):
     assert sorted(g.name for g in sc.grids) == sorted([w.IP_NAME, w.IP_FAR_NAME])
     assert any(p.endswith("02_2D") for p in sc.skipped)  # the 2D section folder is not entered
     assert not sc.stopped
+    _patch_cfg(monkeypatch, max_depth=8)  # a real delivery nests the model folder nine levels down
+    shallow = ig.scan(con, root, plan.geophysics)
+    assert w.IP_NAME not in [g.name for g in shallow.grids] and shallow.unscanned  # missed - and said so
     _patch_cfg(monkeypatch, max_folders=2)
     small = ig.scan(con, root, plan.geophysics)
     assert small.stopped and small.unscanned and small.folders_listed == 2  # reported, never treated as empty

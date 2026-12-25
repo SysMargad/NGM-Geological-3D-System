@@ -139,6 +139,10 @@
   `dashboard/ip_service.py` (`/api/ip` scan / load / unload in the background with the session lock, a job slot and
   memory admission; `/api/ip_grid`), page `static/ip_grid.js` (pure, Node-tested), IP panel + IP tab. Config `ip` in
   `config/system.yaml`. Tests: `tests/test_v54_ip.py`; bench `v54_checks`.
+- v5.4 shared reader: `NGM_DRIVE_ACCESS=service_account` in oauth mode (`AuthSettings.shared_reader`): sign-in asks
+  `openid email` only and is the access control (allowlist required, any-account refused); `App.connector_for` reads
+  through `GoogleDriveConnector.from_env` (GOOGLE_SERVICE_ACCOUNT_JSON, read-only, a new connector per run). Default
+  `user` (own token) unchanged. Tests: `tests/test_server.py` (shared reader).
 - Config is data: `config/*.yaml` (aliases EN/MN, instrument profiles, QA/QC tokens, theme, server).
 
 ## Commands
